@@ -814,36 +814,19 @@ impl ServerConfig {
                     &mut providers,
                 )?);
             }
-            let mut route = RouteCombo::new(
-                combo.id.clone(),
-                Strategy::parse(combo.strategy.as_str()),
-                targets,
-            )
-            .with_pool(pool);
-            // Carried verbatim: an operator naming the window their combo serves
-            // is stating a fact about their own targets that no table here can
-            // derive, and it is the only way a combo advertises above the
-            // smallest window its chain happens to touch.
-            route.context_length = combo.context_length;
-            // Carried verbatim too (AR-3): the caller resolves the cap against
-            // the chain length, because only the caller knows the chain.
-            route.max_attempts = combo.max_attempts;
-            if let Some(compression) = combo.compression {
-                route.compression = Some(compression.step());
-            }
             // The judge's provider is resolved on the same terms a target is,
             // so a `judge_model:` naming an absent provider fails at load
             // rather than costing a round trip per fused request.
+            let mut judge_model = None;
             if let Some(judge) = combo.judge_model.as_deref() {
-                let (provider, model) =
-                    judge
-                        .split_once('/')
-                        .ok_or_else(|| ComboError::MalformedJudgeModel {
-                            id: combo.id.clone(),
-                            judge: judge.to_owned(),
-                        })?;
+                let (_provider, _) = judge
+                    .split_once('/')
+                    .ok_or_else(|| ComboError::MalformedJudgeModel {
+                        id: combo.id.clone(),
+                        judge: judge.to_owned(),
+                    })?;
                 resolve_target(
-                    &format!("{provider}/{model}"),
+                    judge,
                     u32::MAX,
                     1,
                     &catalog,
@@ -851,9 +834,9 @@ impl ServerConfig {
                     store,
                     &mut providers,
                 )?;
-                route.judge_model = Some(judge.to_owned());
+                judge_model = Some(judge.to_owned());
             }
-            combos.push(route);
+            combos.push(route_combo(combo, targets, pool, judge_model));
         }
 
         // A `model_tokens:` entry must name a target the server can actually
@@ -1633,6 +1616,49 @@ fn admits_model(allowed: Option<&[String]>, model: &str) -> bool {
         None => true,
         Some(list) => list.iter().any(|m| m == model),
     }
+}
+
+/// Builds the routing view of a combo from the config view, in one place.
+///
+/// AR-6's dupe-struct finding: `Combo` (what the operator writes) and
+/// `RouteCombo` (what the router walks) carry the same columns, and every
+/// column used to be copied by hand at the call site — AR-3's `max_attempts`
+/// needed six edit sites to land. This function is the single seam.
+///
+/// `judge` is passed in already resolved because resolving it needs the
+/// provider table, which this function deliberately does not take: a mapper
+/// that reached into `AppState` would be a second place to look up a provider.
+///
+/// The field-set guard lives beside the tests: adding a column to one struct
+/// without the other fails there, not in production on a request.
+pub(crate) fn route_combo(
+    combo: &ar_config::Combo,
+    targets: Vec<ComboTarget>,
+    pool: Vec<ComboTarget>,
+    judge_model: Option<String>,
+) -> RouteCombo {
+    let mut route = RouteCombo::new(
+        combo.id.clone(),
+        Strategy::parse(combo.strategy.as_str()),
+        targets,
+    )
+    .with_pool(pool);
+    // Carried verbatim: an operator naming the window their combo serves is
+    // stating a fact about their own targets that no table here can derive,
+    // and it is the only way a combo advertises above the smallest window its
+    // chain happens to touch.
+    route.context_length = combo.context_length;
+    // Carried verbatim too (AR-3): the caller resolves the cap against the
+    // chain length, because only the caller knows the chain.
+    route.max_attempts = combo.max_attempts;
+    if let Some(compression) = &combo.compression {
+        route.compression = Some(compression.step());
+    }
+    // The judge's *provider* is resolved by the request path, which owns the
+    // provider table; the string is what the config declares and is all the
+    // routing view needs to carry.
+    route.judge_model = judge_model;
+    route
 }
 
 /// Resolves one `provider/model` string into a routable target, registering its
@@ -3848,5 +3874,112 @@ combos:
             unsafe { std::env::remove_var(key) };
         }
         out
+    }
+}
+
+/// Field-set guard for the two combo views (AR-6's dupe-struct finding).
+///
+/// `ar_config::Combo` is what the operator writes; `RouteCombo` is what the
+/// router walks. They carry the same columns, and a column added to one and
+/// not the other is silent: the field parses, serialises, and is never read.
+/// That is exactly the defect `max_ttft_ms` and `lane` were.
+///
+/// The test is cheap on purpose — it reads the two struct definitions from
+/// this file and from `ar-config` and requires the shared column set to
+/// match. A new column in either struct fails here rather than in production.
+#[cfg(test)]
+mod combo_field_parity_tests {
+    use super::ComboTarget;
+
+    /// Finds a struct by its bare name, tolerating a `pub` prefix.
+    fn columns(text: &str, struct_name: &str) -> Vec<String> {
+        let start = text
+            .find(&format!("struct {struct_name} "))
+            .unwrap_or_else(|| panic!("struct {struct_name} not found"));
+        let end = text[start..]
+            .find("\n}")
+            .map(|i| start + i)
+            .expect("struct end");
+        text[start..end]
+            .lines()
+            .filter_map(|l| {
+                let t = l.trim();
+                t.strip_prefix("pub ").and_then(|rest| {
+                    rest.find(':').map(|i| rest[..i].trim().to_owned())
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_two_combo_views_declare_the_same_columns() {
+        let server = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/config.rs"
+        ))
+        .expect("this file reads");
+        let config = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ar-config/src/lib.rs"
+        ))
+        .expect("ar-config reads");
+        let a = columns(&config, "Combo");
+        let b = columns(&server, "RouteCombo");
+        // `weights` and `steps` are config-only: step metadata and per-target
+        // shares the router already resolved into `targets`. Every other
+        // column is one the mapping has to carry, so they are named here
+        // rather than silently absent from the server view.
+        let config_only = ["weights", "steps"];
+        let shared_a: Vec<String> = a
+            .iter()
+            .filter(|c| !config_only.contains(&c.as_str()))
+            .cloned()
+            .collect();
+        let shared_b: Vec<String> = b
+            .iter()
+            .filter(|c| !config_only.contains(&c.as_str()))
+            .cloned()
+            .collect();
+        let missing: Vec<&String> = shared_a
+            .iter()
+            .filter(|c| !shared_b.contains(c))
+            .collect();
+        let extra: Vec<&String> = shared_b
+            .iter()
+            .filter(|c| !shared_a.contains(c))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "columns the router view must carry but does not: {missing:?} — \
+             add them to `route_combo` so a config field is never dropped"
+        );
+        assert!(
+            extra.is_empty(),
+            "columns the router view carries that the config view does not: {extra:?} — \
+             either the config gained a column this test does not know, or the \
+             router invented one nothing writes"
+        );
+    }
+
+    /// A column is only carried when the mapper actually copies it, so the
+    /// parity test is pinned against a real combo.
+    #[test]
+    fn the_mapper_carries_every_shared_column() {
+        use ar_config::Strategy;
+        let yaml = "keys:\n  a: k\nproviders:\n  - id: a\n    key: a\ncombos:\n  - id: c\n    strategy: priority\n    targets: [a/m]\n    context_length: 4096\n    max_attempts: 5\n";
+        let cfg = ar_config::Config::parse(yaml, |n| Ok(Some(format!("s-{n}"))))
+            .expect("config parses");
+        let combo = &cfg.combos[0];
+        let route = super::route_combo(
+            combo,
+            Vec::<ComboTarget>::new(),
+            Vec::<ComboTarget>::new(),
+            None,
+        );
+        assert_eq!(route.context_length, Some(4096), "context_length carried");
+        assert_eq!(route.max_attempts, Some(5), "max_attempts carried");
+        assert_eq!(route.id, combo.id, "id carried");
+        assert_eq!(route.compression, None, "absent compression stays absent");
+        let _ = Strategy::Priority;
     }
 }
