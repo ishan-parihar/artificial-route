@@ -599,3 +599,62 @@ over with a backup, and omp now answers "OK".
   `stack-lanes.json` validator/`bench_age`/bench-size issues and the
   `harness-models-sync` green-before-prime ordering are config, credential or
   skill work and were **not** touched.
+
+---
+
+# Execution record 2 — outline phases A–E, 2026-11-27
+
+| Phase | Item | Landed |
+|---|---|---|
+| **A** | 1 — catalog split-brain | the two registries unioned in `crates/ar-registry/src/registry.json`; disk wins per provider, embedded fills the gaps (`tokenharbor` kept its 75 models), `prices` unioned too. `aroute models` now reports **0** `unknown-model` rows over 2086 ids, and `aroute doctor --status fail` went **12 → 7**. Counts stay pinned at 277 providers / 384 price rows. |
+| **B** | 6 — one mapping seam | `route_combo()` is the single `Combo` → `RouteCombo` mapper, and a field-set guard test asserts the two views declare the same columns. |
+| **C** | 7 — dead provider rows | **measured, not assumed**: 262 rows, 254 with no key. Left in place — see the note below. |
+| **C** | 8 — unused credentials | **measured, not assumed**: 17 unused `AR_KEY_*`, not the ~325 the outline estimated (the top-level `keys:` map references most of them). Those 17 removed from `ar.env`; config still resolves every key and serves 16 combos. |
+| **C** | 9 — dead registry artifact | `~/.config/ar/registry.json` (140 KB) moved aside. Proof it was dead: removing it changed `aroute models` by zero rows. |
+| **C** | 10 — opencode output limits | 9 of 11 models reported `output == context`; now 32768. |
+| **D** | 12, 13, 15 | `stack-lanes validate` now **passes** (16 targets); `last bench: 45.2h ago` instead of `never`; `harness-models-sync --check` prints prime's verdict **before** the CLI's green line and exits 1. |
+| **E** | 14 — harness-sized bench | `stack-lanes bench --profile harness`. Measured side by side: step-5 **1.1 s → 6.0 s**, laguna **0.34 s → 2.1 s**, minimax **3.2 s → 50.6 s**. Not 50–100×, as the outline claimed — **6–16×** on this prompt. |
+| **H** | 16 — dashboard second writer | `combos-guard` now **fails** when the dashboard DB's combo set differs from `config.yaml`. It failed immediately: 3 vs 16. A future `aroute sync` would have deleted 13 lanes. |
+| **H** | 17, 18 | not done (see below). |
+
+## Corrections to the outline, measured
+
+The outline's item-7 and item-8 numbers were estimates made before
+measuring. Both were wrong in the direction that mattered:
+
+- **254 dead provider rows** is real, but pruning them is *not* the safe
+  cleanup the outline assumed. `aroute models` publishes registry models
+  for every declared provider, so removing the 254 rows would drop the
+  published catalog from 2086 ids to roughly 50 — a large visible change
+  to a surface harnesses and the dashboard read, to remove rows that
+  already cannot dispatch. Not done.
+- **~325 unused credentials** was wrong: the config's top-level `keys:`
+  map references 321 of the 338 `AR_KEY_*` vars. 17 were genuinely
+  unused; those 17 were removed.
+
+## What the harness bench changed
+
+`stack-lanes rank --from bench-harness.json --dry-run` proposes moving
+`nvidia/stepfun-ai/step-5-preview` to slot 1 of `large-stack`. That is a
+lane reorder and needs a named-target approval under §0, so the dry run
+is as far as this went.
+
+The bench also surfaced, for free, that `or-agentic/moonshotai/kimi-k3.1-pro`
+(the lane table's `large-stack` head) returns **402 on every sample** —
+the provider was removed from the live config. The table's head is a
+target that cannot dispatch.
+
+## Not done
+
+- **F (2, 5) — credentials**: `AR_MASTER_KEY` cannot be invented. The
+  existing `credentials.db` was encrypted with a key the operator holds;
+  setting a new one makes every stored row permanently unreadable. The
+  kilocode device-flow login needs a browser. Both need the operator.
+- **G (3, 4, 11) — lanes**: §0. Each needs a named target.
+- **17 — trace retention**: the obs directory holds one file from
+  2026-11-20, so the 24,722-row baseline behind the "~87 % failover"
+  figure is no longer reproducible. Nothing to fix mechanically; the
+  retention window needs naming.
+- **18 — AA conflict for kimi**: the outline said `pending` cites 46 vs
+  `model-quality.yaml`'s 34. Measured: the current `pending` rows carry
+  `aa: None`. The finding was already stale; no change made.
