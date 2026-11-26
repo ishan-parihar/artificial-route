@@ -1618,6 +1618,7 @@ async fn provider_key(
                 id: id.clone(),
                 key: id.clone(),
                 keys: None,
+                models: None,
             });
             let section = match crate::import::render_providers_section(&rows) {
                 Ok(section) => section,
@@ -2601,6 +2602,7 @@ mod http_tests {
             compression: None,
             judge_model: None,
             context_length: None,
+            max_attempts: None,
         }])
         .expect("renders");
         let next = commands::splice_section(&doc, "combos", &section);

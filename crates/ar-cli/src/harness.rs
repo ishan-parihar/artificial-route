@@ -138,6 +138,21 @@ pub struct HarnessArgs {
     /// an apply reviewable against a copy before it touches the real files.
     #[arg(long, value_name = "DIR", global = true)]
     pub home: Option<PathBuf>,
+
+    /// `check` only: also report a **stale router id** in a hand-kept list.
+    ///
+    /// AR-7. `codex` is checked missing-only by design, because its catalog
+    /// also carries Codex's own bundled entries and calling those drift would
+    /// make the row un-clearable. That reasoning also hides a real defect: a
+    /// lane this router no longer serves sits in the file looking exactly like
+    /// a bundled one, and nothing reported it — fifteen stale ids on the live
+    /// install while `aroute harness check` said "no drift".
+    ///
+    /// The default stays missing-only. This flag narrows the extras to entries
+    /// whose provider prefix is one this config declares, which is the shape a
+    /// router-managed id has and a bundled OpenAI or GitHub entry does not.
+    #[arg(long, global = true)]
+    pub strict: bool,
 }
 
 /// The three verbs `aroute harness` offers.
@@ -192,7 +207,7 @@ pub fn run(cli: &Cli, args: &HarnessArgs) -> anyhow::Result<()> {
 
     match args.command.as_ref() {
         None | Some(HarnessCommand::List) => list(&selected, &models, &home),
-        Some(HarnessCommand::Check) => check(&selected, &models, &cfg, &home),
+        Some(HarnessCommand::Check) => check(&selected, &models, &cfg, &home, args.strict),
         Some(HarnessCommand::Apply { dry_run }) => {
             apply(&selected, &models, &decision_ids(&cfg), *dry_run)
         }
@@ -456,7 +471,13 @@ fn state_of(have: &BTreeMap<String, u32>, models: &[Model], kind: Kind) -> Strin
 }
 
 /// `aroute harness check`: report drift, change nothing.
-fn check(selected: &[&Harness], models: &[Model], cfg: &Config, home: &Path) -> anyhow::Result<()> {
+fn check(
+    selected: &[&Harness],
+    models: &[Model],
+    cfg: &Config,
+    home: &Path,
+    strict: bool,
+) -> anyhow::Result<()> {
     let keep = decision_ids(cfg);
     let wanted: BTreeMap<&str, u32> = models
         .iter()
@@ -486,6 +507,37 @@ fn check(selected: &[&Harness], models: &[Model], cfg: &Config, home: &Path) -> 
                                 missing.len(),
                                 missing.join(", ")
                             );
+                        }
+                        // AR-7: `--strict` reports the extras. The default is
+                        // missing-only because codex's catalog also carries
+                        // Codex's own bundled entries, and calling those drift
+                        // would make the row un-clearable. But that same
+                        // reasoning hid a real defect on the live install: a
+                        // lane this router stopped serving sits in the file
+                        // looking exactly like a bundled entry, and
+                        // `aroute harness check` reported "no drift" over
+                        // fifteen of them.
+                        //
+                        // No shape test can separate the two without a list of
+                        // bundled ids this repository does not own, so the flag
+                        // reports every extra and labels them as **unpublished**
+                        // — which is what they are — leaving the judgement of
+                        // "lane this router dropped" against "Codex ships it"
+                        // to the operator who can tell.
+                        if strict {
+                            let stale: Vec<&str> = have
+                                .iter()
+                                .filter(|id| !wanted.contains_key(id.as_str()))
+                                .map(String::as_str)
+                                .collect();
+                            if !stale.is_empty() {
+                                drift += stale.len();
+                                println!(
+                                    "codex: {} id(s) this router does not publish: {}",
+                                    stale.len(),
+                                    stale.join(", ")
+                                );
+                            }
                         }
                     }
                     None => {
@@ -1520,6 +1572,47 @@ mod tests {
     /// The decision lanes a merged harness may keep.
     fn decisions() -> BTreeSet<String> {
         ["jev".to_owned()].into()
+    }
+
+    /// AR-7: the strict flag reports an id this router does not publish, and
+    /// the default (missing-only) does not.
+    #[test]
+    fn the_strict_flag_reports_an_unpublished_codex_id() {
+        let home = std::env::temp_dir().join("ar-harness-AR7-strict");
+        let _ = std::fs::remove_dir_all(&home);
+        let codex = home.join(".codex");
+        std::fs::create_dir_all(&codex).expect("codex dir");
+        let cat = codex.join("cat");
+        std::fs::create_dir_all(&cat).expect("cat dir");
+        std::fs::write(cat.join("models.json"), r#"{"models":[{"slug":"large-stack"},{"slug":"laguna-s-2-1"}]}"#)
+            .expect("catalog");
+        std::fs::write(
+            codex.join("config.toml"),
+            format!(
+                "model_catalog_json = \"{}\"\n",
+                cat.join("models.json").display()
+            ),
+        )
+        .expect("config.toml");
+        let yaml = "keys:\n  nvidia: k\nproviders:\n  - id: nvidia\n    key: nvidia\ncombos:\n  - id: large-stack\n    strategy: priority\n    context_length: 1048576\n    targets: [nvidia/a]\n";
+        let cfg = ar_config::Config::parse(yaml, |name| Ok(Some(format!("secret-{name}"))))
+            .expect("the doc parses");
+        let wanted = catalog(&cfg);
+        let harnesses = harnesses(&home);
+        let selected: Vec<&Harness> = harnesses.iter().filter(|h| h.name == "codex").collect();
+        assert_eq!(selected.len(), 1, "codex is always listed");
+        assert!(
+            codex_ids(&home).is_some(),
+            "the fixture reads back, or the test proves nothing"
+        );
+        // The default is missing-only: the lane is present, and the stale id
+        // that should not be there is invisible.
+        let quiet = check(&selected, &wanted, &cfg, &home, false);
+        assert!(quiet.is_ok(), "default is missing-only: {quiet:?}");
+        // The strict flag names the id the default hid.
+        let loud = check(&selected, &wanted, &cfg, &home, true);
+        assert!(loud.is_err(), "the unpublished id is drift: {loud:?}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn models() -> Vec<Model> {

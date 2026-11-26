@@ -1093,6 +1093,7 @@ async fn handle_chat_inner(
     let deferred_resilience = Arc::clone(&state.resilience);
     let deferred_lkgp = Arc::clone(&state.lkgp);
     let deferred_exec = Arc::clone(&state.exec);
+    let deferred_max_attempts = plan.max_attempts.unwrap_or(0);
     // The body's own deadline BUDGET, not the request's.
     //
     // `canonical.deadline` is an absolute instant set before the attempt loop
@@ -1118,12 +1119,13 @@ async fn handle_chat_inner(
         c
     };
 
-    let attempt_fut = ar_route::attempt_loop_with_pins(
+    let attempt_fut = ar_route::attempt_loop_capped_with_pins(
         &canonical,
         &plan.chain,
         state.exec.as_ref(),
         &state.resilience,
         Some(&state.lkgp),
+        plan.max_attempts.unwrap_or(0),
     );
     let (commit, pending) = crate::deferred::race_window(
         commit_window,
@@ -1158,12 +1160,13 @@ async fn handle_chat_inner(
             let outcome = deadline_timeout(
                 body_canonical.deadline,
                 deferred_budget,
-                ar_route::attempt_loop_with_pins(
+                ar_route::attempt_loop_capped_with_pins(
                     &body_canonical,
                     &deferred_chain,
                     deferred_exec.as_ref(),
                     deferred_resilience.as_ref(),
                     Some(deferred_lkgp.as_ref()),
+                    deferred_max_attempts,
                 ),
             )
             .await;
@@ -3014,6 +3017,10 @@ pub(crate) struct RoutePlan {
     /// The `fusion` judge to synthesize the panel with, when the combo named
     /// one. `None` is the reference's own default and means the panel answers.
     judge: Option<ProviderId>,
+    /// The resolved combo's per-combo dispatch cap (AR-3). `None` means the
+    /// global [`ar_route::MAX_ATTEMPTS`], which is every combo written before
+    /// the field existed.
+    max_attempts: Option<usize>,
 }
 
 /// Checks the credential when an [`crate::keys::AuthGate`] is configured, and
@@ -3161,6 +3168,7 @@ pub(crate) fn resolve(
             strategy: state.config.strategy,
             compression: state.config.default_compression(),
             judge: None,
+            max_attempts: None,
         });
     }
 
@@ -3189,6 +3197,7 @@ pub(crate) fn resolve(
                     strategy: combo.strategy,
                     compression: combo.compression,
                     judge: judge(state, combo),
+                    max_attempts: combo.max_attempts,
                 })
             }
             None => Err(RouteReject::UnknownModel(unknown_model(
@@ -3207,6 +3216,7 @@ pub(crate) fn resolve(
             strategy: state.config.strategy,
             compression: None,
             judge: None,
+            max_attempts: None,
         }),
     }
 }
@@ -3775,10 +3785,19 @@ fn decorate(
     stages: Stages,
 ) -> Response {
     let decision = format!(
-        "strategy={strategy};outcome={};provider={};model={};attempts={}",
+        "strategy={strategy};outcome={};provider={};model={};last_model={};attempts={}",
         outcome_label(&outcome),
         outcome.provider().map_or("-", ProviderId::as_str),
         outcome.serving_model().unwrap_or("-"),
+        // AR-4: `model=` means what *served*, so it is `-` on a failure. That
+        // is honest but useless for attribution: a trace that cannot name the
+        // model cannot say which member of the chain died. The last attempted
+        // model travels in the diagnostic already; naming it here costs
+        // nothing and keeps the two fields meaning different things.
+        outcome
+            .diagnostic()
+            .map(|d| d.model.as_ref())
+            .unwrap_or("-"),
         outcome.attempts()
     );
 
@@ -3913,24 +3932,44 @@ fn decorate(
                 }
             }
         }
-        AttemptOutcome::Retry { after, .. } => {
+        AttemptOutcome::Retry { after, quota, .. } => {
             // Honour the window we just advertised, in whole seconds. A
             // sub-second window rounds up to 1s rather than to 0.
             let secs = after.as_secs().max(1);
+            // AR-2: a spent allowance is a payment problem, not a rate-limit
+            // problem. Reporting it as a 429 invites a client back for hours
+            // against a provider nobody can use until it is topped up.
+            let status = if quota {
+                StatusCode::PAYMENT_REQUIRED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
             builder
                 .header(header::RETRY_AFTER, secs.to_string())
                 .header(header::CONTENT_TYPE, "application/json")
-                .extension(FailNote(
-                    "every provider in the chain is throttled".to_owned(),
-                ))
-                .status(StatusCode::TOO_MANY_REQUESTS)
+                .extension(FailNote(if quota {
+                    "every provider in the chain is out of quota".to_owned()
+                } else {
+                    "every provider in the chain is throttled".to_owned()
+                }))
+                .status(status)
                 .body(json_body(
-                    ErrorSpec::of(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "rate_limited",
-                        "every provider in the chain is throttled",
-                    )
-                    .because("chain_throttled"),
+                    if quota {
+                        ErrorSpec::of(
+                            status,
+                            "insufficient_quota",
+                            "every provider in the chain has exhausted its quota; \
+                             no retry within the advertised window can help",
+                        )
+                        .because("chain_quota_exhausted")
+                    } else {
+                        ErrorSpec::of(
+                            status,
+                            "rate_limited",
+                            "every provider in the chain is throttled",
+                        )
+                        .because("chain_throttled")
+                    },
                 ))
         }
         AttemptOutcome::Failover {
@@ -5662,15 +5701,24 @@ mod tests {
     }
 
     #[test]
-    fn omits_a_model_from_the_decision_when_nothing_served() {
-        // A retry exhausted its chain: no target answered, so naming one would
-        // be a guess. `-` is the honest placeholder the provider field uses.
+    fn names_the_last_attempted_model_even_when_nothing_served() {
+        // AR-4: a retry exhausted its chain, so `model=` (what served) stays
+        // `-` — honesty about the outcome. But the target that was *attempted*
+        // and failed is known, so `last_model=` names it instead of dropping
+        // attribution on the floor.
         let resp = decorate(
             AttemptOutcome::Retry {
                 after: Duration::from_secs(3),
                 provider: ProviderId::new("nvidia"),
-                tried: 3,
-                diagnostic: None,
+                tried: 2,
+                diagnostic: Some(ar_route::AttemptDiagnostic::new(
+                    &ar_route::ProviderId::new("kilocode"),
+                    "nvidia/nemotron-3.5-super-vl:free",
+                    2,
+                    402,
+                    "quota_exhausted",
+                )),
+                quota: true,
             },
             Arc::new(ar_route::Resilience::new()),
             false,
@@ -5689,9 +5737,14 @@ mod tests {
                 meta: ar_tokens::ResponseMeta::default(),
             },
         );
+        let decision = header_of(resp.headers(), DECISION_HEADER);
         assert!(
-            header_of(resp.headers(), DECISION_HEADER).contains("model=-"),
-            "nothing served, so the field is the same placeholder the provider field uses"
+            decision.contains("model=-"),
+            "nothing served, so `model=` stays the placeholder the provider field uses: {decision}"
+        );
+        assert!(
+            decision.contains("last_model=nvidia/nemotron-3.5-super-vl:free"),
+            "the target that was attempted and failed is named: {decision}"
         );
     }
 
