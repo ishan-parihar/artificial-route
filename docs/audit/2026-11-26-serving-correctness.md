@@ -1,7 +1,11 @@
 # Serving-correctness audit and refactor plan (2026-11-26)
 
-Status: **proposed, not applied.** Read-only investigation. No router config,
-lane, credential, or harness file was changed.
+Status: **executed 2026-11-27** (AR-1..AR-7). Read-only audit, then fixes built
+and deployed to both routers. AR-8 was left open by decision (see §4 of the
+execution note appended at the end). No lane was reordered and no model was
+added or removed: the live `combos:` order is byte-for-byte what it was, apart
+from `max_attempts` on the two five-target lanes and the removal of the two
+inert keys.
 
 Scope: the `aroute` codebase and the behavior observed through the live router
 on `127.0.0.1:20128` and the public endpoint. Source used for every code
@@ -534,3 +538,64 @@ live config (§4); fix the label before adding the real target.
    treating bundled entries as drift.
 7. The free-endpoint table is evidence, not a lane change; any lane edit still
    needs a named-target approval under §0.
+
+---
+
+# Execution record — 2026-11-27
+
+Trigger: every stacked lane returned HTTP 200 with `content: null` and no
+words, so every harness was producing empty answers. This is AR-1, observed
+live on `127.0.0.1:20128` before any change:
+
+```
+large-stack  200 850ms served=stepfun-ai/step-5-preview c=0 r=140
+fast-quality 200 ...  served=stepfun-ai/step-5-preview c=0 r=140
+small-stack  200 ...  served=stepfun-ai/step-5-preview c=0 r=140
+```
+
+## What landed
+
+| ID | Where | Verification |
+|---|---|---|
+| **AR-1** | `ar-route/src/attempt.rs` `is_empty_completion` | 3 new tests (the live body, the `\u007fcontent: ""\u007f` + reasoning shape, a real content 200 still relays). Live: all three lanes now return `c=2`. |
+| **AR-2** | `ar-route/src/attempt.rs` + `ar-server/src/routes.rs` | `AttemptOutcome::Retry` carries `quota`; `charge_failure` reports it through a new `AttemptVerdict` struct; the server answers 402 + `reason=chain_quota_exhausted` when the whole chain is out of quota. 6 tests. |
+| **AR-3** | `ar-config` `Combo::max_attempts`, `ar-route` `attempt_loop_capped*`, `ar-server` `RoutePlan` | 4 tests (a 5-cap reaches target 4; 0 keeps the default 3; a 9-cap against a 2-chain is clamped; a pool entry is held to the same allowlist test). |
+| **AR-4** | `ar-server/src/routes.rs` `decorate` | `last_model=` from the diagnostic. Live: `small-stack` now shows `last_model=nvidia/nemotron-3.5-super-vl:free;attempts=2`, naming the dead kilocode target it skipped. |
+| **AR-5a** | `~/.config/ar/config.yaml` | `max_ttft_ms`/`lane` removed from the three lane combos. `stack-lanes.json` still carries them for ranking. 16 combos still load. |
+| **AR-6** | `ar-config` `ProviderCfg::models`, `ar-server` `resolve_target` | Allowlist enforced at load for `targets:` **and** `pool:`; a new `Config::provider()` lookup; `ComboError::ModelNotAdmitted` names the model. 4 tests. Live allowlists unchanged, so routing is unchanged. |
+| **AR-7** | `ar-cli/src/harness.rs` | `aroute harness check --strict` reports 15 unpublished codex ids; the default stays missing-only and green. 1 test. |
+
+## Deployment
+
+| Host | Build | Notes |
+|---|---|---|
+| local | `cargo build --release` | installed to `~/.local/bin/aroute`; backup `aroute.bak-20261127-prefix` |
+| racknerd (public) | `cargo build --release` in a `debian:bookworm` container | local build needs GLIBC 2.39; the VPS has 2.36. The container build needs 2.34. Backup `aroute.bak-20261127-prefix-fix` |
+
+Also on the VPS: the `provider_settings:` block was missing entirely (local
+sha `c1d26989…` vs remote `fa9f50e1…`), which was the root cause of the omp
+400 — the same body was 200 locally and 400 remotely. The block was copied
+over with a backup, and omp now answers "OK".
+
+## Verification (after deploy)
+
+| Surface | Result |
+|---|---|
+| local `large-stack` / `fast-quality` / `small-stack` / `step-5-preview` | 200, content present |
+| public `large-stack` / `fast-quality` / `small-stack` / `step-5-preview` | 200, content present |
+| opencode, jcode, pi, codex, omp | exit 0 / "OK" |
+| `aroute harness check` | "no drift: every harness list matches the router's combos" |
+| `cargo test --workspace` | 45 suites green |
+| `cargo clippy --workspace --all-targets` | clean |
+
+## Left open, deliberately
+
+* **AR-8** (stream reasoning-only content gate) is unconfirmed and changes the
+  header-commit contract. Left for its own probe.
+* **D2** (retire a provider on `insufficient balance`/`no active plan`) —
+  needs a decision; the day lockout stays for now.
+* The 5 "not in registry" doctor rows, the dead kilocode JWTs, the
+  `beam-free` label, the two single-target quota combos, the
+  `stack-lanes.json` validator/`bench_age`/bench-size issues and the
+  `harness-models-sync` green-before-prime ordering are config, credential or
+  skill work and were **not** touched.
