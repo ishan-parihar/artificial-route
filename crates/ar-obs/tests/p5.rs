@@ -164,3 +164,38 @@ fn drops_rather_than_blocks_when_channel_is_full() {
     let _ = fs::remove_dir_all(&path);
     assert_eq!(cap, CHANNEL_CAP);
 }
+
+/// Every emitted record is one line, terminated.
+///
+/// The defect this pins: `emit` forwarded the caller's string verbatim, so a
+/// caller that built one JSON object produced one unterminated line. Eight
+/// real files held ~26,000 records and read as one line each — `wc -l` said 0
+/// and no per-line parser saw a row. Two records must be two lines.
+#[test]
+fn each_emit_is_one_terminated_line() {
+    let path = scratch("one-line-per-record");
+    let writer = TraceWriter::start(&path).expect("start");
+    writer.emit(r#"{"i":0}"#);
+    writer.emit(r#"{"i":1}"#);
+    drop(writer);
+
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        / 86_400;
+    let file = path.join(format!("ar-trace-{today}.jsonl"));
+    let text = std::fs::read_to_string(&file).expect("read the trace file");
+    assert_eq!(
+        text.matches('\n').count(),
+        2,
+        "two records, two terminators: {text:?}"
+    );
+    for line in text.lines() {
+        assert!(
+            line.starts_with("{\"i\":") && line.ends_with('}'),
+            "the row is one whole object: {line:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
