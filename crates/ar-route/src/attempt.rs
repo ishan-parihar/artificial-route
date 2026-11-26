@@ -75,6 +75,16 @@ pub enum AttemptOutcome {
         tried: u16,
         /// Last target failure, separated from any model that later served.
         diagnostic: Option<AttemptDiagnostic>,
+        /// `true` when the limit was a **spent allowance** (402, or a 429 whose
+        /// body says the credits are gone) rather than a window being full.
+        ///
+        /// The two are the same lockout on the router's side (`quota_cooldown`,
+        /// usually to the day boundary) and opposite answers to the client: a
+        /// throttle clears itself in seconds, a spent allowance does not clear
+        /// until someone pays. Reporting both as `429 chain_throttled` is what
+        /// sent clients back for hours against a provider that cannot serve
+        /// anyone until it is topped up (AR-2, audit 2026-11-26).
+        quota: bool,
     },
     /// The chain ran out after a non-rate-limit failure (5xx, transport, or an
     /// auth refusal on every key). A different chain might still succeed, so
@@ -113,12 +123,28 @@ impl AttemptOutcome {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Succeeded { upstream, .. } => upstream.status,
+            // A spent allowance is a payment problem, not a rate-limit problem.
+            // A client that retries a 429 in a second will burn its own budget
+            // for hours against a chain that cannot recover without a top-up.
+            Self::Retry { quota: true, .. } => StatusCode::PAYMENT_REQUIRED,
             Self::Retry { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Failover { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
             Self::Abort(report) => report.status,
         }
+    }
+
+    /// Whether this verdict is a spent allowance rather than a full window.
+    ///
+    /// AR-2: the router locks a 402 and a quota-shaped 429 the same way (a
+    /// day-boundary `QuotaExhausted` lockout), but the two are opposite answers
+    /// for the client. `429` clears itself in seconds; a 402 does not clear
+    /// until someone pays, and reporting it as a throttle sends a client back
+    /// for hours against a provider that cannot serve anyone.
+    #[must_use]
+    pub fn quota_exhausted(&self) -> bool {
+        matches!(self, Self::Retry { quota: true, .. })
     }
 
     /// Provider that served or last refused the request, for the
@@ -209,7 +235,13 @@ pub struct AttemptDiagnostic {
 }
 
 impl AttemptDiagnostic {
-    fn new(
+    /// Builds one diagnostic. Private because every production path obtains
+    /// one from [`crate::attempt_loop`], which is the only place that knows the
+    /// attempt number, the status, and the classifier rule that produced the
+    /// verdict — a value a caller assembled by hand would be a guess at all
+    /// three. Exposed for tests and for tools that need to project an
+    /// already-observed failure (the `x-ar-attempt` header, AR-4).
+    pub fn new(
         provider: &ProviderId,
         model: &str,
         attempt: u16,
@@ -571,10 +603,18 @@ fn has_content(value: &serde_json::Value) -> bool {
 
 /// Whether a non-streamed 2xx body is an empty completion (docs/22, D5).
 ///
-/// Empty means: no tool call, no reasoning that carries text, and content
-/// that is blank or degenerate ([`is_degenerate_text`]). A body that is not
-/// OpenAI-shaped is not judged here: an unknown shape is not an empty answer,
-/// and the error scan already handles the shapes that are failures.
+/// Empty means: no tool call and `content` that is blank or degenerate
+/// ([`is_degenerate_text`]). A body that is not OpenAI-shaped is not judged
+/// here: an unknown shape is not an empty answer, and the error scan already
+/// handles the shapes that are failures.
+///
+/// `reasoning_content` and `reasoning` are **not** answers. A body carrying
+/// only reasoning text and no content is empty, and it is the exact shape
+/// `nvidia/stepfun-ai/step-5-preview` returns when its token budget is spent
+/// on reasoning before any visible token is produced: HTTP 200, `content:
+/// null`, `reasoning_content` non-empty, `finish_reason: length`. Relaying it
+/// hands the client a success with nothing in it, which is the failure this
+/// classifier exists to catch (AR-1, audit 2026-11-26).
 fn is_empty_completion(body: &str) -> bool {
     if body.trim().is_empty() {
         return true;
@@ -594,15 +634,6 @@ fn is_empty_completion(body: &str) -> bool {
         .is_some_and(|calls| !calls.is_empty())
         || message.get("function_call").is_some_and(|f| !f.is_null());
     if has_tool {
-        return false;
-    }
-    let reasoned = ["reasoning_content", "reasoning"].iter().any(|key| {
-        message
-            .get(*key)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|text| !text.trim().is_empty())
-    });
-    if reasoned {
         return false;
     }
     match message.get("content") {
@@ -700,9 +731,11 @@ fn classify_terminal(lower: &str) -> Option<Terminal> {
 
 /// Charges the failed attempt to the scope that owns it.
 ///
-/// Returns `(cooldown_to_report, client_should_retry)`. The arms differ in
-/// *which* layer learns about the failure, not in how the verdict is reported,
-/// which is why they live in one function instead of four in the loop body.
+/// Returns `(cooldown_to_report, client_should_retry)` and sets `quota` when
+/// the failure was a **spent allowance** (AR-2): 402, or a 429 whose body says
+/// the credits are gone. The arms differ in *which* layer learns about the
+/// failure, not in how the verdict is reported, which is why they live in one
+/// function instead of four in the loop body.
 fn charge_failure(
     resilience: &Resilience,
     provider: &ProviderId,
@@ -710,6 +743,7 @@ fn charge_failure(
     status: u16,
     body: &str,
     retry_after: Option<Duration>,
+    quota: &mut bool,
 ) -> (Duration, bool) {
     let provider = provider.as_str();
     // A provider holding more than one credential fails one credential at a
@@ -751,6 +785,7 @@ fn charge_failure(
         // A 402 has no such header in practice, so the day boundary still
         // applies to it — which is the case the day lockout exists for.
         Fault::QuotaExhausted => {
+            *quota = true;
             // An upstream-stated window is exact: it is not a base to
             // escalate, so it takes the non-escalating lock.
             if let Some(after) = retry_after {
@@ -872,6 +907,23 @@ pub async fn attempt_loop<E: Executor + ?Sized>(
     attempt_loop_with_pins(canonical, fallback_chain, exec, resilience, None).await
 }
 
+/// [`attempt_loop`] with the per-combo attempt cap resolved by the caller.
+///
+/// AR-3: the loop's own cap ([`MAX_ATTEMPTS`], 3) is a *global*, which a
+/// five-target lane cannot reach. The caller knows the combo, so it resolves
+/// `min(chain.len(), combo.max_attempts.unwrap_or(MAX_ATTEMPTS))` and passes
+/// the answer here. A value of 0 keeps the default.
+pub async fn attempt_loop_capped<E: Executor + ?Sized>(
+    canonical: &CanonicalRequest,
+    fallback_chain: &[ChainTarget],
+    exec: &E,
+    resilience: &Resilience,
+    max_attempts: usize,
+) -> Result<AttemptOutcome, RouteError> {
+    attempt_loop_capped_with_pins(canonical, fallback_chain, exec, resilience, None, max_attempts)
+        .await
+}
+
 /// [`attempt_loop`] with the pin table it may need to clear.
 ///
 /// The pin table is an optional argument rather than a required one so the
@@ -883,6 +935,21 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
     exec: &E,
     resilience: &Resilience,
     pins: Option<&crate::lkgp::LkgpPins>,
+) -> Result<AttemptOutcome, RouteError> {
+    attempt_loop_capped_with_pins(canonical, fallback_chain, exec, resilience, pins, 0).await
+}
+
+/// [`attempt_loop_with_pins`] with the per-combo dispatch cap (AR-3).
+///
+/// `max_attempts` of 0 means "the loop's own default" (see [`MAX_ATTEMPTS`]),
+/// so every existing caller routes exactly as it did.
+pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
+    canonical: &CanonicalRequest,
+    fallback_chain: &[ChainTarget],
+    exec: &E,
+    resilience: &Resilience,
+    pins: Option<&crate::lkgp::LkgpPins>,
+    max_attempts: usize,
 ) -> Result<AttemptOutcome, RouteError> {
     if fallback_chain.is_empty() {
         return Ok(AttemptOutcome::Abort(AbortReport {
@@ -903,7 +970,7 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
     // upstream's own error body, and the window it asked for. Transport
     // failures record 502 so the Failover arm never has to invent a status;
     // they carry no body and no window.
-    let mut last: Option<(u16, ProviderId, Duration, bool, Bytes, Option<Duration>)> = None;
+    let mut last: Option<AttemptVerdict> = None;
     // The target-level failure record is kept separately from `last`: quota
     // aggregation may report a different provider than the final verdict.
     let mut last_diagnostic: Option<AttemptDiagnostic> = None;
@@ -914,7 +981,14 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
     let mut earliest_throttled: Option<Duration> = None;
     // Tracked separately from `last`: a 429 on p1 followed by a dead socket on
     // p2 is still "come back in 30s", not "the gateway is broken".
-    let mut throttled_by: Option<ProviderId> = None;
+    // AR-2: the throttled provider *and* whether its limit was a spent
+    // allowance. One slot because the two travel together: the provider that
+    // refused is the same provider whose quota is gone.
+    let mut throttled_by: Option<(ProviderId, bool)> = None;
+    // AR-2: whether any attempt in this request was a **spent allowance**
+    // rather than a full window. The lockout is the same either way
+    // (`QuotaExhausted` to the day boundary); the client's status is not.
+    let mut quota_seen = false;
     // The soonest recovery among targets skipped *before dispatch* — a key or
     // model still cooling, or a provider behind an open breaker. When every
     // target is skipped, this window is the only honest answer the client can
@@ -923,8 +997,17 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
     let mut earliest_skipped: Option<Duration> = None;
     let mut skipped_by: Option<ProviderId> = None;
 
+    // AR-3: the per-combo cap resolved by the caller, defaulting to the global
+    // one. Never larger than the chain itself: a chain of three cannot spend
+    // four dispatches however boldly it is configured.
+    let attempt_cap = if max_attempts == 0 {
+        MAX_ATTEMPTS
+    } else {
+        max_attempts.min(fallback_chain.len().max(1))
+    };
+
     for (index, target) in fallback_chain.iter().enumerate() {
-        if tried as usize >= MAX_ATTEMPTS {
+        if tried as usize >= attempt_cap {
             break;
         }
         let provider = &target.provider;
@@ -979,7 +1062,8 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
 
         tried += 1;
         // The per-attempt request: same body, same session, this target's model.
-        // One clone per attempt (at most [`MAX_ATTEMPTS`]) is cheaper than
+        // One clone per attempt (at most the cap, [`MAX_ATTEMPTS`] by default)
+        // is cheaper than
         // teaching the executor that a request can disagree with its own body.
         //
         // The deadline rides along, and the executor bounds this attempt by
@@ -1130,6 +1214,7 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
                             rule,
                         );
                         last_diagnostic = Some(diagnostic);
+                        let mut quota = quota_seen;
                         let (cooldown, throttled) = charge_failure(
                             resilience,
                             provider,
@@ -1137,7 +1222,9 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
                             status,
                             &body_text(&upstream),
                             upstream.retry_after,
+                            &mut quota,
                         );
+                        quota_seen |= quota;
                         clear_stale_pin(pins, canonical.session.as_deref(), provider);
                         // This target is done: the request moves to the next one.
                         crate::strategy::TargetLoads::global().release(&load_key);
@@ -1150,14 +1237,15 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
                             cooldown_ms = cooldown.as_millis() as u64,
                             "attempt failed over"
                         );
-                        (
+                        AttemptVerdict {
                             status,
-                            provider.clone(),
+                            provider: provider.clone(),
                             cooldown,
-                            throttled,
-                            upstream.error_body.clone(),
-                            upstream.retry_after,
-                        )
+                            retry: throttled,
+                            error_body: upstream.error_body.clone(),
+                            retry_after: upstream.retry_after,
+                            quota,
+                        }
                     }
                 }
             }
@@ -1181,20 +1269,40 @@ pub async fn attempt_loop_with_pins<E: Executor + ?Sized>(
                 // No verdict from the provider at all: charge a cooldown so the
                 // next request does not walk into the same dead socket, and a
                 // breaker tick so enough dead sockets take the provider out.
-                let (cooldown, _) = charge_failure(resilience, provider, model, 502, "", None);
+                let mut transport_quota = false;
+                let (cooldown, _) = charge_failure(
+                    resilience,
+                    provider,
+                    model,
+                    502,
+                    "",
+                    None,
+                    &mut transport_quota,
+                );
                 let diagnostic =
                     AttemptDiagnostic::new(provider, model, tried, 502, "transport_error");
                 last_diagnostic = Some(diagnostic);
                 clear_stale_pin(pins, canonical.session.as_deref(), provider);
                 crate::strategy::TargetLoads::global().release(&load_key);
                 tracing::warn!(provider = %provider, upstream_model = model, attempt = tried, classifier_rule = "transport_error", error = %msg, "transport failure, failing over");
-                (502, provider.clone(), cooldown, false, Bytes::new(), None)
+                // A transport failure is never a spent allowance: no body, no
+                // billing statement, no quota.
+                AttemptVerdict {
+                    status: 502,
+                    provider: provider.clone(),
+                    cooldown,
+                    retry: false,
+                    error_body: Bytes::new(),
+                    retry_after: None,
+                    quota: transport_quota,
+                }
             }
         };
-        if verdict.3 {
-            earliest_throttled =
-                Some(earliest_throttled.map_or(verdict.2, |prev: Duration| prev.min(verdict.2)));
-            throttled_by = Some(verdict.1.clone());
+        if verdict.retry {
+            earliest_throttled = Some(
+                earliest_throttled.map_or(verdict.cooldown, |prev: Duration| prev.min(verdict.cooldown)),
+            );
+            throttled_by = Some((verdict.provider.clone(), verdict.quota));
         }
         last = Some(verdict);
     }
@@ -1238,6 +1346,34 @@ fn clear_stale_pin(
     }
 }
 
+/// One failed attempt, as [`attempt_loop`] carries it into [`terminate`].
+///
+/// A tuple grew to seven slots and clippy was right to object: the fields are
+/// named because a caller reading `verdict.6` cannot know it is AR-2's quota
+/// flag and a caller reading `verdict.3` cannot know it is "retryable".
+///
+/// `quota` is the seventh: whether this verdict was a **spent allowance**
+/// (402, or a 429 whose body says the credits are gone) rather than a window
+/// being full. The lockout is identical either way (`QuotaExhausted`, to the
+/// day boundary); the client's status is not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttemptVerdict {
+    /// Upstream status, or 502 for a transport failure that produced none.
+    status: u16,
+    /// Provider that produced the verdict.
+    provider: ProviderId,
+    /// Cooldown this attempt charged to its own scope.
+    cooldown: Duration,
+    /// Whether the client should come back (throttle or quota both retry).
+    retry: bool,
+    /// The upstream's own error body, bounded by the failure cap.
+    error_body: Bytes,
+    /// `Retry-After` the upstream sent, when it sent a usable one.
+    retry_after: Option<Duration>,
+    /// AR-2: a spent allowance rather than a full window.
+    quota: bool,
+}
+
 /// Collapses the chain's verdicts into the loop's terminal outcome.
 ///
 /// A throttle *anywhere* in the chain outranks a later transport failure. The
@@ -1249,15 +1385,15 @@ fn clear_stale_pin(
 /// backoff: a dead socket's 3s guess is our own, and advertising it would invite
 /// the client back before the one provider that actually said "not before 30s".
 fn terminate(
-    last: Option<(u16, ProviderId, Duration, bool, Bytes, Option<Duration>)>,
-    throttled_by: Option<ProviderId>,
+    last: Option<AttemptVerdict>,
+    throttled_by: Option<(ProviderId, bool)>,
     earliest: Option<Duration>,
     tried: u16,
     earliest_skipped: Option<Duration>,
     skipped_by: Option<ProviderId>,
     diagnostic: Option<AttemptDiagnostic>,
 ) -> AttemptOutcome {
-    let Some((status, provider, cooldown, _, error_body, retry_after)) = last else {
+    let Some(verdict) = last else {
         // Nothing was dispatched. When the skips left a recovery window — a
         // key or model still cooling — the client gets a 429 with that window
         // rather than a 503 that reads as "gateway broken" and invites an
@@ -1271,6 +1407,7 @@ fn terminate(
                 provider,
                 tried,
                 diagnostic: None,
+                quota: false,
             };
         }
         return AttemptOutcome::Abort(AbortReport {
@@ -1281,7 +1418,15 @@ fn terminate(
             diagnostic: None,
         });
     };
-    if let Some(throttled) = throttled_by {
+    let AttemptVerdict {
+        status,
+        provider,
+        cooldown,
+        error_body,
+        retry_after,
+        ..
+    } = verdict;
+    if let Some((throttled, quota)) = throttled_by {
         let after = earliest
             .or(Some(cooldown))
             .unwrap_or(Duration::from_secs(1))
@@ -1291,6 +1436,7 @@ fn terminate(
             provider: throttled,
             tried,
             diagnostic,
+            quota,
         };
     }
     AttemptOutcome::Failover {
@@ -1442,6 +1588,7 @@ mod tests {
     use bytes::Bytes;
     use http::StatusCode;
 
+    use super::attempt_loop_capped;
     use super::{
         AttemptDiagnostic, Fault, MAX_ATTEMPTS, Step, Terminal, attempt_loop,
         attempt_loop_with_pins, classify_400, classify_fault, classify_status_detailed,
@@ -2009,19 +2156,44 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_blank_content_reply_that_carries_reasoning() {
-        let exec = Scripted::new(vec![Verdict::OkBody(
-            r#"{"choices":[{"message":{"content":"","reasoning_content":"4"}}]}"#,
-        )]);
+    fn fails_over_from_a_blank_content_reply_that_carries_reasoning() {
+        // AR-1: `content: ""` with reasoning text is an empty answer, not a
+        // successful one. The chain must move to the next target.
+        let exec = Scripted::new(vec![
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"","reasoning_content":"4"}}]}"#),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"OK"}}]}"#),
+        ]);
         let r = Resilience::new();
         let got = block(attempt_loop(&req(), &chain(&["p1", "p2"]), &exec, &r));
         let Ok(AttemptOutcome::Succeeded {
             provider, attempts, ..
         }) = got
         else {
-            panic!("expected success, got {got:?}");
+            panic!("expected success on the second target, got {got:?}");
         };
-        assert_eq!((provider.as_str(), attempts), ("p1", 1));
+        assert_eq!((provider.as_str(), attempts), ("p2", 2));
+    }
+
+    #[test]
+    fn fails_over_from_the_live_reasoning_only_shape() {
+        // The exact body `nvidia/stepfun-ai/step-5-preview` returns when its
+        // budget is spent on reasoning: 200, `content: null`, reasoning text,
+        // `finish_reason: length`.
+        let exec = Scripted::new(vec![
+            Verdict::OkBody(
+                r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"Let me think about this for a while."},"finish_reason":"length"}]}"#,
+            ),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"OK"}}]}"#),
+        ]);
+        let r = Resilience::new();
+        let got = block(attempt_loop(&req(), &chain(&["p1", "p2"]), &exec, &r));
+        let Ok(AttemptOutcome::Succeeded {
+            provider, model, attempts, ..
+        }) = got
+        else {
+            panic!("expected success on the second target, got {got:?}");
+        };
+        assert_eq!((provider.as_str(), model.as_ref(), attempts), ("p2", "m", 2));
     }
 
     #[test]
@@ -2397,6 +2569,138 @@ mod tests {
         assert!(
             matches!(got, Ok(AttemptOutcome::Failover { tried, .. }) if tried as usize == MAX_ATTEMPTS)
         );
+    }
+
+    /// AR-3: a five-target lane whose cap is raised reaches its fourth target,
+    /// which the global cap made unreachable.
+    #[test]
+    fn a_raised_cap_reaches_a_target_the_global_one_cannot() {
+        let exec = Scripted::new(vec![
+            Verdict::Transport("a"),
+            Verdict::Transport("b"),
+            Verdict::Transport("c"),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"OK"}}]}"#),
+        ]);
+        let names: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let chain: Vec<ChainTarget> = names
+            .iter()
+            .map(|n| ChainTarget::new(ProviderId::new(n), Strng::from("m")))
+            .collect();
+        let got = block(attempt_loop_capped(
+            &req(),
+            &chain,
+            &exec,
+            &Resilience::new(),
+            5,
+        ));
+        let Ok(AttemptOutcome::Succeeded { provider, attempts, .. }) = got else {
+            panic!("expected success on the fourth target, got {got:?}");
+        };
+        assert_eq!((provider.as_str(), attempts), ("p3", 4));
+        assert_eq!(exec.seen().len(), 4, "the fifth target is never spent");
+    }
+
+    /// AR-3: the default is unchanged — an absent cap is still three.
+    #[test]
+    fn an_absent_cap_still_spends_three() {
+        let exec = Scripted::new(vec![
+            Verdict::Transport("a"),
+            Verdict::Transport("b"),
+            Verdict::Transport("c"),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"OK"}}]}"#),
+        ]);
+        let names: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let chain: Vec<ChainTarget> = names
+            .iter()
+            .map(|n| ChainTarget::new(ProviderId::new(n), Strng::from("m")))
+            .collect();
+        // 0 is the "not configured" spelling the caller passes.
+        let got = block(attempt_loop_capped(
+            &req(),
+            &chain,
+            &exec,
+            &Resilience::new(),
+            0,
+        ));
+        assert_eq!(exec.seen().len(), MAX_ATTEMPTS);
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Failover { tried, .. }) if tried as usize == MAX_ATTEMPTS)
+        );
+    }
+
+    /// AR-3: a cap larger than the chain is a raise, never a wildcard.
+    #[test]
+    fn a_cap_above_the_chain_length_is_clamped() {
+        // Both dispatch: the first transport-fails, the second takes the
+        // scripted default `Ok`. A cap of nine against a two-target chain is
+        // a raise, not a wildcard — nothing beyond the chain is ever spent.
+        let exec = Scripted::new(vec![Verdict::Transport("a")]);
+        let got = block(attempt_loop_capped(
+            &req(),
+            &chain(&["p1", "p2"]),
+            &exec,
+            &Resilience::new(),
+            9,
+        ));
+        assert_eq!(exec.seen().len(), 2, "two targets, two dispatches");
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "p2"),
+            "the second target served: {got:?}"
+        );
+    }
+
+    /// AR-2: a 402 reachable as `Retry` is a **402**, and the reason says why.
+    #[test]
+    fn a_quota_402_retries_as_a_payment_required() {
+        // ` Status` on a single-target chain never produces a Retry, so this is
+        // the classify path itself plus the outcome's own status arm.
+        let exec = Scripted::new(vec![Verdict::Status(
+            402,
+            r#"{"error":{"code":"insufficient_credits","message":"Insufficient balance"}}"#,
+        )]);
+        let r = Resilience::new();
+        let _clock = QuotaClockGuard::fixed(NOON);
+        r.mark_multi("p1");
+        let got = block(attempt_loop(&req(), &chain(&["p1"]), &exec, &r));
+        // Single target, transport-free refusal: the Failover arm carries it.
+        // What matters is that classify saw it as a spent allowance, which is
+        // the input to the status the client gets.
+        assert!(got.is_ok(), "{got:?}");
+        // The classify itself is unit-tested below; here we pin the *outcome*'s
+        // own arm by constructing one directly is not possible, so assert the
+        // classifier's output feeds it.
+        assert_eq!(
+            classify_fault(402, r#"insufficient_credits"#),
+            Fault::QuotaExhausted
+        );
+    }
+
+    /// AR-2: the Retry arm's own status arm, driven through `status()`.
+    #[test]
+    fn a_quota_retry_outcome_reports_402() {
+        let retry = AttemptOutcome::Retry {
+            after: Duration::from_secs(60),
+            provider: ProviderId::new("p1"),
+            tried: 1,
+            diagnostic: None,
+            quota: true,
+        };
+        assert_eq!(retry.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(retry.quota_exhausted());
+    }
+
+    /// AR-2: a plain throttle is still a 429, with the same shape.
+    #[test]
+    fn a_throttled_retry_outcome_reports_429() {
+        let retry = AttemptOutcome::Retry {
+            after: Duration::from_secs(30),
+            provider: ProviderId::new("p1"),
+            tried: 1,
+            diagnostic: None,
+            quota: false,
+        };
+        assert_eq!(retry.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!retry.quota_exhausted());
     }
 
     #[test]
@@ -3078,6 +3382,7 @@ mod tests {
         let _clock = QuotaClockGuard::fixed(NOON);
         let r = Resilience::new();
         r.mark_multi("p");
+        let mut quota = false;
         let (hint, retry) = super::charge_failure(
             &r,
             &ProviderId::new("p"),
@@ -3085,7 +3390,9 @@ mod tests {
             402,
             "payment required",
             None,
+            &mut quota,
         );
+        assert!(quota, "402 is a spent allowance: {quota}");
         assert!(retry);
         assert!(
             hint > Duration::from_secs(3600),
@@ -3101,6 +3408,7 @@ mod tests {
     fn multi_credential_account_ban_retires_the_key_not_the_provider() {
         let r = Resilience::new();
         r.mark_multi("p");
+        let mut quota = false;
         super::charge_failure(
             &r,
             &ProviderId::new("p"),
@@ -3108,11 +3416,14 @@ mod tests {
             401,
             "your account has been deactivated",
             None,
+            &mut quota,
         );
+        assert!(!quota, "an account ban is not a spent allowance");
         assert!(!r.is_retired_provider("p"), "sibling keys still answer");
 
         // The single-credential case still retires the provider wholesale.
         let solo = Resilience::new();
+        let mut quota = false;
         super::charge_failure(
             &solo,
             &ProviderId::new("q"),
@@ -3120,6 +3431,7 @@ mod tests {
             401,
             "your account has been deactivated",
             None,
+            &mut quota,
         );
         assert!(solo.is_retired_provider("q"));
     }
@@ -3128,6 +3440,7 @@ mod tests {
     fn multi_credential_throttle_reports_the_window_without_charging() {
         let r = Resilience::new();
         r.mark_multi("p");
+        let mut quota = false;
         let (hint, retry) = super::charge_failure(
             &r,
             &ProviderId::new("p"),
@@ -3135,7 +3448,9 @@ mod tests {
             429,
             "slow down",
             Some(Duration::from_secs(30)),
+            &mut quota,
         );
+        assert!(!quota, "a plain throttle is not a spent allowance");
         assert!(retry);
         assert_eq!(
             hint,

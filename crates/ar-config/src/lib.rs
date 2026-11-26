@@ -431,6 +431,21 @@ pub struct ProviderCfg {
     /// cycling is the default, not an option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<String>>,
+    /// The models this provider's row admits, as an **allowlist**.
+    ///
+    /// AR-6. The router accepted and silently discarded this key for its whole
+    /// life: an operator writing free-tier constraints believed they were
+    /// constraining something. Absent means the registry catalog is the
+    /// authority (every model the provider declares), which is every config
+    /// written before the field existed. Empty is a *refusal*: the provider is
+    /// configured but serves nothing, which is how a row is parked without
+    /// deleting its credentials.
+    ///
+    /// A combo target naming a model outside this list fails **at load**, with
+    /// the provider and model named, rather than at request time with a
+    /// 404 — a lane the router cannot walk is a config bug, not a runtime one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
 }
 
 impl ProviderCfg {
@@ -590,6 +605,23 @@ pub struct Combo {
     /// is a claim no model makes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u32>,
+    /// How many dispatches this combo may spend before the chain gives up.
+    ///
+    /// AR-3. The router's global cap is [`ar_route::MAX_ATTEMPTS`] (3), which
+    /// a five-target lane cannot reach: targets 4 and 5 are unreachable in one
+    /// request when the first three dispatch and fail, healthy or not. Naming a
+    /// larger number here lets a long lane be walked to its end.
+    ///
+    /// The ceiling is always `min(fallback_chain.len(), this)`, so a value
+    /// larger than the chain is harmless — it is a raise, never a wildcard.
+    /// Absent means the global cap, which is every config written before this
+    /// field existed, so an omitted value routes exactly as it did.
+    ///
+    /// Raise it with care: each extra dispatch spends another round trip, and a
+    /// lane whose head is dead pays its dead head's latency before it reaches
+    /// the target that answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<usize>,
 }
 
 impl<'de> Deserialize<'de> for Combo {
@@ -618,6 +650,8 @@ impl<'de> Deserialize<'de> for Combo {
             #[serde(default)]
             context_length: Option<u32>,
             #[serde(default)]
+            max_attempts: Option<usize>,
+            #[serde(default)]
             steps: Vec<ComboStep>,
         }
 
@@ -644,6 +678,7 @@ impl<'de> Deserialize<'de> for Combo {
             compression: wire.compression,
             judge_model: wire.judge_model,
             context_length: wire.context_length,
+            max_attempts: wire.max_attempts,
         })
     }
 }
@@ -1838,6 +1873,17 @@ impl Config {
     pub fn declares(&self, id: &str) -> bool {
         self.providers.iter().any(|p| p.id == id)
             || self.custom_providers.iter().any(|c| c.id == id)
+    }
+
+    /// The `providers:` row for `id`, when the config declares one.
+    ///
+    /// AR-6: the caller wants a row's `models:` allowlist, which only the
+    /// `providers:` list carries — a `custom_providers:` row has no such
+    /// column and is not an allowlist of its own. `None` therefore means
+    /// "nothing declared an allowlist", which is the field's own default.
+    #[must_use]
+    pub fn provider(&self, id: &str) -> Option<&ProviderCfg> {
+        self.providers.iter().find(|p| p.id == id)
     }
 }
 

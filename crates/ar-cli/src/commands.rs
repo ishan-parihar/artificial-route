@@ -2257,7 +2257,8 @@ fn providers_add(cli: &Cli, args: &crate::cli::AddProviderArgs) -> anyhow::Resul
             id: id.to_owned(),
             key: id.to_owned(),
             keys: None,
-        });
+        models: None,
+    });
     }
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     let section = import::render_providers_section(&rows)?;
@@ -4046,6 +4047,7 @@ fn combo_add(cli: &Cli, args: &AddComboArgs) -> anyhow::Result<()> {
         compression: None,
         context_length: args.context_length,
         judge_model: None,
+        max_attempts: None,
     });
     // The candidate is checked too: this is where a target whose provider no
     // provider serves and a duplicate id are refused, on the document about to
@@ -8179,6 +8181,7 @@ mod tests {
             compression: None,
             context_length: None,
             judge_model: None,
+            max_attempts: None,
         };
         let rows: Vec<Combo> = cfg
             .combos
@@ -8312,6 +8315,7 @@ mod tests {
             compression: None,
             context_length: None,
             judge_model: None,
+            max_attempts: None,
         });
         let row = crate::import::render_combo_block(next.combos.last().unwrap()).unwrap();
         let after_add = append_combo_row(yaml, &row);
@@ -8359,6 +8363,7 @@ mod tests {
             compression: None,
             context_length: None,
             judge_model: None,
+            max_attempts: None,
         };
         let rows: Vec<Combo> = cfg
             .combos
@@ -9477,7 +9482,8 @@ mod tests {
                 steps: vec![],
                 compression: None,
                 judge_model: None,
-                context_length: None,
+
+                max_attempts: None,                context_length: None,
             }],
             &registry().clone(),
         );

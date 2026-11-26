@@ -352,6 +352,13 @@ pub struct RouteCombo {
     /// [`RouteCombo::context_length`] for why that is the default and what it
     /// costs.
     pub context_length: Option<u32>,
+    /// How many dispatches this combo may spend before the chain gives up.
+    ///
+    /// AR-3. The loop's global cap is three, which a five-target lane cannot
+    /// reach: targets four and five are unreachable when the first three
+    /// dispatch and fail, healthy or not. `None` means the global cap, which is
+    /// every combo written before the field existed.
+    pub max_attempts: Option<usize>,
 }
 
 impl RouteCombo {
@@ -380,6 +387,7 @@ impl RouteCombo {
             compression: None,
             judge_model: None,
             context_length: None,
+            max_attempts: None,
         }
     }
 
@@ -817,6 +825,9 @@ impl ServerConfig {
             // derive, and it is the only way a combo advertises above the
             // smallest window its chain happens to touch.
             route.context_length = combo.context_length;
+            // Carried verbatim too (AR-3): the caller resolves the cap against
+            // the chain length, because only the caller knows the chain.
+            route.max_attempts = combo.max_attempts;
             if let Some(compression) = combo.compression {
                 route.compression = Some(compression.step());
             }
@@ -1587,6 +1598,41 @@ pub enum ComboError {
     /// A `custom_providers:` node could not be merged into the catalog.
     #[error(transparent)]
     CustomProvider(#[from] ar_registry::MergeError),
+
+    /// A combo target names a model the provider's row does not admit.
+    ///
+    /// AR-6. The provider's `models:` list is an allowlist, and the field was
+    /// silently discarded for this build's whole life: an operator writing
+    /// free-tier constraints believed they were constraining something. This
+    /// makes the belief true, and fails at *load* rather than at request time
+    /// — a lane the router cannot walk is a config bug, and the operator
+    /// should read it in `aroute doctor`, not get a 404 per request.
+    #[error(
+        "combo target {target:?} names model {model:?}, which provider {provider:?} does not admit (its `models:` list is {allowed:?})"
+    )]
+    ModelNotAdmitted {
+        /// The target string as written.
+        target: String,
+        /// The provider id parsed out of it.
+        provider: String,
+        /// The model the target names.
+        model: String,
+        /// The provider row's `models:` list, for the operator's reference.
+        allowed: Vec<String>,
+    },
+}
+
+/// Whether a provider row's `models:` allowlist admits `model`.
+///
+/// `None` is the registry catalog's own authority: every model the provider
+/// declares, which is every config written before the field existed. An empty
+/// list admits nothing — a row parked with its credentials intact.
+/// Matching is exact and case-sensitive, the way a target is written.
+fn admits_model(allowed: Option<&[String]>, model: &str) -> bool {
+    match allowed {
+        None => true,
+        Some(list) => list.iter().any(|m| m == model),
+    }
 }
 
 /// Resolves one `provider/model` string into a routable target, registering its
@@ -1674,6 +1720,25 @@ fn resolve_target(
             target: target.to_owned(),
             provider: provider.to_owned(),
         })?;
+
+    // AR-6: the provider row's `models:` allowlist, enforced here so a combo
+    // naming a model the row does not admit fails the *config file* rather
+    // than costing a request. Both a `targets:` and a `pool:` entry come
+    // through this function, so a bench entry is held to the same rule.
+    if !admits_model(
+        cfg.provider(provider).and_then(|row| row.models.as_deref()),
+        model,
+    ) {
+        return Err(ComboError::ModelNotAdmitted {
+            target: target.to_owned(),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            allowed: cfg
+                .provider(provider)
+                .and_then(|row| row.models.clone())
+                .unwrap_or_default(),
+        });
+    }
 
     if !providers.iter().any(|p| p.id.as_str() == provider) {
         let mut entry = match anonymous_entry(cfg, provider, def) {
@@ -2977,6 +3042,52 @@ combos:
         assert!(matches!(
             ServerConfig::from_ar_config(&cfg, None, None, false, None),
             Err(ComboError::UnknownProvider { .. })
+        ));
+    }
+
+    /// AR-6: a provider row's `models:` list is an allowlist, and a combo
+    /// naming a model outside it fails the file rather than the request.
+    #[test]
+    fn refuses_a_target_the_provider_row_does_not_admit() {
+        let yaml = "keys:\n  cline: k\nproviders:\n  - id: cline\n    key: cline\n    models:\n      - nvidia/nemotron-3.5-super-vl:free\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - cline/other/model\n";
+        let cfg = parse(yaml).expect("config parses");
+        let got = ServerConfig::from_ar_config(&cfg, None, None, false, None);
+        assert!(
+            matches!(&got, Err(ComboError::ModelNotAdmitted { model, .. }) if model == "other/model"),
+            "the model is named in the error: {got:?}"
+        );
+    }
+
+    /// AR-6: a listed model still loads, so the field is a filter and not a
+    /// blanket refusal.
+    #[test]
+    fn admits_a_target_the_provider_row_lists() {
+        let yaml = "keys:\n  cline: k\nproviders:\n  - id: cline\n    key: cline\n    models:\n      - nvidia/nemotron-3.5-super-vl:free\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - cline/nvidia/nemotron-3.5-super-vl:free\n";
+        let cfg = parse(yaml).expect("config parses");
+        assert!(
+            ServerConfig::from_ar_config(&cfg, None, None, false, None).is_ok(),
+            "a listed model loads"
+        );
+    }
+
+    /// AR-6: an absent list is the registry catalog's authority, which is every
+    /// config written before the field existed.
+    #[test]
+    fn an_absent_models_list_admits_anything_the_registry_does() {
+        let yaml = "keys:\n  nvidia: k\nproviders:\n  - id: nvidia\n    key: nvidia\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - nvidia/moonshotai/kimi-k3\n";
+        let cfg = parse(yaml).expect("config parses");
+        assert!(ServerConfig::from_ar_config(&cfg, None, None, false, None).is_ok());
+    }
+
+    /// AR-6: the same rule holds for a `pool:` entry, because both halves come
+    /// through one resolver.
+    #[test]
+    fn holds_a_pool_entry_to_the_same_allowlist() {
+        let yaml = "keys:\n  cline: k\nproviders:\n  - id: cline\n    key: cline\n    models:\n      - nvidia/nemotron-3.5-super-vl:free\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - cline/nvidia/nemotron-3.5-super-vl:free\n    pool:\n      - cline/other/model\n";
+        let cfg = parse(yaml).expect("config parses");
+        assert!(matches!(
+            ServerConfig::from_ar_config(&cfg, None, None, false, None),
+            Err(ComboError::ModelNotAdmitted { .. })
         ));
     }
 

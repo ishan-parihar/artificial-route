@@ -300,6 +300,7 @@ fn build(row: &Row, data: &ComboData, graph: &ComboGraph<'_>) -> Result<Combo, S
         compression: None,
         judge_model: None,
         context_length: data.context_length,
+        max_attempts: None,
     })
 }
 

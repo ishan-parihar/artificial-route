@@ -83,7 +83,7 @@ mod resilience;
 mod simulate;
 mod strategy;
 
-pub use attempt::attempt_loop_with_pins;
+pub use attempt::{attempt_loop_capped, attempt_loop_capped_with_pins, attempt_loop_with_pins};
 pub use attempt::{AbortReport, AttemptDiagnostic, AttemptOutcome, MAX_ATTEMPTS, attempt_loop};
 pub use auto::{
     AUTO_VARIANTS, AccountTier, AutoCandidate, AutoCombo, AutoSelector, AutoVariant, CircuitState,
