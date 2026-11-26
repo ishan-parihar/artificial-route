@@ -224,8 +224,24 @@ impl TraceWriter {
     }
 
     /// Queues one pre-formatted line, dropping it if the buffer is full.
+    /// Queues one **line**, terminated.
+    ///
+    /// A `.jsonl` file is a database whose only constraint is the record
+    /// terminator, and for this build's whole life `emit` wrote the caller's
+    /// string verbatim — so every trace file was a single unterminated line
+    /// with ~26,000 JSON objects concatenated inside it. `wc -l` reported 0,
+    /// a per-line parse failed, and every grep for one record matched the
+    /// whole file. The data was never lost; its rows were unreadable.
+    ///
+    /// Terminating here rather than at the caller makes every future caller
+    /// correct by construction: the seam owns the format.
     pub fn emit(&self, line: &str) {
-        let _ = self.tx.try_send(line.as_bytes().to_vec());
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        if !line.ends_with('\n') {
+            bytes.push(b'\n');
+        }
+        let _ = self.tx.try_send(bytes);
     }
 
     /// Batches this writer buffers before dropping.
