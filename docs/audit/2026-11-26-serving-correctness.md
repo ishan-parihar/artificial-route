@@ -658,3 +658,61 @@ target that cannot dispatch.
 - **18 — AA conflict for kimi**: the outline said `pending` cites 46 vs
   `model-quality.yaml`'s 34. Measured: the current `pending` rows carry
   `aa: None`. The finding was already stale; no change made.
+
+---
+
+# Lane edits — 2026-11-27 (operator-approved, §0)
+
+**1. `fast-quality` membership, per the extended rule 0c.**
+`kilocode/nvidia/nemotron-3.5-super-vl` (AA 14) and `groq/qwen/qwen3.8-27b`
+(AA 28) removed. Neither is a quality-reasoning model. The declared preference
+for nemotron was **already** `small-stack only; never large or fast` — the live
+config was violating its own rule. `groq/qwen/qwen3.8-27b` gained the same rule.
+Rule 0c extended: *an objective is a membership rule, not only an order rule.*
+
+**2. `ernie-5.5-flash-preview:free` in two lanes.**
+Measured at 100k-token prefill: 4 262 ms median over 3 samples, answering
+correctly. `aroute`'s cline path unwraps `{"data":{…}}` before the router sees
+it (`exec.rs:889`), so the model serves through the router, not just direct.
+- `small-stack` position 3 — behind groq, ahead of step-5.
+- `large-stack` position 6 (last) — and `max_attempts` raised 5 → 6, because a
+  sixth target at a five-attempt cap is unreachable. This is the AR-3 defect
+  caught in the wild: without the raise the added entry would be dead config.
+
+**3. `fast-quality` rebuilt, 3 → 5 targets.**
+`tokenharbor/deepseek-v4.1-flash:free` (AA 32, free, 4 958 ms) at position 1,
+ahead of the paid `experiential-labs/deepseek-v4.1-flash` route to the **same
+model**. That model is large-stack's head and fast-quality's AA-32 member, and
+its only route was a paid EL model on a daily quota — when the quota cooled,
+both lanes lost their head. The free route is billed only when it fails.
+`max_attempts: 5` restored for the five-target chain.
+
+Final `fast-quality`:
+`tokenharbor/deepseek-v4.1-flash:free` (32, free) → `EL/gpt-6-luna` (31) →
+`nvidia/step-5-preview` (29) → `EL/deepseek-v4.1-flash` (32, paid) →
+`cline/ernie-5.5-flash-preview:free` (29, free).
+
+**`max_attempts` summary:** `large-stack` 6, `fast-quality` 5, `small-stack`
+default 3. Every chain is now at least as long as its cap.
+
+## Two things the refactor exposed
+
+**The AR-6 allowlist caught a real mistake.** Adding ernie to a lane was
+refused at load — `cline`'s `models:` list admitted only nemotron — and
+`aroute.service` failed to start rather than route to an unadmitted model. The
+list was extended. This is the first time that gate caught a genuine error
+instead of a hypothetical one.
+
+**`groq/qwen3.8-27b` returns 413 at harness size.** It is position 2 of
+`small-stack` (speed-first), and a 100k-token prefill is refused with
+`Request too large for model`. A speed lane whose number-two target cannot
+accept the workload is a membership problem, not an ordering one. Left at
+position 2 pending the operator's ruling, and flagged rather than silently
+reordered.
+
+## Still open, unchanged
+
+`AR_MASTER_KEY` (blocks the credential store and kilocode's OAuth login), the
+dashboard's 3-vs-16 combo divergence (`combos-guard` red by design), the lane
+table's `large-stack` head still naming `or-agentic/…kimi-k3.1-pro` (402 on
+every sample), and trace retention.
