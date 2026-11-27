@@ -716,3 +716,46 @@ reordered.
 dashboard's 3-vs-16 combo divergence (`combos-guard` red by design), the lane
 table's `large-stack` head still naming `or-agentic/…kimi-k3.1-pro` (402 on
 every sample), and trace retention.
+
+---
+
+# Context-floor enforcement — 2026-11-27 (operator directive)
+
+Rule: **`large-stack` and `fast-quality` members must support 1M context;
+`small-stack` members must support 256k.** A lane's declared `context_length`
+is a claim about *every* member, so a member that cannot take it makes the
+whole lane's advertised number false.
+
+Measured against each provider's own limit rather than assumed — the registry
+carries no per-model windows, so the router's own attempt log is the evidence:
+
+| Target | Evidence | Verdict |
+|---|---|---|
+| `nvidia/minimaxai/minimax-m3.1-flash` | combo declares **262144** | removed from `large-stack` |
+| `groq/qwen/qwen3.8-27b` | **413 below 58k** (router log: `status=413` at a 58k prefill) | removed from `small-stack` |
+| `cline/baidu/ernie-5.5-flash-preview:free` | **500 above ~58k** on the cline gateway | removed from `small-stack` |
+| `tokenharbor/deepseek-v4.1-flash:free` | provider `/models`: **1048576** | passes |
+| `nvidia/stepfun-ai/step-5-preview`, EL models, `pgsgrove` | 1048576 | pass |
+
+Result:
+- `large-stack` 6 → 5 members (`max_attempts` back to 5), all 1M.
+- `fast-quality` unchanged — all five members are 1M already.
+- `small-stack` 5 → 3 members: `kilocode/nemotron-3.5-super-vl:free`,
+  `nvidia/step-5-preview`, `EL/gpt-6-luna`.
+
+**The consequence, stated plainly:** `small-stack` has now lost its only
+genuinely fast target. groq served short prompts in ~0.4 s and ernie in ~4 s;
+what remains is step-5 and gpt-6-luna, which are the same models the other
+two lanes hold. The lane still satisfies the context rule and still carries
+its AA floor, but it no longer does what its name says. If that is not what
+the operator wants, the fix is a stated minimum speed rather than a context
+floor — the two rules pull in opposite directions for this lane.
+
+## Also in this pass
+
+The lane table now mirrors the live config exactly for all three lanes. It had
+been drifting for days: `large-stack`'s head was `or-agentic/…kimi-k3.1-pro`
+(a provider removed from the config, 402 on every sample), and `small-stack`
+carried `laguna-xs-2.1`, `mistral-1t` and `pgspgrove` entries the live config
+does not. With the table and the config in agreement, `stack-lanes apply` would
+now be a no-op instead of a revert.
