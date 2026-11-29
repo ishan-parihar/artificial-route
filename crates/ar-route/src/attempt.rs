@@ -835,7 +835,41 @@ fn charge_failure(
         // the backoff and honours `Retry-After`. For multi-credential providers,
         // the executor cools the refused key and rotates, so the router cools
         // nothing and a fresh key's very next request still routes.
-        Fault::Throttled if multi => (retry_after.unwrap_or(DEFAULT_BASE_BACKOFF), true),
+        //
+        // *Nothing* was the defect. A provider whose pool refuses one key at a
+        // time published no signal a model-scoped table could act on, so a
+        // target shared across four combos accumulated no state at all and the
+        // next request walked straight back into it — the recorded storm's
+        // exact shape. So the strikes are counted now, and once every
+        // credential has refused there is nothing left to blame but the model.
+        //
+        // A `Retry-After` header short-circuits the count: the upstream has
+        // already scoped the refusal itself, and its stated window is exact, so
+        // it takes the non-escalating lock rather than our own curve.
+        Fault::Throttled if multi => {
+            let pooled = retry_after.is_some() || resilience.note_multi_throttle(provider, model);
+            if pooled {
+                let cooldown = match retry_after {
+                    Some(after) => resilience.lock_model_exact(
+                        provider,
+                        model,
+                        LockReason::Throttled,
+                        after.max(DEFAULT_BASE_BACKOFF),
+                    ),
+                    None => resilience.lock_model(
+                        provider,
+                        model,
+                        LockReason::Throttled,
+                        LOCKOUT_BASE_COOLDOWN,
+                    ),
+                };
+                (cooldown, true)
+            } else {
+                // One credential refused out of several: the executor's own
+                // per-key cooldown owns this, and the target stays routable.
+                (retry_after.unwrap_or(DEFAULT_BASE_BACKOFF), true)
+            }
+        }
         // A throttle (429) on a single-credential provider is one model's rate
         // limit until proven otherwise. Upstream rate limits (RPM/TPM, model
         // concurrency, or free-tier quotas) are per-model; cooling the provider
@@ -1176,6 +1210,13 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
                         // closes the breaker, since a working call is proof the
                         // provider is back.
                         resilience.record_success(provider.as_str());
+                        // A successful dispatch is also proof the model itself
+                        // is answering, so the multi-credential strike count for
+                        // this `provider:model` is wiped. Without it a target
+                        // that throttles intermittently would bank strikes
+                        // across minutes and eventually lock while still
+                        // healthy.
+                        resilience.clear_multi_strikes(provider.as_str(), model);
                         // A non-stream body is whole here, so the breaker is credited
                         // now. A stream's verdict waits for its body to end (R5):
                         // `settle_stream` takes it in the server, where the body is read.
@@ -2683,7 +2724,7 @@ mod tests {
         )]);
         let r = Resilience::new();
         let _clock = QuotaClockGuard::fixed(NOON);
-        r.mark_multi("p1");
+        r.mark_multi("p1", 2);
         let got = block(attempt_loop(&req(), &chain(&["p1"]), &exec, &r));
         // Single target, transport-free refusal: the Failover arm carries it.
         // What matters is that classify saw it as a spent allowance, which is
@@ -2970,7 +3011,7 @@ mod tests {
     #[test]
     fn a_restricted_organization_retires_nothing_when_siblings_answer() {
         let r = Resilience::new();
-        r.mark_multi("groq");
+        r.mark_multi("groq", 2);
         let mut quota = false;
         let (cooldown, retry) = super::charge_failure(
             &r,
@@ -3300,7 +3341,7 @@ mod tests {
         // multi, a 429 on the first model is the refused *key's* cooldown —
         // the sibling model dispatches, in the same request.
         let r = Resilience::new();
-        r.mark_multi("nvidia");
+        r.mark_multi("nvidia", 2);
         let exec = Scripted::new(vec![PLAIN_429, Verdict::Ok]);
         let Ok(AttemptOutcome::Succeeded { attempts, .. }) = block(attempt_loop(
             &req(),
@@ -3414,7 +3455,7 @@ mod tests {
     #[test]
     fn multi_credential_keys_isolate_an_auth_refusal() {
         let r = Resilience::new();
-        r.mark_multi("nvidia");
+        r.mark_multi("nvidia", 2);
         let exec = Scripted::new(vec![Verdict::Status(401, "bad token"), Verdict::Ok]);
         let Ok(AttemptOutcome::Succeeded { attempts, .. }) = block(attempt_loop(
             &req(),
@@ -3440,7 +3481,7 @@ mod tests {
         // A 5xx on one model locks that model (docs/22, D1). The sibling is
         // tried in the same request, and the provider itself is not cooled.
         let r = Resilience::new();
-        r.mark_multi("nvidia");
+        r.mark_multi("nvidia", 2);
         let exec = Scripted::new(vec![Verdict::Status(500, "boom"), Verdict::Ok]);
         let got = block(attempt_loop(
             &req(),
@@ -3464,7 +3505,7 @@ mod tests {
     fn multi_credential_quota_spares_the_model() {
         let _clock = QuotaClockGuard::fixed(NOON);
         let r = Resilience::new();
-        r.mark_multi("p");
+        r.mark_multi("p", 2);
         let mut quota = false;
         let (hint, retry) = super::charge_failure(
             &r,
@@ -3490,7 +3531,7 @@ mod tests {
     #[test]
     fn multi_credential_account_ban_retires_the_key_not_the_provider() {
         let r = Resilience::new();
-        r.mark_multi("p");
+        r.mark_multi("p", 2);
         let mut quota = false;
         super::charge_failure(
             &r,
@@ -3520,9 +3561,13 @@ mod tests {
     }
 
     #[test]
-    fn multi_credential_throttle_reports_the_window_without_charging() {
+    fn multi_credential_throttle_honours_the_upstream_window_without_cooling_the_provider() {
+        // An upstream-stated `Retry-After` means the upstream has already
+        // scoped the refusal itself, so it takes the exact window and the
+        // non-escalating lock. The provider key stays clear either way: a
+        // shared credential must not be cooled for one model's throttle.
         let r = Resilience::new();
-        r.mark_multi("p");
+        r.mark_multi("p", 2);
         let mut quota = false;
         let (hint, retry) = super::charge_failure(
             &r,
@@ -3540,7 +3585,13 @@ mod tests {
             Duration::from_secs(30),
             "upstream's window is the hint"
         );
-        assert!(!r.is_cooling("p"), "the router charged nothing");
+        assert!(!r.is_cooling("p"), "the provider key is not cooled");
+        // The model *is* charged: the upstream named a window, so waiting for
+        // the pool to drain would be ignoring what we were told.
+        assert!(
+            r.is_cooling_for("p", "m"),
+            "an upstream-stated window locks the model even on a multi-credential provider"
+        );
     }
 
     #[test]
@@ -3549,7 +3600,7 @@ mod tests {
         // On a multi-credential provider one model's failures must not tick the
         // shared provider breaker, so glm-5.3-flash (never failed) still serves.
         let r = Resilience::new();
-        r.mark_multi("nvidia");
+        r.mark_multi("nvidia", 2);
         let exec = Scripted::new(
             std::iter::repeat_n(
                 Verdict::Status(503, "upstream down"),
@@ -3594,7 +3645,7 @@ mod tests {
         // Open the provider breaker directly (simulating
         // minimax-m3.1-flash's 503s ticking the breaker to open).
         let r = Resilience::new();
-        r.mark_multi("nvidia");
+        r.mark_multi("nvidia", 2);
         for _ in 0..BreakerClass::Key.threshold() {
             r.record_provider_failure("nvidia", BreakerClass::default());
         }
@@ -3620,32 +3671,96 @@ mod tests {
         );
     }
 
-    /// The other half of the 429 problem, and the reason a saturated shared model
-    /// never cools.
+    /// The multi-credential arm's answer to a saturated shared model.
     ///
     /// `nvidia/stepfun-ai/step-5-preview` is routed to by four distinct combos
-    /// on a 7-credential provider, so it takes the multi arm. That arm returns a
-    /// cooldown but writes **nothing** to any table — and the caller never
-    /// treats a `(Duration, bool)` as a lock unless a table holds one. So the
-    /// next request to the same `provider:model` is dispatched to it again, at
-    /// full rate, with no record anywhere that the target just refused.
+    /// on a 7-credential provider, so it takes the multi arm. That arm used to
+    /// write **nothing** to any table, so a target shared across four combos
+    /// accumulated no state at all and the next request walked straight back
+    /// into it.
+    ///
+    /// It now counts strikes, one per credential, and charges the model once
+    /// the pool has refused. So the proof has to show both halves:
+    ///
+    /// - fewer refusals than the pool holds leaves the target routable, because
+    ///   one key throttling among seven is the executor's problem, not the
+    ///   model's;
+    /// - one refusal per credential locks it, because at that point nothing
+    ///   about a single key explains the refusal.
     ///
     /// The single-credential arm is spelled out beside it to make the contrast
     /// the finding rests on: same 429, same absent `Retry-After`, opposite
     /// outcome.
     #[test]
-    fn a_multi_credential_provider_never_cools_a_throttled_model() {
-        // Four 429s with no Retry-After, the recorded shape (2,422 of 2,426).
+    fn a_multi_credential_pool_that_exhausts_its_keys_cools_the_model() {
+        // Two credentials, so the second refusal is the last one the pool has.
         let exec = Scripted::new(vec![
-            Verdict::RateLimited(None),
-            Verdict::RateLimited(None),
             Verdict::RateLimited(None),
             Verdict::RateLimited(None),
             Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
         ]);
         let r = Resilience::new();
-        r.mark_multi("nvidia");
-        for _ in 0..4 {
+        r.mark_multi("nvidia", 2);
+
+        // Refusal one of two: the other key still answers, so the model stays
+        // routable and the executor's per-key cooldown owns this one.
+        let _ = block(attempt_loop(
+            &req(),
+            &targets(&[("nvidia", "step-5-preview")]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            !r.is_cooling_for("nvidia", "step-5-preview"),
+            "one refusal in a two-credential pool must not cool the model"
+        );
+
+        // Refusal two of two: the pool is out, so the model is charged.
+        let _ = block(attempt_loop(
+            &req(),
+            &targets(&[("nvidia", "step-5-preview")]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            r.is_cooling_for("nvidia", "step-5-preview"),
+            "once every credential has refused the model itself must be locked"
+        );
+
+        // Now the same 429 storm on a single-credential provider: identical
+        // inputs, and one refusal is already the whole pool.
+        let exec = Scripted::new(vec![
+            Verdict::RateLimited(None),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+        ]);
+        let r = Resilience::new();
+        let _ = block(attempt_loop(&req(), &targets(&[("pgsgrove", "m")]), &exec, &r));
+        assert!(
+            r.is_cooling_for("pgsgrove", "m"),
+            "the single-credential arm locks the model on the same 429"
+        );
+    }
+
+    /// A model that answers has not exhausted its pool, however often its
+    /// neighbours refused.
+    ///
+    /// This is the false positive the strike count has to avoid: without a
+    /// success clearing the count, a target that throttles intermittently
+    /// would bank strikes over minutes and lock while still healthy — the
+    /// opposite failure from the one the counter was added to fix.
+    #[test]
+    fn a_success_between_throttles_keeps_the_multi_credential_model_routable() {
+        // Deliberately alternating, and one pair of verdicts per loop call so
+        // the sequence is unambiguous: each call refuses once and then answers.
+        // Two consecutive loop calls therefore see two strikes with a success
+        // between them, and the success is what must keep the model routable.
+        let exec = Scripted::new(vec![
+            Verdict::RateLimited(None),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+        ]);
+        let r = Resilience::new();
+        r.mark_multi("nvidia", 2);
+        for _ in 0..5 {
             let _ = block(attempt_loop(
                 &req(),
                 &targets(&[("nvidia", "step-5-preview")]),
@@ -3655,26 +3770,7 @@ mod tests {
         }
         assert!(
             !r.is_cooling_for("nvidia", "step-5-preview"),
-            "four consecutive 429s on the multi arm leave no lock: the fifth \
-             request is dispatched to the target that just refused it"
-        );
-        assert!(
-            exec.seen().len() >= 4,
-            "every one of the four requests paid a round trip"
-        );
-
-        // Now the same 429 storm on a single-credential provider: identical
-        // inputs, and the target ends up locked.
-        let exec = Scripted::new(vec![
-            Verdict::RateLimited(None),
-            Verdict::RateLimited(None),
-            Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
-        ]);
-        let r = Resilience::new();
-        let _ = block(attempt_loop(&req(), &targets(&[("pgsgrove", "m")]), &exec, &r));
-        assert!(
-            r.is_cooling_for("pgsgrove", "m"),
-            "the single-credential arm locks the model on the same 429"
+            "a target that answers between refusals must never be locked"
         );
     }
 }
