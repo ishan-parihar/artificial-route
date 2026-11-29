@@ -426,7 +426,11 @@ explicit path (`crates/ar-config/src/lib.rs:1749`). `AR_CONFIG` is an
 false claim as `cli.rs:147-149`, smaller blast radius; it is fixed in step 3
 because it is the same edit.
 
-### B-4 — `aroute auth login` cannot resume across a process boundary — **BLOCKING**
+### B-4 — `aroute auth login` cannot resume across a process boundary — **SHIPPED 2026-11-30, commit `11ad7a4`**
+
+**How it landed.** Two flags on the existing verb rather than two subcommands: `aroute auth login --provider X --start` and `aroute auth login --complete --session <id> --code-or-url <s>` (`crates/ar-cli/src/auth.rs:765`, `:774`). Everything shipped as the section below designed it — the pending login is one credentials row named `pending-login/<uuid v4>` under the provider's own name as the AAD, encrypted under the master key already there; the TTL is enforced **at read**, not at exchange, and the pruner runs on `--start` only, because every decrypt is an argon2id derivation; single use is the removal **after** a successful exchange and before the token rows are written, so a paste that failed to parse or an exchange the provider refused leaves the row for the human to retry while a verifier the provider already accepted cannot replay; `--start` refuses a session pinning no `redirect_uri:`, which is the same refusal the single process gives with no loopback. Five tests and a live smoke (wrong `state` refuses without spending the row; a provider refusing the code leaves it for a retry). The single-process `--no-browser` stdin path is untouched and still the default.
+
+**The original finding, kept as history:**
 
 **Evidence.** The CLI flow is `crates/ar-cli/src/auth.rs:419-570`: build the
 PKCE request → print `url: <authorize url>` (`auth.rs:484`) → **wait
@@ -826,7 +830,9 @@ both have), C4 (bounded by `--limit`), and B-2.
 
 **Closes.** C2, B-3, and DR-8's doc half.
 
-### Step 4 — A resumable OAuth login in the CLI (B-4)
+### Step 4 — A resumable OAuth login in the CLI (B-4) — **SHIPPED 2026-11-30, commit `11ad7a4`**
+
+**How it landed.** The plan called for two subcommands; the implementation ships **two flags on the existing verb**, which is the same surface without a new command family: `aroute auth login --provider X --start` / `--complete --session <id> --code-or-url <s>` (`crates/ar-cli/src/auth.rs:765`, `:774`, args at `cli.rs:1036-1085`). Every requirement above is met: the verifier is encrypted under the master key in the credentials store as one row named `pending-login/<uuid v4>` (not a second on-disk format), single-use (the row is removed **after** a successful exchange and before the token rows are written — the plan's text said "on a successful exchange", and this is the refinement that makes a failed paste or a refused exchange retryable), TTL-pruned, and the single-process `--no-browser` stdin path is untouched and still the default. **Verification, as required:** five new tests (`auth.rs` `mod tests`) plus a live smoke against a scratch store — `--start` prints the url with an S256 challenge, a wrong `state` refuses without spending the row, a provider refusing the code leaves the row intact so a second `--complete` retries cleanly, and the flag conflicts refuse at clap. The **new-process** verification is satisfied structurally: `--start` and `--complete` are separate processes by construction, which is what the smoke exercised.
 
 **Change.** Two subcommands under `aroute auth login`, matching the MCP pair
 exactly:
@@ -886,7 +892,9 @@ host that never uses `--start` never writes one.
 **Closes.** C3, B-4, and the `oauth:` half of C1 (step 8 still owes the
 `oauth:` block itself).
 
-### Step 5 — A `keys` inspect surface, and an `arm-gate` that cannot silently overwrite (B-5)
+### Step 5 — A `keys` inspect surface, and an `arm-gate` that cannot silently overwrite (B-5) — **SHIPPED, verified against HEAD 2026-11-30**
+
+**How it landed.** `aroute keys list` (`crates/ar-cli/src/cli.rs:734`) reports the store's row names, the OAuth sessions, the revocation count and the gate's own state, and its help says plainly that the store keeps no table of issued tokens — a list would be a fabrication. `arm-gate` refuses to overwrite an existing `http-gate` row without `--force` (`cli.rs:823-833`, doc: "Without it, arming over a live gate is refused"). So DEC-4's answer is **yes, refuse without `--force`**, shipped.
 
 **Change.**
 1. **`aroute keys list`** — report, honestly:
@@ -929,7 +937,9 @@ subcommand. Both are additive.
 **Closes.** C1 (the `keys` subtree can now be inspected), and the "safely
 handle api keys management" half of the operator's goal.
 
-### Step 6 — A machine-readable output mode, a command catalog, and the release-feature decision (D-4, DR-2, DR-3, DR-9)
+### Step 6 — A machine-readable output mode, a command catalog, and the release-feature decision (D-4, DR-2, DR-3, DR-9) — **2 of the 3 shipped; the catalog half is still open**
+
+**How it landed.** The machine-readable half shipped: `pub json: bool` exists in ~14 arg structs (`cli.rs:473`, `:545`, `:863`, `:887`, `:1102`, `:1288`, `:1444`, `:1546`, `:1601`, `:1649`, `:1745`, …). **The release-feature decision (DEC-2) is answered in the tree** and it is *both*: `ar-cli/Cargo.toml:31-33` keeps `default = []` so no library consumer pulls `rmcp`, and the release build passes `--features mcp` (`.github/workflows/release.yml:153`) with an accept gate that fails a release whose binary has no `mcp` subcommand (`:168-169`) — so what users download **does** carry the MCP catalog. **Still open:** no `commands`/`list` catalog subcommand (`aroute list` and `aroute combos` exit 2) and no CLI-side `aroute commands --json` in the default build — D-4's catalog half.
 
 **Change.**
 1. **`aroute commands --json`** — a catalog derived from the clap tree
@@ -985,7 +995,9 @@ blast radius — hence §5 DEC-2.
 
 **Closes.** C5, D-3, D-4, DR-2, DR-6, DR-9.
 
-### Step 7 — Filters and pagination for the unbounded list commands (D-1, D-2, D-5, DR-5)
+### Step 7 — Filters and pagination for the unbounded list commands (D-1, D-2, D-5, DR-5) — **SHIPPED, verified against HEAD 2026-11-30**
+
+**How it landed.** `ListArgs` (`crates/ar-cli/src/cli.rs:454-504`) carries `--limit`, `--offset`, `--provider`, `--routable`, `--combo` beside `--fields`/`--full`, so `count: N of TOTAL` now reports the full row count with a page size that can differ (`crates/ar-cli/src/toon.rs:64-67`, `:70-81`). `Doctor` takes `--json`, `--status` (a `CheckStatusArg` ValueEnum of ok/skip/fail, `cli.rs:516-533`), `--limit` and `--offset` (`cli.rs:540-571`), with the help stating "doctor has no `--fields`: its three columns are the answer, not a projection of one" — which is the honest resolution of the step's item 2, not the `--fields` the plan sketched. DR-5's recommendation to **amend the doc** rather than change the list path was adopted: the 1,000-char cell clip stays deliberate. D-5's `--routable` filter is what the step asked for.
 
 **Change.**
 1. **`models`:** `--combo <id>`, `--provider <id>`, `--routable`, and
@@ -1025,7 +1037,9 @@ reverted by one line.
 
 **Closes.** C4, D-1, D-2, D-5, and the `count: N of TOTAL` clause of `docs/06:10`.
 
-### Step 8 — The three unreachable config sections (GAP 1, GAP 2, GAP 3)
+### Step 8 — The three unreachable config sections (GAP 1, GAP 2, GAP 3) — **SHIPPED, verified against HEAD 2026-11-30**
+
+**How it landed.** All three are reachable through the CLI, and each adopted the panel's semantics rather than inventing a second set. `OauthCommand::{List, Add, Remove}` (`crates/ar-cli/src/cli.rs:1661-1687`, impl `oauth add` at `commands.rs:3141`, round-trip tests at `commands.rs:11425`, `:11445`, `:11462`, `:11527`, `:11556`) writes the `oauth:` block; `aroute server show|set` writes `server:`; `aroute providers add` writes a `providers:` row with the `keys:` reference and the `AR_KEY_*` env line in the panel's own order, and refuses the same cases. The round-trip test per verb the step demanded exists.
 
 One decision each, with the semantics spelled out.
 
@@ -1170,6 +1184,20 @@ artifact's size and its idle RAM against the +<25 MB cap. `release.yml` was
 deliberately left unchanged by that pass so this decision stays the
 operator's.
 
+**DECIDED in the tree, 2026-11-30 — the alternative was taken: the feature ships.**
+The recommendation to ship `aroute commands --json` instead was overtaken by
+`release.yml:153`, which now passes `--features mcp` on the release build and
+fails the accept gate when the artifact has no `mcp` subcommand (`:168-169`).
+`ar-cli/Cargo.toml:31-33` still keeps `default = []`, so the `docs/06:60` gate
+(default `cargo tree` has no `rmcp`) survives untouched — the cost is paid only
+by the release artifact, which is where it was always meant to be paid. So the
+shipped binary carries the MCP surface and `install.sh`'s `claude mcp add`
+wiring is finally truthful (DR-9). **What the decision still owes** is the two
+numbers above — the artifact's size and its idle RAM against the `+<25 MB`
+cap, measured on a real release build rather than a dev one — and the CLI-side
+catalog (step 6's open half) is still worth building independently of this,
+because it needs no feature flag and serves the default build.
+
 ### DEC-3 — What should the spend verb be called?
 
 **Recommendation: `aroute cost-report`.**
@@ -1206,6 +1234,13 @@ $AR_HTTP_MASTER_KEY`, and step 5 updates `doctor`'s text accordingly. **The
 refusal must apply to the `--key` path too** — an operator bringing the store
 into line with the env is replacing a master, and the replacement should be
 explicit.
+
+**DECIDED, 2026-11-30: yes — and it is shipped.** `arm-gate` refuses to
+overwrite an existing `http-gate` row without `--force` (`crates/ar-cli/src/cli.rs:823-833`,
+doc: "Without it, arming over a live gate is refused"). The refusal covers the
+`--key` path as well as the fresh-random one, which is what the
+counter-argument above required: bringing the store into line with the env is
+still replacing a master.
 
 ### DEC-5 — Should `aroute import` refuse to overwrite a `config.yaml` that carries sections it cannot emit?
 
@@ -1246,6 +1281,12 @@ store actually holds; a true inventory is a separate, larger change.**
 `crates/ar-keys/src/revocations.rs:197-213`). The consequence is that a
 **lost** token is unrevokable — `keys revoke` needs the token itself
 (`cli.rs:346-355`) and the store keeps no record of what it issued.
+
+**DECIDED, 2026-11-30: no — the table is not built, and step 5 shipped the
+honest inventory instead.** `aroute keys list` reports row names, OAuth
+sessions, the revocation count and the gate state, and its help says plainly
+that the store keeps no table of issued tokens — a list would be a
+fabrication. The lost-token consequence stands as written above.
 
 Adding an issued-token table would fix that, and it would make `keys list`
 able to answer "which tokens are live, for which key id, until when?" — but
