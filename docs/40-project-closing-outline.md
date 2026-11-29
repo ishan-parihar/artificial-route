@@ -286,14 +286,17 @@ ceiling; the boot log names every armed ceiling with its key and window.
 **Release:** §0.6, one release per step in `docs/35` §5: Step 1 (delete the
 `sync` rpm carry) → Step 2 (remove the panel's Limits pane, the default-ceilings
 form and the mint `rpm` field) → Step 3 (documentation and state alignment) →
-Step 4 (remove `aroute limits set`) **only if** the operator rules it, per
-`docs/35` §7 decision 1 → Step 5 (disarm the engine) **only if** the operator
-rules it, per §7 decision 3. The **code half of D14** — `doctor` and the boot
+Step 4 (remove `aroute limits set`) **RULED NOT TAKEN 2026-11-30** per
+`docs/35` §7 decision 1 → Step 5 (disarm the engine) **RULED NOT TAKEN
+2026-11-30** per §7 decision 3. **Steps 1, 2 and 3 are SHIPPED (2026-11-30)**, so the
+phase's release sequence is complete and its end state is settled: four of the five
+write paths are deleted and the fifth is the CLI verb the operator ruled to keep. The **code half of D14** — `doctor` and the boot
 path naming every armed ceiling (`CAP-06`) — **SHIPPED** (this session, per
-`docs/38` Phase 3); see the P5 gate above. The rest of the phase — the panel's
-and `sync`'s write surfaces (register `CAP-01`, `CAP-02`) — is not shipped.
+`docs/38` Phase 3); see the P5 gate above. The panel's and `sync`'s write
+surfaces (register `CAP-01`, `CAP-02`) are **SHIPPED 2026-11-30** (`docs/35` Steps 1 and 2).
 
-**Two of the five steps are the operator's ruling, not the agent's** — see §3.
+**Both conditional steps were the operator's ruling, not the agent's** — §3
+records them as ruled and declined.
 
 ### Phase 3 — Make the CLI an agent-facing surface (agent; one release per step)
 
