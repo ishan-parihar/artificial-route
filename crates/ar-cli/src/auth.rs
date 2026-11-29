@@ -749,7 +749,7 @@ async fn start_login(cli: &crate::cli::Cli, args: &AuthLoginArgs) -> anyhow::Res
         &PendingLogin {
             provider: args.provider.clone(),
             verifier: request.verifier.clone(),
-            state: request.state.clone(),
+            state: request.state,
             redirect_uri: redirect_uri.clone(),
             expires_at: unix_now() + args.timeout,
         },

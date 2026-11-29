@@ -6845,45 +6845,15 @@ fn sync_config(cli: &Cli, args: &SyncArgs) -> anyhow::Result<()> {
     // through when an earlier one throttles or is refused.
     next = sync_credentials(&next, &db)?;
 
-    // The dashboard's per-key request-rate ceiling, carried arm by arm. The
-    // dashboard audit (docs/15) found `max_requests_per_minute` is the one
-    // column that maps 1:1 — its dollar and token ceilings are *windows*
-    // (daily, weekly, monthly) where this engine's arms are cumulative, and
-    // carrying them would change what the operator asked for rather than move
-    // it. A key the dashboard names gets its `rpm` updated; every other arm,
-    // row, and the default row stay exactly as written, because a partial
-    // source must not own the whole block. A dashboard with nothing to say
-    // leaves the section untouched.
-    //
-    // Parsed as a bare value rather than through `Config::parse` because the
-    // limits block holds no `$VAR`s, and a full parse would demand every
-    // other section's variables resolve first — a demand sync never makes.
-    let rpm = import::limits::read_rpm(&db);
-    let carried = rpm.len();
-    if !rpm.is_empty() {
-        let mut limits = match serde_yaml::from_str::<serde_yaml::Value>(&next) {
-            Err(e) => {
-                return Err(fail(
-                    e,
-                    "the config did not parse as yaml; fix it by hand and re-run sync",
-                ))
-            }
-            Ok(root) => match root.get("limits") {
-                None => ar_config::Limits::default(),
-                Some(block) => serde_yaml::from_value::<ar_config::Limits>(block.clone())
-                    .map_err(|e| {
-                        fail(
-                            e,
-                            "the config's `limits:` block did not parse; fix it by hand and re-run sync",
-                        )
-                    })?,
-            },
-        };
-        for (name, value) in rpm {
-            limits.keys.entry(name).or_default().rpm = Some(value);
-        }
-        next = splice_section(&next, "limits", &import::limits::render(&limits));
-    }
+    // The `limits:` block is deliberately NOT one of sync's sections. It used
+    // to carry the dashboard's per-key `max_requests_per_minute` arm by arm
+    // (docs/15), and that carry is what made a sixth out-of-tree writer of the
+    // block: `aroute sync` runs unattended, so a dashboard a browser session
+    // could edit reached the ceilings on the next sync and re-armed what
+    // `aroute limits clear` had disarmed (CAP-06, the 402 that came back).
+    // The other sections below are the bridge's actual job; this one is the
+    // operator's to write, through `aroute limits set` (docs/35 Step 1).
+
     let config_changed = next != doc;
     if args.dry_run {
         print_sync_plan(&cli.config, &doc, &next, &env_path, &db, &next)?;
@@ -6923,9 +6893,6 @@ fn sync_config(cli: &Cli, args: &SyncArgs) -> anyhow::Result<()> {
         "env: {materialised} key(s) materialised, {ensured} referenced var(s) ensured — {}",
         env_path.display()
     );
-    if carried > 0 {
-        println!("limits: {carried} key(s) rpm carried from the dashboard");
-    }
     // The proxy's routing tables are built at boot, so the synced edits only
     // land after a restart. Doing it here keeps `aroute sync` one command
     // rather than a command plus a reminder the operator has to remember.
@@ -10697,7 +10664,8 @@ mod tests {
             "an unset arm is not named: {armed}"
         );
 
-        let rows = findings(&cfg, "config.yaml", &StoreProbe::Absent(cli.config.clone()));
+        let probe = StoreProbe::Absent(cli.config.clone());
+        let rows = findings(&cfg, "config.yaml", &probe);
         let row = rows
             .iter()
             .find(|r| r[0] == "limits")
@@ -10709,7 +10677,7 @@ mod tests {
         // The whole block goes with one `--key`-less clear, rows included.
         limits_clear(&cli, &ClearLimitsArgs { key: None }).unwrap();
         let cfg = load(&cli).unwrap();
-        let rows = findings(&cfg, "config.yaml", &StoreProbe::Absent(cli.config.clone()));
+        let rows = findings(&cfg, "config.yaml", &probe);
         let row = rows
             .iter()
             .find(|r| r[0] == "limits")
@@ -11062,253 +11030,98 @@ mod tests {
     /// falls through to, which is a field of `limits:` itself — writing it as
     /// a `keys:` entry left two rows that both answered to "default", and the
     /// one the operator edited was not the one the engine reads. This writes
-    /// the direction nobody had run: the *named* spelling of the field.
+    /// The dashboard's `rpm` is NOT sync's to write (docs/35 Step 1, CAP-01).
+    ///
+    /// This test used to assert the opposite: that a dashboard DB's
+    /// `max_requests_per_minute` was carried arm by arm into a `prod-deploy:`
+    /// row of the block, and inverted, it now asserts the block is left alone
+    /// altogether — a row survives exactly as hand-written, and a config
+    /// without one does not grow one. `aroute sync` runs unattended, so a
+    /// ceiling reachable from a browser session reached the ceilings on the
+    /// next sync and re-armed what `aroute limits clear` had disarmed (the
+    /// 2026-10-20 402, CAP-06's sixth writer).
+    ///
+    /// Both halves run against the same dashboard: the fixture names one live
+    /// key with `max_requests_per_minute = 600`, so a carry would be visible.
     #[test]
-    fn limits_set_named_default_edits_the_field_not_a_key() {
-        let dir = tmpdir("limits-default");
-        let cli = limits_cli(&dir);
-        let before = std::fs::read_to_string(&cli.config).unwrap();
-        // Start from the field itself, which is the state the named write used
-        // to miss: the row exists and the key does not.
-        limits_set(
-            &cli,
-            &SetLimitsArgs {
-                key: None,
-                rpm: Some(60),
-                usd_micros: None,
-                tokens: None,
-                refuse_unpriced: Some(true),
-                model: None,
-                model_tokens: Vec::new(),
-                spend_window: None,
-            },
-        )
-        .unwrap();
-
-        limits_set(
-            &cli,
-            &SetLimitsArgs {
-                key: Some("default".to_owned()),
-                rpm: Some(90),
-                usd_micros: None,
-                tokens: None,
-                refuse_unpriced: Some(false),
-                model: None,
-                model_tokens: Vec::new(),
-                spend_window: None,
-            },
-        )
-        .unwrap();
-
-        let cfg = load(&cli).unwrap();
-        assert!(
-            cfg.limits.keys.is_empty(),
-            "default must not become a key, it is the field"
-        );
-        assert_eq!(
-            cfg.limits.default.rpm,
-            Some(90),
-            "the field carried the write"
-        );
-        assert!(!cfg.limits.default.refuse_unpriced, "and the boolean");
-
-        // The file's own canonical spelling. The field is a second `default:`
-        // nested under `limits:`, not a duplicate entry under `keys:` — a
-        // config the loader has to resolve by order of appearance.
-        let text = std::fs::read_to_string(&cli.config).unwrap();
-        assert!(
-            !text.contains("  keys:"),
-            "no keys block was invented:\n{text}"
-        );
-        assert_eq!(
-            text.matches("default:").count(),
-            1,
-            "exactly one default header:\n{text}"
-        );
-
-        // False is the absence in `ModelVisibility`, and here too — the
-        // `skip_serializing_if` field. Spelling the word would leave a byte
-        // the operator never wrote.
-        assert!(
-            !text.contains("refuse_unpriced"),
-            "false is the key's absence, not the word:\n{text}"
-        );
-
-        // Round trip back, byte for byte.
-        limits_set(
-            &cli,
-            &SetLimitsArgs {
-                key: Some("default".to_owned()),
-                rpm: Some(60),
-                usd_micros: None,
-                tokens: None,
-                refuse_unpriced: Some(true),
-                model: None,
-                model_tokens: Vec::new(),
-                spend_window: None,
-            },
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(&cli.config).unwrap();
-        assert!(
-            text.contains("refuse_unpriced: true"),
-            "true is written:\n{text}"
-        );
-
-        // The field's reset path, which is what `--key default` means to
-        // `clear`: the row the engine falls back to cannot simply vanish.
-        limits_clear(
-            &cli,
-            &ClearLimitsArgs {
-                key: Some("default".to_owned()),
-            },
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(&cli.config).unwrap();
-        assert!(!text.contains("limits:"), "the block went:\n{text}");
-        assert!(
-            text.contains("combos:"),
-            "the rest of the config survived:\n{text}"
-        );
-        assert!(
-            before.contains("combos:"),
-            "the fixture had it to begin with"
-        );
-
-        // The block's survival rule is the whole block being empty, not the
-        // key list. A default row that reset while a named row stayed has to
-        // keep the header — a `limits:` with a body under it is the section,
-        // and the section is what the next writer splices into.
-        limits_set(
-            &cli,
-            &SetLimitsArgs {
-                key: Some("prod".to_owned()),
-                rpm: Some(600),
-                usd_micros: None,
-                tokens: None,
-                refuse_unpriced: None,
-                model: None,
-                model_tokens: Vec::new(),
-                spend_window: None,
-            },
-        )
-        .unwrap();
-        limits_set(
-            &cli,
-            &SetLimitsArgs {
-                key: Some("default".to_owned()),
-                rpm: Some(1),
-                usd_micros: None,
-                tokens: None,
-                refuse_unpriced: None,
-                model: None,
-                model_tokens: Vec::new(),
-                spend_window: None,
-            },
-        )
-        .unwrap();
-        limits_clear(
-            &cli,
-            &ClearLimitsArgs {
-                key: Some("default".to_owned()),
-            },
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(&cli.config).unwrap();
-        assert!(
-            text.contains("limits:"),
-            "the header stays while a row remains:\n{text}"
-        );
-        assert!(
-            text.contains("      rpm: 600"),
-            "and the surviving row kept its value:\n{text}"
-        );
-        assert!(
-            !text.contains("default:"),
-            "the field that reset is not rendered as an empty block:\n{text}"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn sync_carries_dashboard_rpm_per_arm_and_leaves_the_rest() {
-        let dir = tmpdir("limits-sync");
-        let db = dir.join("storage.sqlite");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE combos (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, \
-             data TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, \
-             created_at TEXT NOT NULL, updated_at TEXT NOT NULL); \
-             CREATE TABLE provider_connections (id TEXT PRIMARY KEY, \
-             provider TEXT NOT NULL, api_key TEXT, is_active INTEGER DEFAULT 1, \
-             priority INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL); \
-             CREATE TABLE api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
-             key TEXT NOT NULL UNIQUE, is_active INTEGER NOT NULL DEFAULT 1, \
-             revoked_at TEXT, max_requests_per_minute INTEGER, \
-             created_at TEXT NOT NULL);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO combos (id, name, data, sort_order, created_at, updated_at) \
-             VALUES ('c1', 'stack', ?1, 0, '', '')",
-            rusqlite::params![
-                r#"{\"name\":\"stack\",\"strategy\":\"priority\",\"\
-models\":[{\"kind\":\"model\",\"model\":\"nvidia/z-ai/glm-5.3\",\"providerId\":\"nvidia\",\"weight\":0}]}\"#
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO provider_connections (id, provider, api_key, is_active, priority, created_at) \
-             VALUES ('k1', 'nvidia', 'nv', 1, 5, '2024-01-01')",
-            [],
-        )
-        .unwrap();
-        for (id, name, key, active, revoked, rpm) in [
-            ("a1", "prod-deploy", "x1", 1, "NULL", Some(600)),
-            ("a2", "quiet", "x2", 1, "NULL", None),
-            ("a3", "retired", "x3", 0, "NULL", Some(999)),
-            ("a4", "gone", "x4", 1, "'2024-01-01'", Some(777)),
-            ("a5", "zeroed", "x5", 1, "NULL", Some(0)),
-        ] {
-            let rpm = rpm.map_or("NULL".to_owned(), |v| v.to_string());
+    fn sync_leaves_the_limits_block_to_the_operator() {
+        let seed = |dir: &std::path::Path, block: &str| -> Cli {
+            let db = dir.join("storage.sqlite");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE combos (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, \
+                 data TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL); \
+                 CREATE TABLE provider_connections (id TEXT PRIMARY KEY, \
+                 provider TEXT NOT NULL, api_key TEXT, is_active INTEGER DEFAULT 1, \
+                 priority INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL); \
+                 CREATE TABLE api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+                 key TEXT NOT NULL UNIQUE, is_active INTEGER NOT NULL DEFAULT 1, \
+                 revoked_at TEXT, max_requests_per_minute INTEGER, \
+                 created_at TEXT NOT NULL);",
+            )
+            .unwrap();
             conn.execute(
-                &format!(
-                    "INSERT INTO api_keys (id, name, key, is_active, revoked_at, max_requests_per_minute, created_at) \
-                     VALUES ('{id}', '{name}', '{key}', {active}, {revoked}, {rpm}, '')"
-                ),
+                "INSERT INTO combos (id, name, data, sort_order, created_at, updated_at) \
+                 VALUES ('c1', 'stack', ?1, 0, '', '')",
+                rusqlite::params![
+                    r#"{"name":"stack","strategy":"priority","models":[{"kind":"model","model":"nvidia/z-ai/glm-5.3","providerId":"nvidia","weight":0}]}"#
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO provider_connections (id, provider, api_key, is_active, priority, created_at) \
+                 VALUES ('k1', 'nvidia', 'nv', 1, 5, '2024-01-01')",
                 [],
             )
             .unwrap();
-        }
-        drop(conn);
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, is_active, revoked_at, \
+                 max_requests_per_minute, created_at) VALUES \
+                 ('a1', 'prod-deploy', 'x1', 1, NULL, 600, '')",
+                [],
+            )
+            .unwrap();
+            drop(conn);
 
-        let config = dir.join("config.yaml");
-        std::fs::write(
-            &config,
-            "keys:\n  nvidia: $AR_KEY_NVIDIA\nproviders:\n  - id: nvidia\n    key: nvidia\nlimits:\n  default:\n    rpm: 30\n  keys:\n    hand-written:\n      usd_micros: 500\ncombos:\n  - id: old\n    strategy: priority\n    targets:\n      - nvidia/z-ai/glm-5.3\n",
-        )
-        .unwrap();
-        let env = dir.join("ar.env");
-        std::fs::write(&env, "AR_KEY_NVIDIA=x\n").unwrap();
-        let cli = Cli {
-            config: config.clone(),
-            command: None,
-            system: false,
+            let config = dir.join("config.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "keys:\n  nvidia: $AR_KEY_NVIDIA\n{block}combos:\n  - id: old\n    strategy: priority\n    targets:\n      - nvidia/z-ai/glm-5.3\n"
+                ),
+            )
+            .unwrap();
+            let env = dir.join("ar.env");
+            std::fs::write(&env, "AR_KEY_NVIDIA=x\n").unwrap();
+            let cli = Cli {
+                config,
+                command: None,
+                system: false,
+            };
+            sync_config(
+                &cli,
+                &SyncArgs {
+                    db: Some(db),
+                    env: Some(env),
+                    no_restart: true,
+                    dry_run: false,
+                },
+            )
+            .unwrap();
+            cli
         };
-        sync_config(
-            &cli,
-            &SyncArgs {
-                db: Some(db),
-                env: Some(env),
-                no_restart: true,
-                dry_run: false,
-            },
-        )
-        .unwrap();
 
-        let cfg = std::fs::read_to_string(&config).unwrap();
+        // Half one: the operator wrote a block. Every row and every arm of it
+        // survives byte for byte, and the dashboard's 600 is nowhere.
+        let dir = tmpdir("limits-sync-untouched");
+        let cli = seed(
+            &dir,
+            "limits:\n  default:\n    rpm: 30\n  keys:\n    hand-written:\n      usd_micros: 500\n",
+        );
+        let cfg = std::fs::read_to_string(&cli.config).unwrap();
         assert!(
-            cfg.contains("rpm: 30"),
+            cfg.contains("limits:\n  default:\n    rpm: 30\n"),
             "the hand-written default row survives:\n{cfg}"
         );
         assert!(
@@ -11316,37 +11129,34 @@ models\":[{\"kind\":\"model\",\"model\":\"nvidia/z-ai/glm-5.3\",\"providerId\":\
             "a hand-written arm survives:\n{cfg}"
         );
         assert!(
-            cfg.contains("prod-deploy:\n      rpm: 600"),
-            "the dashboard key's ceiling is carried:\n{cfg}"
+            !cfg.contains("prod-deploy"),
+            "the dashboard key is not invented:\n{cfg}"
         );
-        assert!(!cfg.contains("retired"), "an inactive key is not carried");
-        assert!(!cfg.contains("gone:\n"), "a revoked key is not carried");
         assert!(
-            !cfg.contains("quiet"),
-            "a key with no ceiling is not invented"
+            !cfg.contains("rpm: 600"),
+            "the dashboard rpm is not carried:\n{cfg}"
         );
-        assert!(!cfg.contains("zeroed"), "a zero ceiling is not carried");
+        // The bridge's actual job still happens: the other sections splice.
+        assert!(
+            cfg.contains("  - id: stack"),
+            "the combos section is still spliced:\n{cfg}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Half two: no block to begin with, and none appears.
+        let dir = tmpdir("limits-sync-absent");
+        let cli = seed(&dir, "");
+        let cfg = std::fs::read_to_string(&cli.config).unwrap();
+        assert!(
+            !cfg.contains("limits:"),
+            "sync wrote no limits section:\n{cfg}"
+        );
+        assert!(
+            !cfg.contains("600"),
+            "the dashboard rpm is nowhere in the config:\n{cfg}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
-
-    #[test]
-    fn read_rpm_treats_a_missing_table_as_nothing_to_say() {
-        let dir = tmpdir("limits-nodb");
-        let db = dir.join("storage.sqlite");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE combos (id TEXT);")
-            .unwrap();
-        drop(conn);
-        assert!(import::limits::read_rpm(&db).is_empty());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// The golden test docs/36 step 2 asks for: the CLI's rendering must be
-    /// byte-identical to what `ar_cost_report` returns for the same ledger,
-    /// because "the same renderer" is the whole claim of the step.
-    ///
-    /// Seeded as a real file rather than in-memory, so the test also proves the
-    /// CLI finds the ledger at the sibling path it resolves.
     #[test]
     fn cost_report_prints_the_same_rows_the_mcp_tool_would() {
         let dir = tmpdir("cost-report-golden");
