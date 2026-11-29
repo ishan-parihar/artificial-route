@@ -235,6 +235,20 @@ pub struct ProviderConfig {
     /// entry cools on its own — a throttled or refused credential moves
     /// traffic to the next rather than cooling the whole provider.
     pub api_keys: Vec<String>,
+    /// Config names those `api_keys` resolved from, in the same try order.
+    ///
+    /// Names, not secrets: the `key:` / `keys:` / `key_ref:` spellings, which
+    /// are what two providers sharing one credential have in common. Sealing
+    /// the resolved list inside [`Self::api_keys`] meant nothing above the
+    /// credential layer could tell that `experiential-labs` and
+    /// `exp-systemone` are the same account — the fact a shared billing pool
+    /// needs.
+    ///
+    /// Parallel to [`Self::api_keys`] by construction, so a caller can zip
+    /// them without a second lookup. Empty for the constructors that resolve
+    /// no name (`ProviderConfig::new`, the bench builders), where "unknown"
+    /// is the conservative answer for pool derivation.
+    pub key_names: Vec<String>,
     /// One slot per [`Self::api_keys`] entry: the cycling state a dispatch
     /// reads and the response charges. `Arc` because the row is cloned into
     /// the by-id table and both copies must observe the same cooldowns.
@@ -346,9 +360,21 @@ impl ProviderConfig {
             anonymous: false,
             continue_on_cut: false,
             openai_chat_capabilities: BTreeMap::new(),
+            key_names: Vec::new(),
             stream_start_timeout: None,
             deadline: None,
         }
+    }
+
+    /// Sets the config names this provider's credentials resolved from.
+    ///
+    /// Names, not secrets — see [`Self::key_names`]. The only caller that sets
+    /// them is the config reader, which is the only place that knows which
+    /// `key:` / `keys:` / `key_ref:` a row pointed at.
+    #[must_use]
+    pub fn with_key_names(mut self, names: Vec<String>) -> Self {
+        self.key_names = names;
+        self
     }
 
     /// Sets model-scoped OpenAI chat request capabilities.

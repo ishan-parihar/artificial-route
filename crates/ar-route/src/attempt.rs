@@ -800,12 +800,52 @@ fn charge_failure(
         // applies to it — which is the case the day lockout exists for.
         Fault::QuotaExhausted => {
             *quota = true;
+            // A shared pool is spent *pool-wide*, so the lock has to be
+            // pool-scoped or the aliases that share the credential keep
+            // dispatching against it. Only the quota arm needs this: a
+            // throttle and a transient failure are one target's, while a
+            // spent allowance is one account's.
+            let lock = |cooldown: Duration| {
+                if resilience.pool_members(provider).len() > 1 {
+                    resilience.lock_pool_models(
+                        provider,
+                        model,
+                        LockReason::QuotaExhausted,
+                        cooldown,
+                    )
+                } else {
+                    resilience.lock_model(
+                        provider,
+                        model,
+                        LockReason::QuotaExhausted,
+                        cooldown,
+                    )
+                }
+            };
             // An upstream-stated window is exact: it is not a base to
             // escalate, so it takes the non-escalating lock.
+            //
+            // Still pool-scoped. The window is the upstream's, but the
+            // *account* it belongs to is shared, so the exactness governs the
+            // duration and the pool arm governs the scope — two different
+            // questions. Skipping the pool walk here is what left the two
+            // aliases that did not answer open against an allowance that was
+            // already gone.
             if let Some(after) = retry_after {
                 let cooldown = after.max(DEFAULT_BASE_BACKOFF);
                 if multi {
                     return (cooldown, true);
+                }
+                if resilience.pool_members(provider).len() > 1 {
+                    return (
+                        resilience.lock_pool_models(
+                            provider,
+                            model,
+                            LockReason::QuotaExhausted,
+                            cooldown,
+                        ),
+                        true,
+                    );
                 }
                 return (
                     resilience.lock_model_exact(
@@ -820,15 +860,7 @@ fn charge_failure(
             if multi {
                 (quota_cooldown(), true)
             } else {
-                (
-                    resilience.lock_model(
-                        provider,
-                        model,
-                        LockReason::QuotaExhausted,
-                        quota_cooldown(),
-                    ),
-                    true,
-                )
+                (lock(quota_cooldown()), true)
             }
         }
         // A throttle answers to both scopes at their own widths: the key takes
@@ -3201,6 +3233,33 @@ mod tests {
             "p2",
             "the quota-locked provider was walked"
         );
+    }
+
+    /// A shared pool exhausted through an upstream-stated window cools
+    /// *every* alias, not only the one that answered.
+    ///
+    /// This is the branch the day-boundary pool lock does not cover: a quota
+    /// carrying `Retry-After` takes the non-escalating path, and before the
+    /// pool arm it locked one `provider:model`. The other aliases over the
+    /// same credential stayed wide open against an allowance that was already
+    /// spent — the recorded overrun's exact shape, and the reason the
+    /// pool-scoped lock is invoked from *both* quota branches.
+    #[test]
+    fn an_upstream_window_still_cools_the_whole_shared_pool() {
+        let r = Resilience::new();
+        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
+        let refusal = Verdict::StatusWithRetryAfter(
+            429,
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            Duration::from_secs(60),
+        );
+        let _ = block(attempt_loop(&req(), &chain(&["exp-decisions"]), &Scripted::new(vec![refusal]), &r));
+        for alias in ["experiential-labs", "exp-systemone", "exp-decisions"] {
+            assert!(
+                r.is_cooling_for(alias, "m"),
+                "{alias} shares the exhausted pool and must not be dispatched"
+            );
+        }
     }
 
     #[test]

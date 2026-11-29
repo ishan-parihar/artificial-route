@@ -458,6 +458,34 @@ impl Components {
                 resilience.mark_multi(provider.id.as_str(), keys);
             }
         }
+        // Providers resolving the *same credential* are one billing account,
+        // whatever their provider ids say. The live config names three
+        // experiential-labs aliases over one key_ref with one daily
+        // allowance, and a quota exhaustion through any of them leaves all
+        // three out — so a 402 on one must cool all three, or the router just
+        // keeps dispatching to the other two against a pool that is already
+        // empty.
+        //
+        // Credential *names* are grouped, never secrets: the grouping key is
+        // the config spelling, so two rows resolving the same key line up
+        // without this ever holding a credential in memory for comparison.
+        // A provider that resolves no name is skipped rather than grouped by
+        // its empty string: an unknown credential is its own account, which is
+        // the conservative reading for anything that fails to declare one.
+        let mut by_credential: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for provider in &config.providers {
+            let Some(name) = provider.key_names.first() else {
+                continue;
+            };
+            by_credential
+                .entry(name.as_str())
+                .or_default()
+                .push(provider.id.as_str());
+        }
+        for members in by_credential.values() {
+            resilience.mark_pool(members);
+        }
 
         AppState {
             config,
