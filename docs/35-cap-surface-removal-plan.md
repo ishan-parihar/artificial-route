@@ -432,6 +432,12 @@ is covered by the pre-existing `the_settings_view_should_report_the_yaml_backed_
 
 ### Step 3 — Documentation and state alignment
 
+**SHIPPED 2026-11-30.** Four live-state cells corrected: `docs/kb/ASKS.md` Q15 (the five-paths question), 
+`docs/28-gap-ledger.md` D11 (the enumeration), `docs/36` §2.2's `limits:` writer row and its splice-checklist line. 
+The dated audit records (`docs/19`, `docs/23`, `docs/27`, `RG-001`, the 2026-10-19 audit) are 
+deliberately left as written: they record what was true on their date, and falsifying them would be a worse 
+inaccuracy than leaving them. `docs/16` was amended in Step 1; `docs/34` in Steps 1 and 2.
+
 - **Change.** Update `docs/16-dashboard-unity-plan.md` (the sync invariant),
   `docs/19-ui-upgrade-plan.md`, `docs/34:148-154`, `docs/23-ui-round-two-plan.md:145`,
   `docs/33-vps-limits-config.md:105`, and `docs/28-gap-ledger.md`; record the

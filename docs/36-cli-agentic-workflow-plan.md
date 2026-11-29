@@ -154,7 +154,7 @@ call sites:
 | `providers:` | **add and remove: `aroute providers add|remove`** (`a34cd94`), adopting the panel's three-part semantics: the row, the `keys:` reference and the `$AR_KEY_*` line in `ar.env` land together, and a removal refuses while a combo still names the provider. `sync` can still only attach a `keys:` list to a row that already exists, and `import` writes a whole new file with one row per registry provider (`import/mod.rs:379-387`). No CLI verb yet writes the `keys:` row *on its own*, or removes one without removing its provider. | `POST /ui/api/provider-key` adds a row (`webui.rs:1771-1789`); `POST /ui/api/provider-remove` removes one (`webui.rs:2399`) | **GAP 3 — closed 2026-10-24** (Phase 2). What remains: a targeted `keys:` row editor. |
 | `custom_providers:` | **add and remove: `aroute providers add-custom` / `remove`** (`5e0a874`), carrying the panel's whole shape — the id rule, the two-protocol vocabulary, the base-url scheme, the relative-path rule for `endpoint`, and the catalog-collision refusal from `Registry::merge`. `import` (when the source has ad-hoc nodes); `sync` (only if the dashboard has such rows) | `POST /ui/api/provider-custom` (`webui.rs:2279`; the add handler itself is at `webui.rs:2091`) | — |
 | `combos:` | `import` (whole file); `sync` (**whole-section replace** from the dashboard DB, `commands.rs:2941`) | `POST /ui/api/combos` (whole-section replace, `webui.rs:1606`) | no targeted single-combo edit anywhere |
-| `limits:` | `aroute limits set` (`commands.rs:938`), `aroute limits clear` (`commands.rs:1153`), `sync` (**rpm arm only**, `commands.rs:2993` via `import/limits::read_rpm`) | `POST /ui/api/limits` (`webui.rs:2144`), `POST /ui/api/settings` (default row only, `webui.rs:1348`) | — |
+| `limits:` | `aroute limits set` (`commands.rs:938`), `aroute limits clear` (`commands.rs:1153`) — **the only writer left**: `sync`'s rpm carry and the panel's three writers are deleted (`docs/35` Steps 1 and 2, 2026-11-30) | `aroute limits view` (read-only); the panel's writers are gone, and both routes answer 404 | — |
 | `server:` | **`aroute server show` (read-only) and `aroute server set` (host + port only, `commands.rs:1055`), per-field merge.** `aroute serve --port` overrides at runtime and persists nothing. | `POST /ui/api/settings` (host + port only, `webui.rs:1305-1335`) | **closed 2026-10-24** (Phase 1) |
 | `oauth:` | **no CLI verb and no panel endpoint.** | none | **GAP 1** |
 
@@ -738,8 +738,10 @@ VPS via `ssh racknerd`.
 - End-to-end: `aroute limits clear` against a fixture config with
   `api-keys:` after `limits:`; `aroute limits set --rpm 99` against one with
   `my-notes:` after `limits:`; assert the other section survives byte-for-byte.
-- Panel: one `POST /ui/api/limits` against a fixture with a trailing
-  hyphenated section; assert the file keeps it.
+- Panel: **none survives** — the panel's limits writers were deleted 2026-11-30
+  (`docs/35` Step 2), so the only splice re-read that remains is the CLI's;
+  `the_panel_has_no_limits_writer_any_more` (`webui.rs` tests) is what keeps this
+  checklist line honest, by asserting the 404.
 
 **Rollback.** One function. Reverting the commit restores the old predicate;
 the backups `config.yaml.1`…`.3` (`commands.rs:2587`, `:2638-2641`) restore
