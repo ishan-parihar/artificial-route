@@ -680,7 +680,6 @@ fn is_degenerate_text(content: &str) -> bool {
         || (trimmed.chars().count() <= 3 && !trimmed.chars().any(char::is_alphanumeric))
 }
 
-
 /// Maps an `error` value to the status the attempt fails over with.
 ///
 /// A numeric `code` that is itself an HTTP status is projected through, so a
@@ -814,12 +813,7 @@ fn charge_failure(
                         cooldown,
                     )
                 } else {
-                    resilience.lock_model(
-                        provider,
-                        model,
-                        LockReason::QuotaExhausted,
-                        cooldown,
-                    )
+                    resilience.lock_model(provider, model, LockReason::QuotaExhausted, cooldown)
                 }
             };
             // An upstream-stated window is exact: it is not a base to
@@ -1000,8 +994,15 @@ pub async fn attempt_loop_capped<E: Executor + ?Sized>(
     resilience: &Resilience,
     max_attempts: usize,
 ) -> Result<AttemptOutcome, RouteError> {
-    attempt_loop_capped_with_pins(canonical, fallback_chain, exec, resilience, None, max_attempts)
-        .await
+    attempt_loop_capped_with_pins(
+        canonical,
+        fallback_chain,
+        exec,
+        resilience,
+        None,
+        max_attempts,
+    )
+    .await
 }
 
 /// [`attempt_loop`] with the pin table it may need to clear.
@@ -1120,10 +1121,16 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
         }
         // The breaker is the whole-provider layer: many targets on one provider
         // fail together, and one dead endpoint should not cost a round trip per
-        // target while it is down. `breaker_state` is the read-only twin of
-        // `is_usable`: the probe was already spent above on the cooling gate
-        // order, and this branch must not spend another on a provider it is
-        // about to skip anyway.
+        // target while it is down.
+        //
+        // `is_usable` is the right call here, and the only one that is: the
+        // cooling gate above spends nothing, and the routing filter that built
+        // this chain reads `breaker_state` instead, which also spends nothing.
+        // So this is the *only* place a half-open probe is spent, and it is the
+        // one that is about to dispatch — the budget exists to keep a burst of
+        // concurrent callers from all probing at once, and the caller that
+        // gets past this line is the one that owns the probe. A target that is
+        // skipped here spends none.
         if !resilience.is_usable(provider.as_str()) {
             tracing::debug!(
                 provider = %provider,
@@ -1404,7 +1411,9 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
         };
         if verdict.retry {
             earliest_throttled = Some(
-                earliest_throttled.map_or(verdict.cooldown, |prev: Duration| prev.min(verdict.cooldown)),
+                earliest_throttled.map_or(verdict.cooldown, |prev: Duration| {
+                    prev.min(verdict.cooldown)
+                }),
             );
             throttled_by = Some((verdict.provider.clone(), verdict.quota));
         }
@@ -1571,7 +1580,6 @@ fn terminate(
 /// gateway documents, and far above the near-instant socket death the gate
 /// exists to catch.
 const FIRST_BYTE_WINDOW: Duration = Duration::from_secs(10);
-
 
 /// Upper bound on the success body the loop buffers for its own scan.
 ///
@@ -2293,12 +2301,18 @@ mod tests {
         let r = Resilience::new();
         let got = block(attempt_loop(&req(), &chain(&["p1", "p2"]), &exec, &r));
         let Ok(AttemptOutcome::Succeeded {
-            provider, model, attempts, ..
+            provider,
+            model,
+            attempts,
+            ..
         }) = got
         else {
             panic!("expected success on the second target, got {got:?}");
         };
-        assert_eq!((provider.as_str(), model.as_ref(), attempts), ("p2", "m", 2));
+        assert_eq!(
+            (provider.as_str(), model.as_ref(), attempts),
+            ("p2", "m", 2)
+        );
     }
 
     #[test]
@@ -2698,7 +2712,10 @@ mod tests {
             &Resilience::new(),
             5,
         ));
-        let Ok(AttemptOutcome::Succeeded { provider, attempts, .. }) = got else {
+        let Ok(AttemptOutcome::Succeeded {
+            provider, attempts, ..
+        }) = got
+        else {
             panic!("expected success on the fourth target, got {got:?}");
         };
         assert_eq!((provider.as_str(), attempts), ("p3", 4));
@@ -3063,7 +3080,11 @@ mod tests {
             None,
             &mut quota,
         );
-        assert_eq!(cooldown, Duration::ZERO, "no cooldown: the executor owns this key");
+        assert_eq!(
+            cooldown,
+            Duration::ZERO,
+            "no cooldown: the executor owns this key"
+        );
         assert!(!retry);
         assert!(!quota, "a barred account is not a spent allowance");
         assert!(
@@ -3253,7 +3274,12 @@ mod tests {
             r#"{"error":{"code":"insufficient_quota"}}"#,
             Duration::from_secs(60),
         );
-        let _ = block(attempt_loop(&req(), &chain(&["exp-decisions"]), &Scripted::new(vec![refusal]), &r));
+        let _ = block(attempt_loop(
+            &req(),
+            &chain(&["exp-decisions"]),
+            &Scripted::new(vec![refusal]),
+            &r,
+        ));
         for alias in ["experiential-labs", "exp-systemone", "exp-decisions"] {
             assert!(
                 r.is_cooling_for(alias, "m"),
@@ -3813,7 +3839,12 @@ mod tests {
             Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
         ]);
         let r = Resilience::new();
-        let _ = block(attempt_loop(&req(), &targets(&[("pgsgrove", "m")]), &exec, &r));
+        let _ = block(attempt_loop(
+            &req(),
+            &targets(&[("pgsgrove", "m")]),
+            &exec,
+            &r,
+        ));
         assert!(
             r.is_cooling_for("pgsgrove", "m"),
             "the single-credential arm locks the model on the same 429"

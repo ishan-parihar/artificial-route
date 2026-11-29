@@ -83,8 +83,8 @@ mod resilience;
 mod simulate;
 mod strategy;
 
-pub use attempt::{attempt_loop_capped, attempt_loop_capped_with_pins, attempt_loop_with_pins};
 pub use attempt::{AbortReport, AttemptDiagnostic, AttemptOutcome, MAX_ATTEMPTS, attempt_loop};
+pub use attempt::{attempt_loop_capped, attempt_loop_capped_with_pins, attempt_loop_with_pins};
 pub use auto::{
     AUTO_VARIANTS, AccountTier, AutoCandidate, AutoCombo, AutoSelector, AutoVariant, CircuitState,
     Factors, PoolMaxima, Scored, VirtualFactory, Weights, WinnerReason, auto_variant_for_model,
@@ -103,8 +103,8 @@ pub use pipeline::{
     build_pipeline_config, execute_pipeline, parse_reflect_json,
 };
 pub use resilience::{
-    BreakerState, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, ProviderResilience, Resilience,
-    ScopeCooling,
+    BreakerClass, BreakerState, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, ProviderResilience,
+    Resilience, ScopeCooling,
 };
 pub use simulate::{ChainTarget, RoutePlan, simulate_route};
 pub use strategy::{

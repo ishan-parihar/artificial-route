@@ -106,8 +106,7 @@ impl ModelLock {
     /// carries `failures` forward, and the next refailure is precisely what
     /// arrives after expiry.
     fn escalates(&self, now: Instant, window: Duration) -> bool {
-        now.saturating_duration_since(self.last_failure)
-            <= window.saturating_add(self.applied)
+        now.saturating_duration_since(self.last_failure) <= window.saturating_add(self.applied)
     }
 
     /// Whether the entry has nothing left to say: neither cooling nor
@@ -136,10 +135,23 @@ struct Breaker {
     failures: u32,
     /// When the current `Open` window started.
     opened_at: Instant,
-    /// Completed `Open → probe → Open` cycles; each one lengthens the window.
+    /// Completed `Open` cycles; each one lengthens the window.
     open_cycles: u32,
     /// Half-open probes still unspent.
     probes: u8,
+    /// When the outstanding probe was spent, if one was.
+    ///
+    /// A probe is spent by `is_usable`, which is about to hand the target to a
+    /// dispatch. Not every dispatch records a verdict on the breaker: a 429
+    /// charges the model lockout, a 402 charges the pool, a client that hangs
+    /// up settles the stream, and the routing filter that builds the chain
+    /// used to spend one for a request it never made. Without this stamp the
+    /// table cannot tell "spent a moment ago" from "spent and abandoned", and
+    /// an abandoned probe would keep the provider out of rotation for the life
+    /// of the process, since half-open has no exit but a verdict. `refresh`
+    /// re-arms the probe one window after this stamp, which is what bounds the
+    /// damage to one window.
+    probe_spent_at: Option<Instant>,
 }
 
 /// Single-probe budget. Upstream's `halfOpenRequests: 1`.
@@ -738,9 +750,7 @@ impl Resilience {
     ) -> Duration {
         self.pool_members(provider)
             .iter()
-            .map(|member| {
-                self.lock_model(member.as_ref(), model, reason, cooldown)
-            })
+            .map(|member| self.lock_model(member.as_ref(), model, reason, cooldown))
             .max()
             .unwrap_or(Duration::ZERO)
     }
@@ -787,9 +797,9 @@ impl Resilience {
         if self.is_retired_model(provider, model) {
             return true;
         }
-        self.pool_members(provider)
-            .iter()
-            .any(|member| member.as_ref() != provider && self.model_cooling(member, model).is_some())
+        self.pool_members(provider).iter().any(|member| {
+            member.as_ref() != provider && self.model_cooling(member, model).is_some()
+        })
     }
 
     /// Retires `provider:model` outright.
@@ -865,6 +875,7 @@ impl Resilience {
                 if b.probes == 0 {
                     false
                 } else {
+                    b.probe_spent_at = Some(now);
                     b.probes -= 1;
                     true
                 }
@@ -941,6 +952,7 @@ impl Resilience {
             opened_at: now,
             open_cycles: 0,
             probes: HALF_OPEN_PROBES,
+            probe_spent_at: None,
         });
         b.class = class;
         if b.state == BreakerState::Open {
@@ -1004,16 +1016,55 @@ impl Resilience {
 
     /// `Open → HalfOpen` once the (escalated) window has elapsed.
     ///
-    /// Nothing else moves here: `HalfOpen` is entered by this function and left
-    /// by a probe's verdict, so a probe budget that runs out simply keeps
-    /// reporting unusable rather than reopening on its own.
+    /// Also re-arms a `HalfOpen` breaker whose probe was spent and never
+    /// answered, once the same window has elapsed again.
+    ///
+    /// The probe budget is one, and a probe is spent the moment `is_usable`
+    /// admits it — before the dispatch it is spent *on*. Not every dispatch
+    /// leaves a verdict on the breaker: a 429 charges the model lockout and
+    /// returns to the fallback chain, a 402 charges the pool, a client that
+    /// hangs up settles the stream, and the pre-dispatch filter in
+    /// `routes::order` used to spend one for a request it never made. In every
+    /// one of those cases the breaker was left half-open with `probes == 0`,
+    /// `refresh` is the only function that moves an `Open` breaker (it leaves
+    /// `HalfOpen` alone), so nothing would ever admit another probe and the
+    /// provider would stay out of rotation for the life of the process —
+    /// unrecoverable, which is a worse failure than the one the breaker was
+    /// opened for.
+    ///
+    /// Re-arming after the same window is the bounded repair: the provider is
+    /// not declared healthy (that is what `record_provider_success` is for),
+    /// and it is not declared dead either (that is `record_provider_failure`,
+    /// which escalates the window). It simply becomes **eligible** for one
+    /// more probe per window, so a spend with no verdict costs at most one
+    /// window of patience rather than the process's lifetime.
+    ///
+    /// The window is not escalated by the re-arm: `open_cycles` counts
+    /// *observed* open cycles, and a probe that returned a 429 has already
+    /// been punished by the model lockout the throttle arm charged.
     fn refresh(&self, b: &mut Breaker, now: Instant) {
-        if b.state != BreakerState::Open {
-            return;
-        }
-        if now.saturating_duration_since(b.opened_at) >= self.reset_window(b.class, b.open_cycles) {
-            b.state = BreakerState::HalfOpen;
-            b.probes = HALF_OPEN_PROBES;
+        let window = self.reset_window(b.class, b.open_cycles);
+        match b.state {
+            BreakerState::Open => {
+                if now.saturating_duration_since(b.opened_at) >= window {
+                    b.state = BreakerState::HalfOpen;
+                    b.probes = HALF_OPEN_PROBES;
+                    b.probe_spent_at = None;
+                }
+            }
+            BreakerState::HalfOpen => {
+                // An abandoned probe, not a fresh one: `probe_spent_at` is set
+                // when the budget is spent and cleared by every terminal
+                // verdict, so this fires only when a dispatch never answered.
+                let abandoned = b.probes == 0
+                    && b.probe_spent_at
+                        .is_some_and(|spent| now.saturating_duration_since(spent) >= window);
+                if abandoned {
+                    b.probes = HALF_OPEN_PROBES;
+                    b.probe_spent_at = None;
+                }
+            }
+            BreakerState::Closed => {}
         }
     }
 
@@ -1208,6 +1259,7 @@ fn open_now(b: &mut Breaker, now: Instant) {
     b.state = BreakerState::Open;
     b.opened_at = now;
     b.probes = 0;
+    b.probe_spent_at = None;
 }
 
 /// `provider`+`model` as one map key.
@@ -1730,6 +1782,73 @@ mod tests {
         r.record_provider_success("p");
         assert_eq!(r.breaker_state("p"), BreakerState::Closed);
         assert!(r.is_usable("p"));
+    }
+
+    /// A probe spent without a verdict must not be a death sentence.
+    ///
+    /// A probe is spent the moment `is_usable` admits it, and the spend is not
+    /// always followed by a dispatch that records a verdict: a 429 charges the
+    /// model lockout and returns to the chain, a 402 charges the pool, and the
+    /// routing filter that builds the chain used to spend one for a request it
+    /// never made. In every case the breaker was left half-open with
+    /// `probes == 0`, and `HalfOpen` had no exit but a verdict — so the
+    /// provider sat out of rotation for the life of the process, which is a
+    /// worse failure than the outage the breaker was opened for.
+    ///
+    /// The re-arm is bounded by the same window that admitted the probe, and it
+    /// declares neither health nor death: a real failure still re-opens with a
+    /// longer window, a real success still closes.
+    #[test]
+    fn a_probe_spent_without_a_verdict_rearms_after_the_window() {
+        let r = Resilience::new().with_test_breaker_reset(Duration::from_millis(30));
+        for _ in 0..BreakerClass::Key.threshold() {
+            r.record_provider_failure("p", BreakerClass::Key);
+        }
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(r.is_usable("p"), "half-open admits the probe");
+        assert!(!r.is_usable("p"), "the probe budget is one request");
+        assert_eq!(
+            r.breaker_state("p"),
+            BreakerState::HalfOpen,
+            "half-open, not open: nothing declared the provider dead"
+        );
+        // The dispatch the probe was spent on records nothing on the breaker,
+        // so the table has to move on its own.
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(
+            r.is_usable("p"),
+            "the elapsed window re-arms the probe: a spend with no verdict is not permanent"
+        );
+        // The re-arm is a fresh probe, not an amnesty: a real failure re-opens.
+        r.record_provider_failure("p", BreakerClass::Key);
+        assert_eq!(r.breaker_state("p"), BreakerState::Open);
+    }
+
+    /// The two half-open callers, in production order: the routing filter reads
+    /// state, the attempt loop spends.
+    ///
+    /// `routes::order` filters the candidate slice once per candidate per
+    /// request; `attempt::attempt_loop` spends once per target it is about to
+    /// dispatch. When both spent, the filter consumed the loop's probe on every
+    /// request, the loop then refused a target that was one round trip away
+    /// from being probed, recorded nothing, and the provider never came back.
+    /// The filter reads `breaker_state`; this is the contract it relies on.
+    #[test]
+    fn the_read_only_gate_a_router_filters_with_must_not_spend_the_loops_probe() {
+        let r = Resilience::new().with_test_breaker_reset(Duration::from_millis(30));
+        for _ in 0..BreakerClass::Key.threshold() {
+            r.record_provider_failure("p", BreakerClass::Key);
+        }
+        std::thread::sleep(Duration::from_millis(45));
+        // One read per candidate, as the filter's skip closure does.
+        for _ in 0..3 {
+            assert_eq!(r.breaker_state("p"), BreakerState::HalfOpen);
+        }
+        assert!(
+            r.is_usable("p"),
+            "the attempt loop still owns its probe after the filter ran"
+        );
+        assert!(!r.is_usable("p"), "and a concurrent caller does not");
     }
 
     #[test]
