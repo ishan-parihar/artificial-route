@@ -269,6 +269,26 @@ pub struct Resilience {
     /// threshold and a provider with 2 keys and one with 7 both need to be
     /// distinguishable.
     key_counts: Mutex<HashMap<Strng, u32>>,
+    /// Shared billing pool each provider draws its allowance from.
+    ///
+    /// Defaults to the provider's own id, so a provider that is the only
+    /// consumer of its credential scopes exactly as it always did. An entry
+    /// here says "these provider ids are one account", which is what makes a
+    /// quota lockout recorded against one of them land on all of them.
+    ///
+    /// The reason this table exists at all: the live config points
+    /// `experiential-labs`, `exp-systemone` and `exp-decisions` at one
+    /// credential and one 1M-tokens/day pool. The router's quota table is
+    /// keyed by `provider:model`, so exhausting the pool through one alias
+    /// left the other two aliases open and burning — the recorded
+    /// 1,428,993-tokens-on-2026-11-26 overrun. Pool identity is the only fact
+    /// that names the account rather than the route to it.
+    ///
+    /// Populated once at boot from the config, never at request time: which
+    /// providers share a credential is a static property of the config file,
+    /// and re-deriving it per request would make the answer depend on the
+    /// order targets are resolved in.
+    pools: Mutex<HashMap<Strng, Strng>>,
 }
 
 impl Resilience {
@@ -296,6 +316,7 @@ impl Resilience {
             multi: Mutex::new(HashSet::new()),
             strikes: Mutex::new(HashMap::new()),
             key_counts: Mutex::new(HashMap::new()),
+            pools: Mutex::new(HashMap::new()),
         }
     }
 
@@ -328,6 +349,85 @@ impl Resilience {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&Strng::from(provider))
+    }
+
+    /// Records that `providers` all draw from one shared billing pool.
+    ///
+    /// A pool is named by its first member, so the id an operator reads in a
+    /// log line or a metric label is a real provider id rather than a
+    /// synthesised label nothing else knows. Every member — including the
+    /// first — is stored explicitly, so "which pool is this provider in" is
+    /// one lookup with no special case for the naming member.
+    ///
+    /// One member is a no-op rather than an identity: a pool of one is just
+    /// the provider, which is what the absent-entry default already means.
+    /// Storing it would make [`Resilience::pool_of`] answer a question with a
+    /// name that implies sharing where there is none.
+    ///
+    /// Called once at boot from the config reader, which is the only place
+    /// that knows which credential each provider resolves to.
+    pub fn mark_pool(&self, providers: &[&str]) {
+        let Some((first, rest)) = providers.split_first() else {
+            return;
+        };
+        if rest.is_empty() {
+            return;
+        }
+        let pool = Strng::from(*first);
+        if let Ok(mut pools) = self.pools.lock() {
+            for provider in providers {
+                pools.insert(Strng::from(*provider), pool.clone());
+            }
+        }
+    }
+
+    /// The shared billing pool `provider` draws from: its own id when it
+    /// shares none.
+    ///
+    /// Never fails, never blocks on I/O: an unknown provider is its own pool,
+    /// which is the correct conservative answer for a provider nothing has
+    /// claimed shares a credential with anything.
+    #[must_use]
+    pub fn pool_of(&self, provider: &str) -> Strng {
+        self.pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(provider)
+            .cloned()
+            .unwrap_or_else(|| Strng::from(provider))
+    }
+
+    /// Every provider sharing `provider`'s billing pool, including itself.
+    ///
+    /// This is what a pool-scoped charge walks: exhausting a shared allowance
+    /// through one alias has to cool every alias that reads from it, or the
+    /// router keeps serving from the two that happen not to have been the one
+    /// that got refused.
+    ///
+    /// The naming member is **not** special-cased. A pool is named after one of
+    /// its own members by construction, so "the pool is this provider" reads
+    /// identically whether the provider is the naming member or one nothing
+    /// grouped — an early return on that condition silently reported a pool of
+    /// one for the naming member, which is exactly the alias most likely to be
+    /// dispatched first.
+    #[must_use]
+    pub fn pool_members(&self, provider: &str) -> Vec<Strng> {
+        let pool = self.pool_of(provider);
+        let mut members: Vec<Strng> = self
+            .pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, p)| p.as_ref() == pool.as_ref())
+            .map(|(id, _)| id.clone())
+            .collect();
+        // A provider nothing grouped is not in the table at all, and its own
+        // row is still the whole answer: the caller always gets itself back,
+        // so a pool-scoped walk never skips the provider it was called for.
+        if members.is_empty() {
+            members.push(Strng::from(provider));
+        }
+        members
     }
 
     /// Counts one 429 on a multi-credential `provider:model`, and says whether
@@ -599,6 +699,52 @@ impl Resilience {
         applied
     }
 
+    /// Locks one `provider:model` for a *spent shared allowance* and returns
+    /// the cooldown now in effect.
+    ///
+    /// A quota is the one fault whose real scope is neither the provider nor
+    /// the model: it is the account, and several providers can be routes into
+    /// one account. The live config points three experiential-labs aliases at
+    /// a single credential with a single daily allowance, so a 402 on any one
+    /// of them means all three are out. Locking only the one that happened to
+    /// be asked is what let the router keep dispatching to the other two
+    /// against a pool that was already empty.
+    ///
+    /// So this walks [`Resilience::pool_members`] and locks **each member's
+    /// model of the same name** — not every model on every member. A shared
+    /// quota is shared per model: `exp-systemone` runs one model, and locking
+    /// `experiential-labs`'s *other* model would retire capacity nothing has
+    /// measured. `exp-systemone`'s own model is the one that draws the same
+    /// shared balance, so it is the one that gets locked.
+    ///
+    /// Callers pass the model as the *calling* provider spells it, which is
+    /// the semantics `ComboTarget::model` already carries.
+    ///
+    /// The return is the longest cooldown any member took, which is the
+    /// window a `Retry-After` should advertise: the pool is usable again only
+    /// when its slowest member is.
+    ///
+    /// No escalation across members. Each member's own `provider:model` key
+    /// escalates on its own failures exactly as [`Resilience::lock_model`]
+    /// does; propagating one member's `failures` count into another's key
+    /// would invent repeat failures a provider never saw, and the escalation
+    /// curve is per-key by construction.
+    pub fn lock_pool_models(
+        &self,
+        provider: &str,
+        model: &str,
+        reason: LockReason,
+        cooldown: Duration,
+    ) -> Duration {
+        self.pool_members(provider)
+            .iter()
+            .map(|member| {
+                self.lock_model(member.as_ref(), model, reason, cooldown)
+            })
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+
     /// Remaining lockout for `provider:model`, or `None` when the model is
     /// usable now. A retired model is not "cooling" — it has no window left to
     /// report — so it reads `None` here and `true` on
@@ -616,16 +762,34 @@ impl Resilience {
     }
 
     /// Whether `provider:model` is unusable: the key is cooling, the model is
-    /// locked, or either is retired.
+    /// locked, either is retired, or **a provider that shares this one's
+    /// billing pool has locked the same model**.
+    ///
+    /// The pool arm is what makes a shared allowance behave like one account.
+    /// Without it, `lock_pool_models` records the exhaustion against every
+    /// alias but this gate still answers per-alias — and the alias that happens
+    /// not to have been the one that got 402'd looks perfectly healthy. The
+    /// lock and the gate have to agree on scope, or the lock is decoration.
+    ///
+    /// Deliberately *not* reciprocal: this asks whether `provider:model` is
+    /// unusable, so it checks whether any pool member locked *this model*, not
+    /// whether any model on the pool is locked. A different model on a pool
+    /// member is a different quota draw and stays routable.
     ///
     /// This is the lockout-aware sibling of [`Resilience::is_cooling`], and the
     /// gate a routing caller wants once it knows the model it intends to pick:
     /// a key whose other models are fine should not cost this one its turn.
     #[must_use]
     pub fn is_cooling_for(&self, provider: &str, model: &str) -> bool {
-        self.is_cooling(provider)
-            || self.model_cooling(provider, model).is_some()
-            || self.is_retired_model(provider, model)
+        if self.is_cooling(provider) || self.model_cooling(provider, model).is_some() {
+            return true;
+        }
+        if self.is_retired_model(provider, model) {
+            return true;
+        }
+        self.pool_members(provider)
+            .iter()
+            .any(|member| member.as_ref() != provider && self.model_cooling(member, model).is_some())
     }
 
     /// Retires `provider:model` outright.
@@ -1132,7 +1296,7 @@ mod tests {
 
     use super::{
         BreakerClass, BreakerState, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, LockReason,
-        NOON_TEST, QUOTA_COOLDOWN_CAP, QuotaClockGuard, Resilience, quota_cooldown,
+        NOON_TEST, QUOTA_COOLDOWN_CAP, QuotaClockGuard, Resilience, Strng, quota_cooldown,
         quota_cooldown_at,
     };
 
@@ -1658,5 +1822,135 @@ mod tests {
             last = r.lock_model("p", "m", LockReason::Unavailable, DEFAULT_BASE_BACKOFF);
         }
         assert_eq!(last, DEFAULT_MAX_BACKOFF);
+    }
+
+    /// The shared-pool table, on the live config's exact shape.
+    ///
+    /// Three experiential-labs aliases on one credential and one daily
+    /// allowance. Before this table existed, exhausting the pool through one
+    /// alias left the other two aliases open — the recorded
+    /// 1,428,993-tokens-on-2026-11-26 overrun against a 1M/day cap.
+    #[test]
+    fn three_aliases_over_one_credential_form_one_pool() {
+        let r = Resilience::new();
+        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
+        for alias in ["experiential-labs", "exp-systemone", "exp-decisions"] {
+            assert_eq!(
+                r.pool_of(alias).as_ref(),
+                "experiential-labs",
+                "every alias reports the same account"
+            );
+        }
+        assert_eq!(r.pool_members("exp-decisions").len(), 3);
+        assert!(
+            r.pool_members("exp-decisions")
+                .contains(&Strng::from("experiential-labs")),
+            "the naming member is in its own pool"
+        );
+
+        // A provider nothing grouped is its own pool, which is the answer
+        // every provider got before this method existed.
+        assert_eq!(r.pool_of("nvidia").as_ref(), "nvidia");
+        assert_eq!(r.pool_members("nvidia"), vec![Strng::from("nvidia")]);
+    }
+
+    /// A pool of one is not a pool.
+    ///
+    /// Recording the identity would make `pool_of` name an account that
+    /// implies sharing where there is none, and the absent-entry default
+    /// already says exactly the right thing.
+    #[test]
+    fn a_single_member_pool_records_nothing() {
+        let r = Resilience::new();
+        r.mark_pool(&["solo"]);
+        assert_eq!(r.pool_of("solo").as_ref(), "solo");
+        assert_eq!(r.pool_members("solo"), vec![Strng::from("solo")]);
+
+        r.mark_pool(&[]);
+        assert_eq!(
+            r.pool_members("nobody"),
+            vec![Strng::from("nobody")],
+            "a provider nothing grouped is its own pool, empty list or not"
+        );
+    }
+
+    /// A spent shared allowance cools every alias, not just the one that got
+    /// the 402.
+    ///
+    /// The lock and the gate have to agree on scope or the lock is decoration:
+    /// this is the pair that makes `is_cooling_for` answer "unusable" for an
+    /// alias whose own key never saw a single refusal.
+    #[test]
+    fn a_spent_shared_allowance_cools_every_alias() {
+        let r = Resilience::new();
+        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
+
+        // Only one alias is charged, through the pool-scoped lock.
+        let applied = r.lock_pool_models(
+            "exp-systemone",
+            "gpt-6-luna",
+            LockReason::QuotaExhausted,
+            quota_cooldown(),
+        );
+        assert!(applied > Duration::ZERO);
+
+        for alias in ["experiential-labs", "exp-systemone", "exp-decisions"] {
+            assert!(
+                r.is_cooling_for(alias, "gpt-6-luna"),
+                "{alias} shares the exhausted pool and must not be dispatched"
+            );
+            assert!(
+                r.model_cooling(alias, "gpt-6-luna").is_some(),
+                "{alias}'s lock is recorded so it can be swept and reported"
+            );
+        }
+    }
+
+    /// The pool arm is per *model*, never pool-wide.
+    ///
+    /// `experiential-labs` runs two models over one credential, and only one
+    /// of them draws the balance the other does not: treating the whole pool
+    /// as unusable would retire capacity nothing measured.
+    #[test]
+    fn a_pool_arm_never_cools_a_sibling_model() {
+        let r = Resilience::new();
+        r.mark_pool(&["experiential-labs", "exp-systemone"]);
+        r.lock_pool_models(
+            "experiential-labs",
+            "gpt-6-luna",
+            LockReason::QuotaExhausted,
+            quota_cooldown(),
+        );
+
+        assert!(!r.is_cooling_for("experiential-labs", "deepseek-v4.1-flash"));
+        assert!(!r.is_cooling_for("exp-systemone", "systemone"));
+    }
+
+    /// The gate's pool arm, on the path where the *lock* is not the thing that
+    /// saves it.
+    ///
+    /// `lock_pool_models` walks the pool, so a lock made through it already
+    /// lands on every alias's own row. But a member's model can also be locked
+    /// on its own — by a non-quota fault, or a lock an operator wrote — and
+    /// then the alias whose own row is clean needs the gate to answer
+    /// "unusable" anyway. That is what this asserts, and it is the half the
+    /// pool walk cannot cover on its own.
+    #[test]
+    fn the_gate_answers_unusable_for_a_pool_sibling_a_member_locked() {
+        let r = Resilience::new();
+        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
+        // A lock on one alias only, as a plain model-scoped lock makes it.
+        r.lock_model(
+            "exp-systemone",
+            "gpt-6-luna",
+            LockReason::Throttled,
+            Duration::from_secs(60),
+        );
+        assert!(!r.is_cooling_for("experiential-labs", "other-model"));
+        assert!(
+            r.is_cooling_for("experiential-labs", "gpt-6-luna"),
+            "the alias's own row is clean, so only the pool arm reports it unusable"
+        );
+        assert!(r.is_cooling_for("exp-decisions", "gpt-6-luna"));
     }
 }

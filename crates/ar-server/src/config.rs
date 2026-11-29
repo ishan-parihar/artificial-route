@@ -1792,6 +1792,11 @@ fn resolve_target(
                         .with_wire_format(def.wire_format)
                         .with_headers(provider_headers(def, cfg.oauth_for(provider)))
                         .with_endpoint(def.endpoint.as_deref().map(str::to_owned))
+                        // The *names* those keys resolved from, not the secrets.
+                        // Two providers declaring the same `key_ref` are one
+                        // account, and that is the fact a shared billing pool
+                        // is derived from — see `Resilience::mark_pool`.
+                        .with_key_names(names.clone())
                         // The catalog's `authType`, carried so `is_dispatchable` can tell a
                         // provider that *needs* an OAuth executor from one that merely has a
                         // session configured. Without it, `oauth: None` would mean both
@@ -3568,6 +3573,43 @@ combos:
         let server =
             ServerConfig::from_ar_config(&cfg, None, None, false, None).expect("the node merges");
         assert_eq!(server.providers[0].api_keys[0], "k-local");
+    }
+
+    /// The fact a shared billing pool is derived from, asserted at the layer
+    /// that owns it.
+    ///
+    /// The live config names three experiential-labs aliases over one
+    /// credential and one daily allowance. The router's cooldown tables are
+    /// keyed by `provider:model`, so nothing above the credential layer could
+    /// tell those three were the same account — which is how exhausting the
+    /// pool through one alias left the other two dispatching against an
+    /// allowance that was already spent.
+    ///
+    /// Asserting the *name* is kept rather than the secret is the point: the
+    /// pool grouping key must be comparison-safe to hold, and a resolver that
+    /// dropped it would silently unscop the pool without a compile error.
+    #[test]
+    fn keeps_the_credential_names_a_shared_pool_is_derived_from() {
+        let yaml = "keys:\n  shared: k\ncustom_providers:\n  - id: exp-labs\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai/v1\n    key_ref: shared\n  - id: exp-systemone\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai\n    endpoint: /v1/systemone\n    key_ref: shared\n  - id: exp-decisions\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai\n    endpoint: /v1/decisions\n    key_ref: shared\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - exp-labs/gpt-6-luna\n      - exp-systemone/systemone\n      - exp-decisions/decisions\n";
+        let cfg = parse(yaml).expect("config parses");
+        let server =
+            ServerConfig::from_ar_config(&cfg, None, None, false, None).expect("the node merges");
+        let by_id: std::collections::BTreeMap<&str, &crate::exec::ProviderConfig> = server
+            .providers
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let names: Vec<&str> = by_id
+            .values()
+            .map(|p| p.key_names.first().map(String::as_str).unwrap_or_default())
+            .collect();
+        assert_eq!(names, ["shared", "shared", "shared"], "one credential, three aliases");
+        // The secrets stay resolved beside the names, in the same order, so a
+        // caller can zip them without a second lookup.
+        for (id, row) in by_id {
+            assert_eq!(row.api_keys.len(), row.key_names.len(), "{id}");
+            assert_eq!(row.api_keys[0], "k");
+        }
     }
 
     #[test]
