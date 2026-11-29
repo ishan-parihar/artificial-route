@@ -145,9 +145,11 @@ enforce it again.
   are inert without a `limits:` block. Removing them is a further release.
   Keeping them means a future `limits:` block works as documented rather
   than being a footgun.
-- **The panel's "Limits" pane** still exists and can create a cap from a
-  browser. If the answer is "no caps", that pane should go too — it is the
-  one surface that can put a ceiling back without editing a file.
+- **The panel's "Limits" pane** is **gone** (docs/35 Step 2, 2026-11-30): the
+  per-key route and its editor, the default-ceilings form and the mint form's
+  `rpm` field are all deleted, so a browser cannot put a ceiling back without
+  editing a file. Only `aroute limits set` can, and the read-only Budgets
+  pane is what an operator checks to confirm a config carries no ceilings.
 - **`aroute sync`** no longer carries the dashboard's per-key `rpm` into the
   `limits:` block (docs/35 Step 1, 2026-11-30). There was no dashboard DB on
   the VPS, so it carried nothing there anyway — but the carry was a sixth,

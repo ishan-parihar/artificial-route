@@ -275,8 +275,11 @@ ordered by blast radius and each step is its own release.
 and a boot warning that name every armed ceiling.
 
 **How it is verified:** `grep -rn '/ui/api/limits' crates/ scripts/ docs/
-dashboard/` returns nothing (the panel's writer is gone); `aroute sync` no longer
-creates a `limits:` block and the inverted test from `docs/35` §8 passes; the
+dashboard/` returns nothing (the panel's writer is gone) — **as shipped
+2026-11-30 it returns exactly two lines, both in
+`crates/ar-cli/src/webui.rs` and both inside the tests that assert the route is
+gone (the 404 test and the shipped-page test); that residual is the proof, not
+a leak.** `aroute sync` no longer creates a `limits:` block and the inverted test from `docs/35` §8 passes; the
 **read-only** Budgets pane still renders; `aroute doctor` names every armed
 ceiling; the boot log names every armed ceiling with its key and window.
 
@@ -477,8 +480,8 @@ One subsection per workstream, with the concrete check that closes it.
   runs** turns it on (ledger **A8**, shipped).
 * The check for **PNL-3**: the public `/ui` answers **404** *or* answers **401**
   without a token, depending on the **B1** ruling — and the ledger says which.
-* The check for **PNL-4**: `grep -rn '/ui/api/limits' crates/` returns nothing;
-  the Budgets pane still renders.
+* The check for **PNL-4**: `grep -rn '/ui/api/limits' crates/` returns nothing
+  **(the shipped tree returns two lines, both the tests that assert the 404 — see §4.2's note)**; the Budgets pane still renders.
 
 ### 4.3 The CLI (agent surface)
 

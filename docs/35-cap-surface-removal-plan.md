@@ -399,6 +399,20 @@ the rollback. The release path is §0.
 
 ### Step 2 — Remove the panel's Limits pane, the default-ceilings form, and the mint `rpm` field
 
+**SHIPPED 2026-11-30.** `webui.rs` lost the route, `set_limits`, `limit_from`,
+`arm_of` and `save_settings`'s `limits` branch; `app.js` lost the per-key pane,
+`renderKeys`, the default-ceilings form and the mint `rpm` input. Decision 2's
+recommendation is included: `budget_json` emits `model_tokens` and
+`spend_window`, so the pane reports what a hand-written config enforces. Three
+tests lock the removal (the 404, the budgets pane, and the shipped page) and
+the five editor tests are gone; the broken-gate test was repointed at
+`/ui/api/settings` so its refusal stays covered. The one deviation from §5 and
+§8.1 below: the "mint flow leaves no `limits:` section" test was not written
+as a Rust fixture " + D + " the follow-up call was the client's, so the test
+is `the_shipped_page_cannot_call_the_route_that_is_gone` asserting on the
+`include_str!`'d page instead. The read-only `limits` payload key (decision 4)
+is covered by the pre-existing `the_settings_view_should_report_the_yaml_backed_settings`.
+
 - **Change.** `crates/ar-cli/src/webui.rs`: delete the route at `:342` and
   `set_limits` (`:1975-2156`); delete the `limits` branch of `save_settings`
   (`:1341-1349`) and `limit_from` (`:1379-1442`). `app.js`: delete the Limits
@@ -551,6 +565,18 @@ is the same code path the sync carry used, so the spellings cannot drift.
   its payload after the Limits pane is gone (the read-only path survives).
 - A test that the panel's state payload still carries the read-only `limits`
   key (decision 4), if that is the shape Step 2 takes.
+
+**Step 2's tests as shipped (2026-11-30):**
+`the_panel_has_no_limits_writer_any_more` (the 404 *and* the no-section test,
+one fixture), `the_budgets_pane_still_reads_the_limits_block` (the read-only
+survival test, and it asserts the two decision-2 arms are present),
+`the_shipped_page_cannot_call_the_route_that_is_gone` (asserts on
+`include_str!("webui/page/app.js")`"). The read-only `limits` payload key is
+covered by the pre-existing
+`the_settings_view_should_report_the_yaml_backed_settings` (`webui.rs:2791`).
+The "mint leaves no `limits:` section" row is served by the page test rather
+than a Rust fixture, because the follow-up call was the client's, not the
+server's.
 
 **Step 3 (docs) and Steps 4–5 (conditional).** No new behavioural tests;
 documentation-only, and the conditional steps invert the tests listed below.

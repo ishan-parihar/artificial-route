@@ -728,8 +728,6 @@ function paneKeys(root, st) {
           H("input", { id: "mint-id", autocomplete: "off", spellcheck: "false", placeholder: "ci-runner", style: "width:auto" }),
           H("label", { for: "mint-ttl", text: "days" }),
           H("input", { id: "mint-ttl", type: "number", min: "0", max: "365", value: "7", style: "width:80px" }),
-          H("label", { for: "mint-rpm", text: "rpm" }),
-          H("input", { id: "mint-rpm", type: "number", min: "1", max: "100000", placeholder: "unset", style: "width:90px" }),
           H("button", { type: "submit", class: "btn btn-primary", "data-cta": "primary", text: "Mint key" })),
         H("p", { class: "hint", text: "The token lives for the number of days above. 0 mints one that never expires, which is the wrong default for anything that might leak. Revoking a token needs the token itself, so a shorter life is what bounds a leak you did not keep a copy of." }),
         H("details", { id: "minted", class: "minted", hidden: true, open: "open" },
@@ -738,20 +736,7 @@ function paneKeys(root, st) {
           H("p", { id: "minted-life", class: "hint" }),
           H("button", { id: "minted-use", type: "button", class: "btn small ghost", text: "Use in playground",
             onclick: () => { if (MINTED) { PG_TOKEN = MINTED.access; location.hash = "#/playground"; } } })),
-        H("p", { id: "keys-error", class: "error", role: "alert", hidden: true }))),
-    H("section", { class: "block" },
-      H("div", { class: "block-head" },
-        H("h2", { text: "Limits" }),
-        H("span", { class: "hint", text: "Per-key ceilings in `limits:`, enforced at the edge. Blank an arm to clear it; all-clear removes the row. A combo scope limits the spend arms to requests for that combo. A per-model cap (`target=cap`) is measured against THAT model's spend, so a model that burns its budget fails over to a sibling instead of taking the key down with it. A window (`24h`) makes the caps a rate rather than a total." })),
-      H("div", { class: "block-body" },
-        H("div", { class: "table-wrap" }, H("table", null,
-          H("thead", null, H("tr", null,
-            H("th", { text: "Key" }), H("th", { text: "rpm" }), H("th", { text: "$ cap" }),
-            H("th", { text: "token cap" }), H("th", { text: "unpriced" }), H("th", { text: "scope" }),
-            H("th", { text: "per-model caps" }), H("th", { text: "window" }), H("th", { text: "Spend, all time" }),
-            H("th", { text: "Set ceilings" }))),
-          H("tbody", { id: "key-rows" }))))));
-  renderKeys(st);
+        H("p", { id: "keys-error", class: "error", role: "alert", hidden: true }))));
   wireMint();
   showMinted();
 }
@@ -773,73 +758,6 @@ function showMinted() {
   }
 }
 
-function renderKeys(st) {
-  const rows = (st.limits && st.limits.keys) || {};
-  const body = $("key-rows");
-  body.textContent = "";
-  const names = Object.keys(rows);
-  if (!names.length) {
-    body.append(H("tr", null, H("td", { colspan: "10", class: "varname",
-      text: "No limits rows yet. Mint a key to start." })));
-  }
-  for (const name of names) {
-    const cap = rows[name];
-    const used = USAGE && USAGE.rows ? USAGE.rows.filter((r) => r.key === name) : [];
-    const spend = used.reduce((s, r) => s + (r.priced ? Number(r.usd) : 0), 0);
-    const num = (label) => H("input", { type: "number", min: "1", "aria-label": label + " for " + name, placeholder: "unset", style: "width:86px" });
-    const rpmInput = num("rpm");
-    const usdInput = num("usd_micros");
-    const tokensInput = num("tokens");
-    // Prefilled with the row's current values: blank clears an arm, so a form
-    // that started empty would wipe every other arm on each Set.
-    rpmInput.value = cap.rpm == null ? "" : cap.rpm;
-    usdInput.value = cap.usd_micros == null ? "" : cap.usd_micros;
-    tokensInput.value = cap.tokens == null ? "" : cap.tokens;
-    const unpriced = H("input", { type: "checkbox", id: "unpriced-" + name, "aria-label": "refuse_unpriced for " + name });
-    unpriced.checked = !!cap.refuse_unpriced;
-    const scope = H("input", { "aria-label": "combo scope for " + name, placeholder: "all combos", spellcheck: "false", autocomplete: "off", style: "width:110px" });
-    scope.value = cap.model || "";
-    // The per-target ceilings, in ONE field: `target=ceiling` pairs separated
-    // by commas. A field per target would make the row's width depend on the
-    // config, and the map IS the scope — the target names the model it caps.
-    const modelTokens = H("input", { "aria-label": "per-model token caps for " + name, placeholder: "target=cap,target=cap", spellcheck: "false", autocomplete: "off", style: "width:220px" });
-    modelTokens.value = Object.entries(cap.model_tokens || {}).map(([t, c]) => t + "=" + c).join(",");
-    const windowInput = H("input", { "aria-label": "spend window for " + name, placeholder: "24h", spellcheck: "false", autocomplete: "off", style: "width:70px" });
-    windowInput.value = cap.spend_window || "";
-    body.append(H("tr", null,
-      H("td", { text: name }),
-      H("td", { class: "num", text: cap.rpm == null ? "unset" : String(cap.rpm) }),
-      H("td", { class: "num", text: cap.usd_micros == null ? "unset" : "$" + cap.usd_micros / 1000000 }),
-      H("td", { class: "num", text: cap.tokens == null ? "unset" : String(cap.tokens) }),
-      H("td", { class: "num", text: cap.refuse_unpriced ? "refuse" : "allow" }),
-      H("td", { class: "varname", text: cap.model || "all" }),
-      H("td", { class: "varname", text: Object.keys(cap.model_tokens || {}).length ? Object.keys(cap.model_tokens).length + " capped" : "none" }),
-      H("td", { class: "varname", text: cap.spend_window || "all time" }),
-      H("td", { class: "num", text: "$" + spend.toFixed(6) }),
-      H("td", null, H("form", { class: "row-form", onsubmit: async (e) => {
-        e.preventDefault();
-        const send = (input) => input.type === "checkbox" ? input.checked : (input.value === "" ? null : Number(input.value));
-        // The per-target field is parsed here so the server gets a map, and a
-        // malformed pair is refused before anything is sent.
-        let caps = {};
-        for (const pair of modelTokens.value.split(",").map((s) => s.trim()).filter(Boolean)) {
-          const at = pair.lastIndexOf("=");
-          if (at < 1) { showError("keys-error", new Error("per-model cap " + JSON.stringify(pair) + " is not target=cap")); return; }
-          const ceiling = Number(pair.slice(at + 1));
-          if (!Number.isFinite(ceiling) || ceiling <= 0) { showError("keys-error", new Error("per-model cap " + JSON.stringify(pair) + " is not a positive number")); return; }
-          caps[pair.slice(0, at).trim()] = ceiling;
-        }
-        try {
-          await api("/ui/api/limits", { key: name,
-            rpm: send(rpmInput), usd_micros: send(usdInput), tokens: send(tokensInput),
-            refuse_unpriced: send(unpriced), model: scope.value.trim() || null,
-            model_tokens: caps, spend_window: windowInput.value.trim() || null });
-          await refresh();
-        } catch (err) { showError("keys-error", err); }
-      } }, rpmInput, usdInput, tokensInput, unpriced, scope, modelTokens, windowInput, H("button", { class: "btn small", type: "submit", text: "Set" })))));
-  }
-}
-
 function wireMint() {
   $("mint-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -850,10 +768,8 @@ function wireMint() {
     const ttlText = $("mint-ttl").value.trim();
     const body = { key_id };
     if (ttlText !== "") body.ttl_days = Number(ttlText);
-    const rpm = $("mint-rpm").value === "" ? null : Number($("mint-rpm").value);
     try {
       const res = await api("/ui/api/keys/mint", body);
-      if (rpm != null) await api("/ui/api/limits", { key: key_id, rpm });
       MINTED = { key_id: res.key_id, access: res.access, ttl_days: res.ttl_days, expires_at: res.expires_at };
       showMinted();
       await refresh();
@@ -1454,21 +1370,6 @@ function paneSettings(root, st) {
         H("p", { id: "settings-error", class: "error", role: "alert", hidden: true }))),
     H("section", { class: "block" },
       H("div", { class: "block-head" },
-        H("h2", { text: "Default ceilings" }),
-        H("span", { class: "hint", text: "The ceiling every key without a row of its own inherits." })),
-      H("div", { class: "block-body" },
-        H("form", { id: "limits-default-form", class: "row-form" },
-          H("label", { for: "def-rpm", text: "rpm" }),
-          H("input", { id: "def-rpm", type: "number", min: "1", placeholder: "unset", style: "width:100px" }),
-          H("label", { for: "def-usd", text: "$ cap (µ$)" }),
-          H("input", { id: "def-usd", type: "number", min: "0", placeholder: "unset", style: "width:120px" }),
-          H("label", { for: "def-tokens", text: "token cap" }),
-          H("input", { id: "def-tokens", type: "number", min: "0", placeholder: "unset", style: "width:120px" }),
-          H("label", { for: "def-unpriced", text: "refuse unpriced" }),
-          H("input", { id: "def-unpriced", type: "checkbox" }),
-          H("button", { type: "submit", class: "btn", text: "Save ceilings" })))),
-    H("section", { class: "block" },
-      H("div", { class: "block-head" },
         H("h2", { text: "Environment-backed" }),
         H("span", { class: "hint", text: "Read from the environment at boot. Edit the variable, then restart." })),
       H("div", { class: "block-body", style: "padding:0" },
@@ -1499,11 +1400,6 @@ async function loadSettings() {
   if (!$("set-host")) return;
   $("set-host").value = data.host || "";
   $("set-port").value = data.port || "";
-  const def = (data.limits && data.limits.default) || {};
-  $("def-rpm").value = def.rpm == null ? "" : def.rpm;
-  $("def-usd").value = def.usd_micros == null ? "" : def.usd_micros;
-  $("def-tokens").value = def.tokens == null ? "" : def.tokens;
-  $("def-unpriced").checked = !!def.refuse_unpriced;
 
   const env = $("env-rows");
   env.textContent = "";
@@ -1535,18 +1431,6 @@ function wireSettings() {
     const port = Number($("set-port").value);
     try {
       await api("/ui/api/settings", { server: { host, port } });
-      await refresh();
-    } catch (err) { showError("settings-error", err); }
-  });
-  const limits = $("limits-default-form");
-  if (limits) limits.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const num = (id) => $(id).value === "" ? null : Number($(id).value);
-    try {
-      await api("/ui/api/settings", { limits: { default: {
-        rpm: num("def-rpm"), usd_micros: num("def-usd"), tokens: num("def-tokens"),
-        refuse_unpriced: $("def-unpriced").checked,
-      } } });
       await refresh();
     } catch (err) { showError("settings-error", err); }
   });

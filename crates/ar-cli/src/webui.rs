@@ -321,7 +321,6 @@ pub fn mount(proxy: Router, ctx: Ctx) -> Router {
         .route("/ui/api/provider-custom", post(provider_custom))
         .route("/ui/api/provider-remove", post(provider_remove))
         .route("/ui/api/keys/mint", post(mint_key))
-        .route("/ui/api/limits", post(set_limits))
         .with_state(Arc::clone(&ctx));
     // One guard for the whole panel, and it is NOT the proxy's `loopback_only`.
     //
@@ -1197,6 +1196,8 @@ fn budget_json(key: &str, limit: &ar_config::Limit, usd: f64, tokens: u64) -> Va
         "token_cap": limit.tokens,
         "rpm": limit.rpm,
         "model": limit.model,
+        "model_tokens": limit.model_tokens,
+        "spend_window": limit.spend_window,
         "usd_pct": pct((usd * 1_000_000.0) as u64, limit.usd_micros),
         "token_pct": pct(tokens, limit.tokens),
     })
@@ -1261,8 +1262,9 @@ fn limit_json(limit: &ar_config::Limit) -> Value {
 
 /// `POST /ui/api/settings` — writes the yaml-backed settings.
 ///
-/// **Only the yaml-backed ones are writable.** `server:` and `limits:` live in
-/// the config file; the per-model deadlines, the discovery overlay and the
+/// **Only the yaml-backed ones are writable.** `server:` is writable here;
+/// `limits:` belongs to `aroute limits set` and `aroute limits clear`
+/// (docs/35 Step 2) — a second writer is the bug that carried the 402; the per-model deadlines, the discovery overlay and the
 /// auth mode live in the **environment** (`AR_STREAM_TIMEOUT_SECS`,
 /// `AR_MODEL_DISCOVERY`, `AR_AUTH_MODE`) because that is where the systemd
 /// unit puts them and where they have always been read from. A settings pane
@@ -1324,19 +1326,11 @@ async fn save_settings(
         cfg.server.port = port as u16;
     }
 
-    // `limits:` — the default row only. The per-key rows have their own
-    // endpoint (`/ui/api/limits`), because a per-key row is edited *with its
-    // key*, and a settings form that carried the whole map would be a second
-    // editor for the same data.
-    if let Some(default) = body.get("limits").and_then(|l| l.get("default")) {
-        let row = match limit_from(default, &cfg.limits.default) {
-            Ok(row) => row,
-            Err((message, help)) => return bad_request(message, &help),
-        };
-        cfg.limits.default = row;
-        next =
-            commands::splice_section(&next, "limits", &crate::import::limits::render(&cfg.limits));
-    }
+    // `limits:` is NOT written here, and that is the whole of docs/35 Step 2.
+    // The panel used to carry two editors for the same block — this settings
+    // form for the `default:` row and the per-key rows' own endpoint — so one
+    // operator acting on a budget left the other half stale.
+    // `aroute limits set` is the one writer now, and the Budgets pane reads.
 
     if commands::means_the_same(&doc, &next) {
         return Json(json!({ "ok": true, "pending_restart": false, "note": "identical" }))
@@ -1359,76 +1353,6 @@ async fn save_settings(
         );
     }
     Json(json!({ "ok": true, "pending_restart": true })).into_response()
-}
-
-/// One ceiling row from a JSON body.
-///
-/// The arms are the same four `ar_config::Limit` carries, and the scope is
-/// checked against the config's own combos so a typo cannot arm a ceiling
-/// that never applies.
-fn limit_from(
-    body: &Value,
-    current: &ar_config::Limit,
-) -> Result<ar_config::Limit, (String, String)> {
-    let mut row = current.clone();
-    if let Some(v) = body.get("rpm") {
-        row.rpm = match v {
-            Value::Null => None,
-            Value::Number(n) => Some(n.as_u64().ok_or((
-                "rpm must be a whole number".to_owned(),
-                "the rpm arm is a requests-per-minute ceiling".to_owned(),
-            ))? as u32),
-            _ => {
-                return Err((
-                    "rpm must be a number or null".to_owned(),
-                    "the rpm arm is a requests-per-minute ceiling".to_owned(),
-                ));
-            }
-        };
-    }
-    if let Some(v) = body.get("usd_micros") {
-        row.usd_micros = match v {
-            Value::Null => None,
-            Value::Number(n) => Some(n.as_u64().ok_or((
-                "usd_micros must be a whole number".to_owned(),
-                "the spend arm is in micro-dollars; 1000000 is one dollar".to_owned(),
-            ))?),
-            _ => {
-                return Err((
-                    "usd_micros must be a number or null".to_owned(),
-                    "the spend arm is in micro-dollars; 1000000 is one dollar".to_owned(),
-                ));
-            }
-        };
-    }
-    if let Some(v) = body.get("tokens") {
-        row.tokens = match v {
-            Value::Null => None,
-            Value::Number(n) => Some(n.as_u64().ok_or((
-                "tokens must be a whole number".to_owned(),
-                "the token arm is a cumulative ceiling".to_owned(),
-            ))?),
-            _ => {
-                return Err((
-                    "tokens must be a number or null".to_owned(),
-                    "the token arm is a cumulative ceiling".to_owned(),
-                ));
-            }
-        };
-    }
-    if let Some(v) = body.get("refuse_unpriced") {
-        row.refuse_unpriced = match v {
-            Value::Bool(b) => *b,
-            Value::Null => false,
-            _ => {
-                return Err((
-                    "refuse_unpriced must be a boolean".to_owned(),
-                    "true fails closed on a model with no pricing row".to_owned(),
-                ));
-            }
-        };
-    }
-    Ok(row)
 }
 
 // ── writes ──────────────────────────────────────────────────────────────────
@@ -1776,213 +1700,6 @@ async fn mint_key(
     }
 }
 
-/// One ceiling arm off the request body: a number sets it, an explicit
-/// `null` clears it, and an *absent* field returns `Err("keep")` — the
-/// handler's signal to leave whatever the row already had.
-fn arm_of(body: &Value, field: &str, max: u64) -> Result<Option<u64>, String> {
-    let Some(v) = body.get(field) else {
-        return Err("keep".to_owned());
-    };
-    match v {
-        Value::Null => Ok(None),
-        Value::Number(n) => match n.as_u64() {
-            Some(v) if v <= max => Ok(Some(v)),
-            Some(_) => Err(format!("{field} is too large")),
-            None => Err(format!("{field} must be a whole number")),
-        },
-        _ => Err(format!("{field} must be a number or null")),
-    }
-}
-
-/// Sets one client key's ceiling row: any subset of the four arms `Limit`
-/// carries, plus its `model` scope. Arms the body omits keep their current value; an explicit `null`
-/// clears the arm. A row that ends up empty is removed, which reads back as
-/// "no ceiling" — the state every config written before `limits:` existed has.
-async fn set_limits(
-    State(ctx): State<Arc<Ctx>>,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Response {
-    if let Some(refusal) = refuse_if_broken(&ctx) {
-        return refusal;
-    }
-    let body = match body {
-        Ok(Json(v)) => v,
-        Err(r) => return body_error(r),
-    };
-    let Some(key) = body["key"].as_str().map(|s: &str| s.to_owned()) else {
-        return bad_request(
-            "missing key".into(),
-            "send { \"key\": \"ci-runner\", \"rpm\": 600 }",
-        );
-    };
-    if key.len() > 64 {
-        return bad_request("key name too long".into(), "keep it under 64 characters");
-    }
-    let mut rpm: Option<u32> = None;
-    let mut usd_micros: Option<u64> = None;
-    let mut tokens: Option<u64> = None;
-    let mut refuse_unpriced = false;
-    let present = ["rpm", "usd_micros", "tokens", "refuse_unpriced"].map(|f| body.get(f).is_some());
-    if present[0] {
-        match arm_of(&body, "rpm", 100_000) {
-            Ok(v) => rpm = v.map(|v| v as u32),
-            Err(e) if e == "keep" => {}
-            Err(e) => return bad_request(e, "rpm is a requests-per-minute ceiling"),
-        }
-        if rpm == Some(0) {
-            return bad_request(
-                "rpm must be 1-100000, or null to clear".into(),
-                "a zero ceiling denies every request",
-            );
-        }
-    }
-    if present[1] {
-        match arm_of(&body, "usd_micros", 1_000_000_000) {
-            Ok(v) => usd_micros = v,
-            Err(e) if e == "keep" => {}
-            Err(e) => {
-                return bad_request(
-                    e,
-                    "usd_micros is a spend ceiling in micro-dollars (1000000 = $1)",
-                );
-            }
-        }
-    }
-    if present[2] {
-        match arm_of(&body, "tokens", 1_000_000_000_000) {
-            Ok(v) => tokens = v,
-            Err(e) if e == "keep" => {}
-            Err(e) => return bad_request(e, "tokens is a cumulative token ceiling"),
-        }
-    }
-    if present[3] {
-        refuse_unpriced = match &body["refuse_unpriced"] {
-            Value::Bool(b) => *b,
-            Value::Null => false,
-            _ => {
-                return bad_request(
-                    "refuse_unpriced must be a boolean".into(),
-                    "true fails closed on a model with no pricing row",
-                );
-            }
-        };
-    }
-    // The per-target ceilings and the window. Both are optional: an absent
-    // field keeps what the row already carried, an explicit `null` clears the
-    // window, and `model_tokens` is a whole-map replacement — the page edits
-    // the map, so a partial map is not a thing the panel can send.
-    let model_tokens = match body.get("model_tokens") {
-        Some(Value::Null) => Some(BTreeMap::new()),
-        Some(Value::Object(map)) => {
-            let mut out = BTreeMap::new();
-            for (target, ceiling) in map {
-                let Some(ceiling) = ceiling.as_u64() else {
-                    return bad_request(
-                        format!("the ceiling for {target:?} is not a whole number"),
-                        "a token ceiling is a whole number of tokens",
-                    );
-                };
-                if ceiling == 0 {
-                    return bad_request(
-                        format!("the ceiling for {target:?} is 0"),
-                        "0 means \"never\" to an operator and \"unlimited\" to the engine",
-                    );
-                }
-                out.insert(target.clone(), ceiling);
-            }
-            Some(out)
-        }
-        Some(_) => {
-            return bad_request(
-                "model_tokens must be an object or null".into(),
-                "map each target to its ceiling, e.g. { \"nvidia/z-ai/glm-5.3\": 500000000 }",
-            );
-        }
-        None => None,
-    };
-    let spend_window = match body.get("spend_window") {
-        Some(Value::Null) => Some(None),
-        Some(Value::String(raw)) => {
-            if ar_config::parse_window(raw).is_none() {
-                return bad_request(
-                    format!("spend_window {raw:?} is not a window"),
-                    "a window is a length: 30m, 24h, 7d, or a whole number of seconds",
-                );
-            }
-            Some(Some(raw.clone()))
-        }
-        Some(_) => {
-            return bad_request(
-                "spend_window must be a string or null".into(),
-                "a window is a length: 30m, 24h, 7d, or a whole number of seconds",
-            );
-        }
-        None => None,
-    };
-    // Scope: omitted keeps, null or "" clears, a string sets. Checked against
-    // the config below, so a typo cannot arm a ceiling that never applies.
-    let scope_present = body.get("model").is_some();
-    let raw_scope = match &body["model"] {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        _ => {
-            return bad_request(
-                "model must be a string or null".into(),
-                "name a combo id, or null to scope the row to every model",
-            );
-        }
-    };
-    let (doc, mut cfg) = match load_cfg(&ctx) {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
-    // Checked against the config, so a typo cannot arm a ceiling that never applies.
-    let scope = match commands::limit_scope(&raw_scope, &cfg.combos) {
-        Ok(scope) => scope,
-        Err((message, help)) => return bad_request(message, help),
-    };
-    let row = cfg.limits.keys.entry(key).or_default();
-    if scope_present {
-        row.model = scope;
-    }
-    if present[0] {
-        row.rpm = rpm;
-    }
-    if present[1] {
-        row.usd_micros = usd_micros;
-    }
-    if present[2] {
-        row.tokens = tokens;
-    }
-    if present[3] {
-        row.refuse_unpriced = refuse_unpriced;
-    }
-    if let Some(model_tokens) = model_tokens {
-        row.model_tokens = model_tokens;
-    }
-    if let Some(spend_window) = spend_window {
-        row.spend_window = spend_window;
-    }
-    if row.is_empty() {
-        cfg.limits.keys.retain(|_, r| !r.is_empty());
-    }
-    let next =
-        commands::splice_section(&doc, "limits", &crate::import::limits::render(&cfg.limits));
-    if commands::means_the_same(&doc, &next) {
-        return Json(json!({ "ok": true, "pending_restart": false, "note": "identical" }))
-            .into_response();
-    }
-    if let Err(e) = commands::write_file(&ctx.config, &next) {
-        return bad_request(
-            format!("cannot write {}: {e}", ctx.config.display()),
-            "check permissions on the config directory",
-        );
-    }
-    Json(json!({ "ok": true, "pending_restart": true })).into_response()
-}
-
-// ── writes: custom providers ───────────────────────────────────────────────
-
 /// Registers or edits one custom provider. Rows live under `custom_providers:`
 /// (model prefix `{id}` → base_url) and their credentials ride the same `ar.env`
 /// + `keys:` indirection every other provider does.
@@ -2220,28 +1937,6 @@ async fn provider_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arm_of_reads_null_as_clear_and_an_absent_field_as_keep() {
-        let body: Value =
-            serde_json::from_str(r#"{"rpm": 600, "tokens": null}"#).expect("fixture parses");
-        assert_eq!(arm_of(&body, "rpm", 100_000), Ok(Some(600)));
-        assert_eq!(
-            arm_of(&body, "tokens", 1_000_000_000_000),
-            Ok(None),
-            "an explicit null clears"
-        );
-        assert_eq!(
-            arm_of(&body, "usd_micros", 1_000_000),
-            Err("keep".to_owned()),
-            "an absent field keeps the row's value"
-        );
-        let over: Value = serde_json::from_str(r#"{"rpm": 999999}"#).expect("fixture parses");
-        assert!(
-            arm_of(&over, "rpm", 100_000).is_err(),
-            "a ceiling past max is refused"
-        );
-    }
 
     #[test]
     fn upsert_custom_rows_replaces_by_id_and_sorts() {
@@ -2872,8 +2567,8 @@ mod http_tests {
         let (write_status, body) = call(
             &app,
             Method::POST,
-            "/ui/api/limits",
-            r#"{"key":"ci","rpm":5}"#,
+            "/ui/api/settings",
+            r#"{"server":{"host":"127.0.0.1","port":8080}}"#,
         )
         .await;
         assert_eq!(write_status, StatusCode::CONFLICT);
@@ -3190,146 +2885,77 @@ mod http_tests {
         }
     }
 
+    /// docs/35 Step 2, asserted at the router: the panel used to carry two
+    /// writers for the `limits:` block, and both are gone.
     #[tokio::test]
-    async fn limits_should_refuse_a_scope_that_names_no_combo_and_write_nothing() {
-        let (app, config) = ui("limits-unknown", None);
-        let (status, body) = call(
+    async fn the_panel_has_no_limits_writer_any_more() {
+        let (app, config) = ui("limits-gone", None);
+        // The route itself is gone: an unmatched path is a 404, not a 405.
+        let (status, _) = call(
             &app,
             Method::POST,
             "/ui/api/limits",
-            r#"{"key":"ci","rpm":5,"model":"nope"}"#,
+            r#"{"key":"ci","rpm":5}"#,
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("no combo named")
+        assert_eq!(status, StatusCode::NOT_FOUND, "the per-key writer is gone");
+        // And the settings form does not take it over: a `limits` body is not
+        // a section it knows how to write, so the file stays the operator's.
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/ui/api/settings",
+            r#"{"limits":{"default":{"rpm":5}}}"#,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "an unrelated field in the body is not an error"
         );
         assert_eq!(
             std::fs::read_to_string(&config).expect("config"),
             CONFIG,
-            "a refusal leaves the file alone"
+            "no `limits:` section was created"
+        );
+        assert!(!body["note"].as_str().unwrap_or_default().is_empty());
+    }
+
+    /// The shipped page itself carries no call to the removed route, so the
+    /// mint flow's follow-up POST is gone with it (docs/35 §8.1). The page
+    /// is `include_str!`'d into the binary, so asserting on it here is the
+    /// only test that the *client* half of Step 2 landed.
+    #[test]
+    fn the_shipped_page_cannot_call_the_route_that_is_gone() {
+        let page = include_str!("webui/page/app.js");
+        assert!(
+            !page.contains("/ui/api/limits"),
+            "the page still names the removed route"
+        );
+        assert!(
+            !page.contains("renderKeys"),
+            "the per-key editor's renderer is still in the page"
+        );
+        assert!(
+            page.contains("paneBudgets"),
+            "the read-only Budgets pane is still in the page"
         );
     }
 
+    /// The read-only half survives: the Budgets pane is the panel's answer to
+    /// "what has each key spent", and it reads the block it cannot write.
     #[tokio::test]
-    async fn limits_should_keep_a_scope_when_omitted_and_clear_it_on_null() {
-        let (app, config) = ui("limits-scope", None);
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            "/ui/api/limits",
-            r#"{"key":"ci","rpm":5,"model":"c"}"#,
-        )
-        .await;
+    async fn the_budgets_pane_still_reads_the_limits_block() {
+        let (app, _) = ui("budgets-read", None);
+        let (status, body) = call(&app, Method::GET, "/ui/api/budgets", "").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            std::fs::read_to_string(&config)
-                .expect("config")
-                .contains("model: \"c\"")
-        );
-
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            "/ui/api/limits",
-            r#"{"key":"ci","rpm":7}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let kept = std::fs::read_to_string(&config).expect("config");
-        assert!(
-            kept.contains("model: \"c\"") && kept.contains("rpm: 7"),
-            "an omitted scope is kept: {kept}"
-        );
-
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            "/ui/api/limits",
-            r#"{"key":"ci","model":null}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            !std::fs::read_to_string(&config)
-                .expect("config")
-                .contains("model:"),
-            "null clears the scope"
-        );
-    }
-
-    #[tokio::test]
-    async fn limits_should_write_the_per_target_ceilings_and_the_window() {
-        // The panel edits the same arms the CLI does, so the per-target map
-        // and the window have to survive a round trip through the config file.
-        let (app, config) = ui("limits-model-tokens", None);
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            "/ui/api/limits",
-            r#"{"key":"ci","tokens":5000000000,"model_tokens":{"nvidia/z-ai/glm-5.3":500000000},"spend_window":"24h"}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let written = std::fs::read_to_string(&config).expect("config");
-        assert!(
-            written.contains("model_tokens:") && written.contains("nvidia/z-ai/glm-5.3"),
-            "the per-target ceiling was written: {written}"
+        assert_eq!(
+            body["default"]["key"], "(default)",
+            "the default row is still shown on its own line"
         );
         assert!(
-            written.contains("spend_window: 24h"),
-            "the window was written: {written}"
+            body["default"].get("model_tokens").is_some(),
+            "the pane reports the arms `aroute limits set` arms: {body}"
         );
-
-        // A second write that omits them keeps them — the panel edits a row,
-        // it does not replace the row.
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            "/ui/api/limits",
-            r#"{"key":"ci","rpm":7}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let kept = std::fs::read_to_string(&config).expect("config");
-        assert!(
-            kept.contains("nvidia/z-ai/glm-5.3") && kept.contains("spend_window: 24h"),
-            "an omitted arm is kept: {kept}"
-        );
-    }
-
-    #[tokio::test]
-    async fn limits_should_refuse_a_zero_or_unreadable_per_target_ceiling() {
-        let (app, config) = ui("limits-model-tokens-bad", None);
-        for bad in [
-            r#"{"key":"ci","model_tokens":{"nvidia/z-ai/glm-5.3":0}}"#,
-            r#"{"key":"ci","model_tokens":{"nvidia/z-ai/glm-5.3":"lots"}}"#,
-            r#"{"key":"ci","spend_window":"soon"}"#,
-        ] {
-            let (status, _) = call(&app, Method::POST, "/ui/api/limits", bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} was accepted");
-        }
-        assert!(
-            !std::fs::read_to_string(&config)
-                .expect("config")
-                .contains("model_tokens"),
-            "a refused write changed nothing"
-        );
-    }
-
-    #[tokio::test]
-    async fn limits_should_refuse_a_scope_that_is_not_a_string() {
-        let (app, _) = ui("limits-type", None);
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            "/ui/api/limits",
-            r#"{"key":"ci","rpm":5,"model":5}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
