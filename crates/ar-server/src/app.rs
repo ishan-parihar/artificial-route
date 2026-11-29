@@ -34,7 +34,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
 use ar_registry::WireFormat;
-use ar_route::{ArExec, LkgpPins, Resilience};
+use ar_route::{ArExec, LkgpPins, PrefixPins, Resilience};
 
 use crate::config::ServerConfig;
 use crate::keys::AuthGate;
@@ -165,6 +165,14 @@ pub struct AppState {
     pub resilience: Arc<Resilience>,
     /// Session-keyed last-known-good providers.
     pub lkgp: Arc<LkgpPins>,
+    /// Session-keyed cached-prefix counts, per `(provider, model)` — the
+    /// ranking signal `Strategy::CacheOptimized` reads.
+    ///
+    /// Written where a reply's usage is read (buffered or streamed, in
+    /// `routes`), read where the chain is built. Degenerate when no client
+    /// sends `x-ar-session`: the table simply stays empty and the strategy
+    /// falls back to the affinity pin it already had.
+    pub prefixes: Arc<PrefixPins>,
     /// Round-robin cursor. One atomic, no lock (ch.1/3).
     pub rr: Arc<AtomicU64>,
     /// Counters for `/metrics`.
@@ -492,6 +500,7 @@ impl Components {
             exec: self.exec,
             resilience,
             lkgp: Arc::new(LkgpPins::new()),
+            prefixes: Arc::new(PrefixPins::new()),
             rr: Arc::new(AtomicU64::new(0)),
             metrics: Arc::new(Metrics::new()),
             models: Arc::new(ModelsCache::new(catalog)),

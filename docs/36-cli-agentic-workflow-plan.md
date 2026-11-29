@@ -326,9 +326,12 @@ follows the spliced one**, spliced, then assert the hyphenated section and
 its body are **byte-identical** before and after. See §6 step 1 for the exact
 test.
 
-### B-2 — No usage / cost-report verb exists, yet the code and the MCP both name one — **BLOCKING**
+### B-2 — RESOLVED: `aroute cost-report` exists since `c490f45` (2026-10-29) — **no longer blocking**
 
-**Evidence — nine stale references to a command that does not exist:**
+**Evidence — the nine references below are now live, not stale.** The verb exists:
+`cli.rs:250` declares `CostReport(CostReportArgs)`, `commands.rs:1302` implements it,
+and `commands.rs:10975`/`:11037` test it. Verified on the tree:
+`./target/debug/aroute cost-report --help` exits 0. The references that named it:
 
 - `crates/ar-cli/src/webui.rs:815` — *"the same rows `aroute cost-report`
   prints"*.
@@ -337,9 +340,9 @@ test.
 - `crates/ar-server/src/routes.rs:139`, `:3201`, `:4994` — three more
   references to `ar cost-report`.
 
-The `Command` enum (`cli.rs:38-209`) has no `usage`, `cost-report` or `check`
-variant; there is therefore no such subcommand for clap to dispatch, and any
-attempt to run one exits 2 with `error: unrecognized subcommand 'usage'`.
+What remains from this row: there is still no `usage`-spelled alias and no
+`commands`/`list` catalog subcommand (see `CLI-06` in `TODO.md`), so an agent that
+reaches for `aroute usage` or asks `aroute` what it can do still hears exit 2.
 
 **The data is reachable from the CLI's own crate.** `ar-tokens` is a direct
 dependency of `ar-cli` (`crates/ar-cli/Cargo.toml:54`), and
