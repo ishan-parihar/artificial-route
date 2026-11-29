@@ -91,6 +91,17 @@ async fn counting_upstream_with(status: StatusCode, retry_after: &str) -> (Strin
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("none"),
                     "content": got["messages"][0]["content"],
+                    // OpenAI-shaped, because the relay judges a 2xx *stream* by
+                    // `has_content` (crates/ar-route/src/attempt.rs:597): a frame
+                    // carrying no readable `choices` content is an answer the
+                    // client could not have used, so the relay re-asks the chain.
+                    // A mock that echoes its own shape looks healthy to itself
+                    // and empty to the code under test.
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": got["messages"][0]["content"]},
+                        "delta": {"content": got["messages"][0]["content"]},
+                    }],
                 })
                 .to_string();
 
