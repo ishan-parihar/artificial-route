@@ -158,15 +158,20 @@ it is a **known trait, not a defect** — see §5. The count of *work* is theref
 
 | Register section | Open | Done | Total | Ledger rows it carries | Operator-gated? |
 |---|---|---|---|---|---|
-| Panel (unnamed section, `UI-00`…`UI-10`) | 1 | 10 | 11 | F1–F8, A3 | no |
+| Panel (`UI-*`) | 1 | 10 | 11 | F1–F8, A3 | no |
 | Security and access control (`SEC-*`) | 2 | 4 | 6 | A2, A5, A6, A7, A8 | **yes** — SEC-02 |
 | Decisions (`DEC-01`…`DEC-04`) | 4 | 0 | 4 | B2, B3, B4, B5 | **yes** — all four |
 | Release / soak / ops (`OPS-*`) | 5 | 1 | 6 | C1–C6 | **yes** — OPS-01 |
 | Proxy code gaps (`GAP-*`, `ROUTE-*`, `CTX-*`, `LIMIT-*`) | 9 | 13 | 22 | D2–D10, D1b–D1h | no (except the provider-key rows) |
-| Spend-cap write surfaces (`CAP-*`) | 7 | 0 | 7 | D11, D12, D14, D15 | **yes** — CAP-03, CAP-04, CAP-05 |
-| CLI as an agent surface (`CLI-*`) | 8 | 0 | 8 | D13 | **yes** — CLI-06 (the plan's decision `docs/36` §5 DEC-2) |
-| Compiled dashboard (`DASH-*`) | 4 | 0 | 4 | F9, F10 | **yes** — all four |
-| **Total** | **40** | **28** | **68** | | |
+| Spend-cap write surfaces (`CAP-*`) | 2 | 5 | 7 | D11, D12, D14, D15 | **yes** — CAP-04 (the display ruling), CAP-05 (engine arms, re-verified closed) |
+| CLI as an agent surface (`CLI-*`) | 0 | 8 | 8 | D13 | no — all eight are shipped, and DEC-2 was settled in the tree |
+| Compiled dashboard (`DASH-*`) | 1 | 8 | 4 | F9, F10 | **yes** — DASH-09 (upstream, a vendoring gap) |
+| **Total** | **17** | **51** | **68** | | |
+
+**Re-measured 2026-11-30 against `TODO.md` itself.** The CLI column went from 8 open to 0 in one session
+(commits `11ad7a4`, `4e7a8bb`; ledger D13 is closed), and the `CAP-*` column from 7 open to 2
+(Steps 1 and 2, plus decisions 1 and 3 ruled). The panel, decisions, release and dashboard columns were
+not re-audited row by row here, only corrected where the register's own count was already wrong |
 
 **How the two registers differ — read this before counting.** The ledger and the
 register are **not** 1:1, and the difference is structural, not an error:
