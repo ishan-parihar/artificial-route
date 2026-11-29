@@ -829,6 +829,71 @@ fn opt_cell(value: Option<impl std::fmt::Display>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
+/// Every ceiling a `limits:` block actually arms, named — or `None` when it
+/// arms none.
+///
+/// CAP-06's open half. The writer that re-armed a ceiling on the live host was
+/// invisible to every surface an operator reads: `doctor` had no limits row at
+/// all and the boot banner named none, so the 402 that came back looked like
+/// the router misbehaving rather than a budget somebody else had set. A ceiling
+/// nothing names is a ceiling nobody checks before writing a config.
+///
+/// Doctor's row and `serve`'s banner both read this one function, so the check
+/// a machine runs and the line a human reads at boot cannot disagree about what
+/// is armed.
+pub fn armed_limits(limits: &ar_config::Limits) -> Option<String> {
+    if limits.is_empty() {
+        return None;
+    }
+    let mut armed: Vec<String> = Vec::new();
+    if !limits.default.is_empty() {
+        armed.push(format!("default: {}", row_arms(&limits.default).join(" ")));
+    }
+    for (key, row) in &limits.keys {
+        if !row.is_empty() {
+            armed.push(format!("{key}: {}", row_arms(row).join(" ")));
+        }
+    }
+    Some(format!("{} row(s) - {}", armed.len(), armed.join("; ")))
+}
+
+/// The arms one limits row carries, in the spelling `aroute limits` prints.
+///
+/// Only the armed ones: a row may set `rpm` and nothing else, and naming an
+/// unset arm would read as a ceiling that is not there. `+` rather than `,`
+/// between arms, because a TOON row is comma-delimited — the same rule
+/// [`registry_row`]'s detail keeps.
+fn row_arms(row: &ar_config::Limit) -> Vec<String> {
+    let targets: Vec<String> = row
+        .model_tokens
+        .iter()
+        .map(|(target, ceiling)| format!("{target}={ceiling}"))
+        .collect();
+    let mut arms = Vec::new();
+    if let Some(rpm) = row.rpm {
+        arms.push(format!("rpm={rpm}"));
+    }
+    if let Some(usd) = row.usd_micros {
+        arms.push(format!("usd_micros={usd}"));
+    }
+    if let Some(tokens) = row.tokens {
+        arms.push(format!("tokens={tokens}"));
+    }
+    if row.refuse_unpriced {
+        arms.push("refuse_unpriced=true".to_owned());
+    }
+    if let Some(scope) = row.model.as_deref() {
+        arms.push(format!("model={scope}"));
+    }
+    if !targets.is_empty() {
+        arms.push(format!("model_tokens=[{}]", targets.join("+")));
+    }
+    if let Some(window) = row.spend_window.as_deref() {
+        arms.push(format!("spend_window={window}"));
+    }
+    arms
+}
+
 /// The model scope a `model` value names, checked the way `/ui` checks it: at
 /// most 128 characters with no control characters, and, when the name has no
 /// `/`, a combo of that id must exist, so a typo cannot arm a ceiling that
@@ -5544,6 +5609,21 @@ fn findings(cfg: &Config, path: &str, store: &StoreProbe<'_>) -> Vec<Row> {
     ];
     let (status, detail) = store.row();
     rows.push(vec!["store".to_owned(), status, detail]);
+
+    // Every armed ceiling, by name. CAP-06's open half, and the reason this
+    // row exists: the live host had a `limits:` block re-armed by a writer no
+    // surface reported, and the 402 that followed read as the router
+    // misbehaving. `ok` rather than `fail` because an armed ceiling is a
+    // deliberate configuration, not an error — the defect was that nothing said
+    // so. `skip` when the block arms nothing at all.
+    rows.push(match armed_limits(&cfg.limits) {
+        Some(armed) => vec!["limits".to_owned(), "ok".to_owned(), armed],
+        None => vec![
+            "limits".to_owned(),
+            "skip".to_owned(),
+            "no ceilings armed - every key is unlimited".to_owned(),
+        ],
+    });
 
     // The HTTP gate: armed when `aroute keys arm-gate` stored a master row.
     //
@@ -10560,6 +10640,87 @@ mod tests {
             command: None,
             system: false,
         }
+    }
+
+    /// CAP-06's code half: a ceiling nothing names is a ceiling nobody checks.
+    ///
+    /// The live host's 402 was re-armed by a writer no surface reported, and
+    /// `doctor` had no limits row at all. Both halves read one function, so this
+    /// pins the doctor row and the `serve` banner to the same answer.
+    #[test]
+    fn doctor_names_every_armed_ceiling() {
+        let dir = tmpdir("doctor-limits");
+        let cli = limits_cli(&dir);
+        assert!(
+            armed_limits(&load(&cli).unwrap().limits).is_none(),
+            "a config with no `limits:` block arms nothing"
+        );
+
+        // The shape the incident actually had: a default row and a key row with
+        // per-target ceilings.
+        limits_set(
+            &cli,
+            &SetLimitsArgs {
+                key: None,
+                rpm: None,
+                usd_micros: None,
+                tokens: Some(6_000_000_000),
+                refuse_unpriced: None,
+                model: None,
+                model_tokens: Vec::new(),
+                spend_window: Some("24h".to_owned()),
+            },
+        )
+        .unwrap();
+        limits_set(
+            &cli,
+            &SetLimitsArgs {
+                key: Some("racknerd-harness".to_owned()),
+                rpm: None,
+                usd_micros: None,
+                tokens: Some(6_000_000_000),
+                refuse_unpriced: None,
+                model: None,
+                model_tokens: Vec::new(),
+                spend_window: Some("24h".to_owned()),
+            },
+        )
+        .unwrap();
+
+        let cfg = load(&cli).unwrap();
+        let armed = armed_limits(&cfg.limits).expect("armed");
+        assert!(armed.contains("racknerd-harness"), "the key row: {armed}");
+        assert!(armed.contains("tokens=6000000000"), "the arm: {armed}");
+        assert!(armed.contains("spend_window=24h"), "the window: {armed}");
+        assert!(
+            !armed.contains("rpm="),
+            "an unset arm is not named: {armed}"
+        );
+
+        let rows = findings(&cfg, "config.yaml", &StoreProbe::Absent(cli.config.clone()));
+        let row = rows
+            .iter()
+            .find(|r| r[0] == "limits")
+            .expect("a limits row");
+        assert_eq!(row[1], "ok", "an armed ceiling is a deliberate config");
+        assert_eq!(row[2], armed, "doctor and the banner read one formatter");
+
+        // The other half: no ceilings, and the row still says so.
+        // The whole block goes with one `--key`-less clear, rows included.
+        limits_clear(&cli, &ClearLimitsArgs { key: None }).unwrap();
+        let cfg = load(&cli).unwrap();
+        let rows = findings(&cfg, "config.yaml", &StoreProbe::Absent(cli.config.clone()));
+        let row = rows
+            .iter()
+            .find(|r| r[0] == "limits")
+            .expect("a limits row");
+        assert_eq!(row[1], "skip", "nothing is armed");
+        assert!(
+            row[2].contains("unlimited"),
+            "the zero is stated: {}",
+            row[2]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

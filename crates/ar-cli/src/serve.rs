@@ -357,6 +357,15 @@ pub async fn serve(cli: &Cli, args: &ServeArgs) -> anyhow::Result<()> {
         server.state.config.combos.len()
     );
 
+    // Every armed ceiling, by name. CAP-06's code half: the live host had a
+    // `limits:` block re-armed by a writer no surface reported, and the 402 that
+    // followed read as the router misbehaving. Silent when the block arms
+    // nothing -- that is the install every default config is -- so a boot on an
+    // unlimited host gains no line. stderr, like the banner above.
+    if let Some(armed) = commands::armed_limits(&server.state.config.limits) {
+        eprintln!("limits armed: {armed}");
+    }
+
     // Started after the bind, so a boot that cannot reach models.dev has already
     // produced a listening socket and a diagnostic: the proxy is up and serving
     // its configured models while discovery warms. A failure inside the loop is
