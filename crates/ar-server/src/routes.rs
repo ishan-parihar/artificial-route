@@ -57,9 +57,9 @@ use std::time::{Duration, Instant};
 use ar_cache::{Cache, CacheKey, CacheState};
 use ar_compress::Step;
 use ar_route::{
-    ArExec, AttemptDiagnostic, AttemptOutcome, AutoCandidate, AutoSelector, Candidate,
-    CanonicalRequest, ChainTarget, ChunkStream, CutFlag, JudgeOutcome, JudgePanel, JudgeTarget,
-    ProviderId, Resilience, RouteError, Strategy, Strng, pick_filtered, settle_stream,
+    ArExec, AttemptDiagnostic, AttemptOutcome, AutoCandidate, AutoSelector, BreakerState,
+    Candidate, CanonicalRequest, ChainTarget, ChunkStream, CutFlag, JudgeOutcome, JudgePanel,
+    JudgeTarget, ProviderId, Resilience, RouteError, Strategy, Strng, pick_filtered, settle_stream,
     simulate_route, synthesize, virtual_combo,
 };
 use ar_tokens::ResponseMeta;
@@ -3612,7 +3612,7 @@ fn order(
     // `pick_filtered` is the model-scoped entry point *with* the pre-dispatch
     // gate: `Resilience::is_cooling_for` is exactly the "is this candidate
     // unusable right now?" predicate `strategy.rs` documents as `skip`'s
-    // intended argument, and its `Resilience::is_usable` beside it.
+    // intended argument, and its read-only probe beside it.
     //
     // This is the seam the whole lockout design was written for. Until now the
     // call site passed the ungated `pick_for_model`, so a cooling or retired
@@ -3622,10 +3622,22 @@ fn order(
     // `small-stack`. The gate is per-`(provider, model)`, never per-provider:
     // a cooling key must not strand a sibling model on the same provider,
     // because key cycling is what the credential layer rotates on.
+    //
+    // The breaker half reads `breaker_state`, the *read-only* twin of
+    // `is_usable`, and that is load-bearing rather than tidy: `is_usable`
+    // spends a half-open probe, and this closure runs once per candidate on
+    // every request. A provider whose breaker has just flipped to HalfOpen
+    // would have its single probe spent here, by the routing filter, before
+    // the attempt loop could dispatch anything with it — the loop's own
+    // `is_usable` would then see an empty budget, refuse the target, and
+    // record neither a success nor a failure, leaving the breaker half-open
+    // with no probe and the provider out of rotation until a restart.
+    // `Closed` and `HalfOpen` both pass the filter; the probe belongs to the
+    // loop that spends it.
     let skip = |c: &Candidate| {
         let provider = c.provider.as_str();
         state.resilience.is_cooling_for(provider, &c.model)
-            || !state.resilience.is_usable(provider)
+            || state.resilience.breaker_state(provider) != BreakerState::Closed
     };
 
     // The gate has to reach the *chain*, not only the winner. `build_chain`
@@ -4232,8 +4244,7 @@ fn decorate(
             } else {
                 StatusCode::TOO_MANY_REQUESTS
             };
-            let mut builder = builder
-                .header(header::CONTENT_TYPE, "application/json");
+            let mut builder = builder.header(header::CONTENT_TYPE, "application/json");
             // A `Retry-After` is a *promise* that retrying then will help, and
             // for a spent allowance it does not: topping up a balance is not
             // something the passage of time performs. Advertising a ~20h
@@ -4261,24 +4272,22 @@ fn decorate(
                     "every provider in the chain is throttled".to_owned()
                 }))
                 .status(status)
-                .body(json_body(
-                    if quota {
-                        ErrorSpec::of(
-                            status,
-                            "insufficient_quota",
-                            "every provider in the chain has exhausted its quota; \
+                .body(json_body(if quota {
+                    ErrorSpec::of(
+                        status,
+                        "insufficient_quota",
+                        "every provider in the chain has exhausted its quota; \
                              no retry within the advertised window can help",
-                        )
-                        .because("chain_quota_exhausted")
-                    } else {
-                        ErrorSpec::of(
-                            status,
-                            "rate_limited",
-                            "every provider in the chain is throttled",
-                        )
-                        .because("chain_throttled")
-                    },
-                ))
+                    )
+                    .because("chain_quota_exhausted")
+                } else {
+                    ErrorSpec::of(
+                        status,
+                        "rate_limited",
+                        "every provider in the chain is throttled",
+                    )
+                    .because("chain_throttled")
+                }))
         }
         AttemptOutcome::Failover {
             status,
@@ -6124,7 +6133,8 @@ mod tests {
             "a spent balance is not a retry interval: no header, so no client backs off twenty hours"
         );
         assert_eq!(
-            exhausted.headers()["ratelimit-reset"], "71200",
+            exhausted.headers()["ratelimit-reset"],
+            "71200",
             "when the window does clear is still published, it is only the promise to retry that is withdrawn"
         );
         // The conditional headers are added to the shared builder, not a fresh
@@ -9742,10 +9752,7 @@ mod tests {
         ] {
             let mut sent = SentText::default();
             sent.feed(&openai_frame(good));
-            assert!(
-                !sent.delivered_no_answer(),
-                "{good} must not read as glued"
-            );
+            assert!(!sent.delivered_no_answer(), "{good} must not read as glued");
         }
     }
 
@@ -9800,9 +9807,7 @@ mod tests {
         use futures::StreamExt;
         let second = Upstream::success(Box::pin(futures::stream::iter(vec![
             openai_frame("The river winds through the valley."),
-            Bytes::from(
-                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            ),
+            Bytes::from("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"),
             Bytes::from("data: [DONE]\n\n"),
         ])));
         let (first, cut, plan, _) = clean_end(vec![], Some(second));
@@ -9879,7 +9884,9 @@ mod tests {
     #[test]
     fn stream_tail_should_withhold_the_end_until_it_is_judged() {
         let mut tail = StreamTail::default();
-        let relayed = tail.feed(&openai_frame("The river winds ")).unwrap_or_default();
+        let relayed = tail
+            .feed(&openai_frame("The river winds "))
+            .unwrap_or_default();
         assert_eq!(
             String::from_utf8_lossy(&relayed),
             String::from_utf8_lossy(&openai_frame("The river winds ")),
@@ -9919,10 +9926,7 @@ mod tests {
         // Some providers put the final token and the finish marker in one frame.
         // Withholding it would withhold the client's only text.
         let both = openai_frame("river");
-        assert!(
-            tail.feed(&both).is_some(),
-            "text is never withheld"
-        );
+        assert!(tail.feed(&both).is_some(), "text is never withheld");
     }
 
     #[test]
@@ -9935,7 +9939,10 @@ mod tests {
         let rest = b"{\"content\":\"hi\"}}]}\n\n";
         assert_eq!(
             String::from_utf8_lossy(&tail.feed(rest).unwrap_or_default()),
-            format!("data: {}\n\n", r#"{"choices":[{"delta":{"content":"hi"}}]}"#),
+            format!(
+                "data: {}\n\n",
+                r#"{"choices":[{"delta":{"content":"hi"}}]}"#
+            ),
             "and the whole line is relayed once it is complete"
         );
     }
@@ -10945,7 +10952,11 @@ mod lane_tests {
             ..Components::unconfigured(config)
         }
         .into_state();
-        let combo = state.config.combo("small-stack").expect("combo exists").clone();
+        let combo = state
+            .config
+            .combo("small-stack")
+            .expect("combo exists")
+            .clone();
 
         // Retire `kilocode:nemotron` only.
         state.resilience.retire_model("kilocode", "nemotron");
@@ -10961,6 +10972,70 @@ mod lane_tests {
             chain.first().map(|t| t.model.as_ref()),
             Some("kimi"),
             "the sibling model on a different failure domain must lead instead: {models:?}"
+        );
+    }
+
+    #[test]
+    fn an_open_breaker_is_skipped_and_the_rest_of_the_chain_is_not() {
+        use crate::app::Components;
+        use crate::config::{ComboTarget, ServerConfig};
+        use crate::routes::order;
+        use ar_route::{BreakerClass, ProviderId, Strategy};
+        let mut config = ServerConfig::single(
+            0,
+            Strategy::Priority,
+            vec![
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("kilocode"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("nemotron"),
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("nvidia"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("step"),
+            ],
+        );
+        config.combos = vec![crate::config::RouteCombo::new(
+            "small-stack",
+            Strategy::Priority,
+            vec![
+                ComboTarget::new(ProviderId::new("kilocode"), "nemotron"),
+                ComboTarget::new(ProviderId::new("nvidia"), "step"),
+            ],
+        )];
+        let state = Components {
+            ..Components::unconfigured(config)
+        }
+        .into_state();
+        let combo = state
+            .config
+            .combo("small-stack")
+            .expect("combo exists")
+            .clone();
+
+        // Twelve consecutive failures is the key class's threshold, so the
+        // breaker opens without this test waiting on a window.
+        for _ in 0..BreakerClass::Key.threshold() {
+            state
+                .resilience
+                .record_provider_failure("kilocode", BreakerClass::Key);
+        }
+
+        let cands = state.config.candidates(Some(&combo));
+        let chain = order(&state, combo.strategy, cands, None, "nemotron");
+        let providers: Vec<&str> = chain.iter().map(|t| t.provider.as_str()).collect();
+        assert!(
+            !providers.contains(&"kilocode"),
+            "a provider behind an open breaker must not lead the chain: {providers:?}"
+        );
+        assert_eq!(
+            chain.first().map(|t| t.provider.as_str()),
+            Some("nvidia"),
+            "the healthy provider must lead instead: {providers:?}"
         );
     }
 }

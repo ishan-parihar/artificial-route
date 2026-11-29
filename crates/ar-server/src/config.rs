@@ -819,21 +819,14 @@ impl ServerConfig {
             // rather than costing a round trip per fused request.
             let mut judge_model = None;
             if let Some(judge) = combo.judge_model.as_deref() {
-                let (_provider, _) = judge
-                    .split_once('/')
-                    .ok_or_else(|| ComboError::MalformedJudgeModel {
-                        id: combo.id.clone(),
-                        judge: judge.to_owned(),
-                    })?;
-                resolve_target(
-                    judge,
-                    u32::MAX,
-                    1,
-                    &catalog,
-                    cfg,
-                    store,
-                    &mut providers,
-                )?;
+                let (_provider, _) =
+                    judge
+                        .split_once('/')
+                        .ok_or_else(|| ComboError::MalformedJudgeModel {
+                            id: combo.id.clone(),
+                            judge: judge.to_owned(),
+                        })?;
+                resolve_target(judge, u32::MAX, 1, &catalog, cfg, store, &mut providers)?;
                 judge_model = Some(judge.to_owned());
             }
             combos.push(route_combo(combo, targets, pool, judge_model));
@@ -3603,7 +3596,11 @@ combos:
             .values()
             .map(|p| p.key_names.first().map(String::as_str).unwrap_or_default())
             .collect();
-        assert_eq!(names, ["shared", "shared", "shared"], "one credential, three aliases");
+        assert_eq!(
+            names,
+            ["shared", "shared", "shared"],
+            "one credential, three aliases"
+        );
         // The secrets stay resolved beside the names, in the same order, so a
         // caller can zip them without a second lookup.
         for (id, row) in by_id {
@@ -3946,20 +3943,16 @@ mod combo_field_parity_tests {
             .lines()
             .filter_map(|l| {
                 let t = l.trim();
-                t.strip_prefix("pub ").and_then(|rest| {
-                    rest.find(':').map(|i| rest[..i].trim().to_owned())
-                })
+                t.strip_prefix("pub ")
+                    .and_then(|rest| rest.find(':').map(|i| rest[..i].trim().to_owned()))
             })
             .collect()
     }
 
     #[test]
     fn the_two_combo_views_declare_the_same_columns() {
-        let server = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/config.rs"
-        ))
-        .expect("this file reads");
+        let server = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config.rs"))
+            .expect("this file reads");
         let config = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../ar-config/src/lib.rs"
@@ -3982,14 +3975,8 @@ mod combo_field_parity_tests {
             .filter(|c| !config_only.contains(&c.as_str()))
             .cloned()
             .collect();
-        let missing: Vec<&String> = shared_a
-            .iter()
-            .filter(|c| !shared_b.contains(c))
-            .collect();
-        let extra: Vec<&String> = shared_b
-            .iter()
-            .filter(|c| !shared_a.contains(c))
-            .collect();
+        let missing: Vec<&String> = shared_a.iter().filter(|c| !shared_b.contains(c)).collect();
+        let extra: Vec<&String> = shared_b.iter().filter(|c| !shared_a.contains(c)).collect();
         assert!(
             missing.is_empty(),
             "columns the router view must carry but does not: {missing:?} — \
@@ -4009,8 +3996,8 @@ mod combo_field_parity_tests {
     fn the_mapper_carries_every_shared_column() {
         use ar_config::Strategy;
         let yaml = "keys:\n  a: k\nproviders:\n  - id: a\n    key: a\ncombos:\n  - id: c\n    strategy: priority\n    targets: [a/m]\n    context_length: 4096\n    max_attempts: 5\n";
-        let cfg = ar_config::Config::parse(yaml, |n| Ok(Some(format!("s-{n}"))))
-            .expect("config parses");
+        let cfg =
+            ar_config::Config::parse(yaml, |n| Ok(Some(format!("s-{n}")))).expect("config parses");
         let combo = &cfg.combos[0];
         let route = super::route_combo(
             combo,
