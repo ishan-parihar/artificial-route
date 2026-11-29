@@ -37,6 +37,20 @@
   aroute keys mint --key-id racknerd-harness   # the new token
   ```
   Then copy the token into the three harness configs (opencode `provider.ar.options.apiKey`, omp `models.yml` `providers.aroute.apiKey`, `~/.jcode/provider-omniroute.env`) and `~/.config/ar/racknerd-gate-token.jwt`.
+- **Recovery when the store exists but no master is exported (2026-11-30, verified live).** The
+  VPS had a `credentials.db` and an `ar.env` with no `AR_MASTER_KEY`, so `doctor` reported
+  `store,fail ... master key unavailable` and the gate resolved to *loopback only* — while cloudflared
+  reached it, which left `aroute.ishanparihar.com` serving `/v1/models` and dispatching
+  `/v1/chat/completions` **anonymously**. `aroute keys arm-gate --key-id racknerd-harness` run with
+  the service environment recovered it: it wrote a fresh `http-gate` row encrypted under the
+  `AR_MASTER_KEY` appended first, and `crates/ar-cli/src/serve.rs:146` makes the store row win over
+  any env-derived key, so an unset `AR_HTTP_MASTER_KEY` cannot desync the server. After the restart
+  `doctor` reported `gate,ok,armed`, and the public endpoint returned 401 `credential_rejected`
+  anonymous **and** with a bogus token, 200 with a freshly minted one. Prefer this path over the
+  `--key` sequence above whenever no `AR_HTTP_MASTER_KEY` is exported: it re-arms without a second
+  value to keep in step. Either way the old tokens die — re-mint and re-push
+  (`scripts/gate-token.sh mint`).
+
 - **Arm the gate before any public hostname.** An unarmed listener is open to the internet
   once a tunnel reaches it. `aroute keys arm-gate` needs `$AR_MASTER_KEY` in `ar.env`
   (it encrypts the credential store). Run aroute commands with
