@@ -450,8 +450,12 @@ impl Components {
         // OAuth row rotates sessions inside ar-exec and stays
         // single-credential at this table's scope.
         for provider in &config.providers {
-            if provider.api_keys.len() > 1 {
-                resilience.mark_multi(provider.id.as_str());
+            // `api_keys.len()` is the strike threshold as well as the posture
+            // flag: the model is charged once every credential in the pool has
+            // refused, so the count is what makes that arithmetic real.
+            let keys = u32::try_from(provider.api_keys.len()).unwrap_or(u32::MAX);
+            if keys > 1 {
+                resilience.mark_multi(provider.id.as_str(), keys);
             }
         }
 

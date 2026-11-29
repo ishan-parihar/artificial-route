@@ -249,6 +249,26 @@ pub struct Resilience {
     /// per-key state instead, so the failure-scope charges consult this set
     /// before cooling a provider every healthy sibling shares.
     multi: Mutex<HashSet<Strng>>,
+    /// Consecutive 429s seen on a multi-credential `provider:model`.
+    ///
+    /// A multi-credential provider fails one credential at a time, so a
+    /// single 429 says nothing about the model: it may be one key among
+    /// seven. This counts them so the model can be charged once the
+    /// provider's whole pool has refused, which is the point at which "this
+    /// key is throttled" stops being the explanation and "this model is
+    /// throttled" starts.
+    ///
+    /// Keyed by `provider:model` through `model_key`, so two combos that
+    /// share one target share one count — which is the point: the pool is
+    /// shared whether or not the combos are.
+    strikes: Mutex<HashMap<Strng, u32>>,
+    /// Credentials per multi-credential provider, as declared at boot.
+    ///
+    /// The value [`Resilience::mark_multi`] was seeded with. Stored rather
+    /// than implied by membership of `multi`, because it is the strike
+    /// threshold and a provider with 2 keys and one with 7 both need to be
+    /// distinguishable.
+    key_counts: Mutex<HashMap<Strng, u32>>,
 }
 
 impl Resilience {
@@ -274,20 +294,31 @@ impl Resilience {
             reset_override: None,
             lock_window: LOCKOUT_ESCALATION_WINDOW,
             multi: Mutex::new(HashSet::new()),
+            strikes: Mutex::new(HashMap::new()),
+            key_counts: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Marks `provider` as holding more than one credential.
+    /// Marks `provider` as holding more than one credential, and records how
+    /// many.
     ///
     /// Called once at boot from the executor registry: a provider row with a
     /// keyless or single-key `api_keys` stays unmarked and keeps the P0
     /// semantics untouched.
-    pub fn mark_multi(&self, provider: &str) {
+    ///
+    /// `keys` is the strike threshold, so it is stored rather than re-derived:
+    /// a provider with 2 credentials and one with 7 must tolerate a different
+    /// number of simultaneous key-level refusals before the model is charged.
+    pub fn mark_multi(&self, provider: &str, keys: u32) {
         let id = Strng::from(provider);
         self.multi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id);
+            .insert(id.clone());
+        self.key_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, keys.max(1));
     }
 
     /// Whether `provider` dispatches under more than one credential.
@@ -297,6 +328,43 @@ impl Resilience {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&Strng::from(provider))
+    }
+
+    /// Counts one 429 on a multi-credential `provider:model`, and says whether
+    /// the model itself should now be locked.
+    ///
+    /// The whole answer to the multi-credential blind spot. A provider whose
+    /// pool refuses one key at a time publishes nothing a model-scoped table
+    /// can act on, so `provider:model` accumulated no state at all and the next
+    /// request walked straight back into the same target — which is how a
+    /// shared hot spot served 429s to a router that had recorded nothing.
+    ///
+    /// `true` once the strikes reach the provider's own key count: at that
+    /// point every credential has refused and "one key is throttled" is no
+    /// longer an available explanation. `Retry-After` present means the
+    /// upstream has already scoped the refusal itself, so it forces `true` on
+    /// the first refusal rather than waiting for the pool to drain.
+    ///
+    /// A success clears the count — see [`Resilience::record_success`] — so a
+    /// target that is merely intermittently throttled never reaches the
+    /// threshold and never gets locked.
+    #[must_use]
+    pub fn note_multi_throttle(&self, provider: &str, model: &str) -> bool {
+        let key = model_key(provider, model);
+        let keys = self
+            .key_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&Strng::from(provider))
+            .copied()
+            .unwrap_or(1);
+        let mut strikes = self
+            .strikes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = strikes.get(&key).copied().unwrap_or(0).saturating_add(1);
+        strikes.insert(key, next);
+        next >= keys
     }
 
     /// Records a failure for `key` and returns the cooldown now in effect.
@@ -332,6 +400,22 @@ impl Resilience {
     pub fn record_success(&self, key: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.remove(key);
+        }
+    }
+
+    /// Clears the multi-credential strike count for one `provider:model`.
+    ///
+    /// A separate call from [`Resilience::record_success`] because that one is
+    /// keyed by whatever the attempt loop charged — usually a bare provider id,
+    /// which cannot name the model. The attempt loop knows the pair, so it is
+    /// the one that calls this.
+    ///
+    /// Without it an intermittently-throttled target would accumulate strikes
+    /// across minutes and eventually lock, which is the false positive this
+    /// counter exists to avoid.
+    pub fn clear_multi_strikes(&self, provider: &str, model: &str) {
+        if let Ok(mut strikes) = self.strikes.lock() {
+            strikes.remove(&model_key(provider, model));
         }
     }
 
@@ -1493,7 +1577,7 @@ mod tests {
     fn marks_multi_credential_providers() {
         let r = Resilience::new();
         assert!(!r.is_multi("nvidia"));
-        r.mark_multi("nvidia");
+        r.mark_multi("nvidia", 2);
         assert!(r.is_multi("nvidia"));
         assert!(!r.is_multi("kimi"), "unmarked providers stay P0-scoped");
     }

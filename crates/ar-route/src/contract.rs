@@ -842,7 +842,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
         let resilience = Arc::new(Resilience::new());
-        resilience.mark_multi("nvidia");
+        resilience.mark_multi("nvidia", 2);
         // A stream cut on one model of a multi-credential provider must not
         // open the shared provider breaker and cool every healthy sibling.
         for _ in 0..BreakerClass::default().threshold() {
