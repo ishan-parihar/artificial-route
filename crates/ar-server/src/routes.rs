@@ -1280,6 +1280,7 @@ async fn handle_chat_inner(
             dialect,
             key_id.as_deref(),
             &canonical.model,
+            canonical.session.as_deref(),
             dispatched,
         );
         ResponseMeta::default()
@@ -1297,6 +1298,7 @@ async fn handle_chat_inner(
             &Accounted {
                 key_id: key_id.as_deref(),
                 combo: &canonical.model,
+                session: canonical.session.as_deref(),
             },
             dispatched.elapsed(),
             savings_tokens,
@@ -1350,6 +1352,11 @@ struct Accounted<'a> {
     key_id: Option<&'a str>,
     /// The combo the client asked for.
     combo: &'a str,
+    /// The conversation this request belongs to, when the client named one.
+    ///
+    /// `None` for a client that sends no `x-ar-session`: the prefix table is
+    /// then never written and `cache-optimized` keeps its affinity fallback.
+    session: Option<&'a str>,
 }
 
 /// The reply's shape: the dialect the client reads, the wire the upstream
@@ -1446,6 +1453,7 @@ async fn buffer_for_accounting(
         &body,
         attempts,
         elapsed,
+        accounted.session,
     );
     // `Bytes::clone` is a refcount bump, not a copy (zero-copy bodies, ch.2).
     let relayed = client.unwrap_or_else(|| body.clone());
@@ -1498,6 +1506,29 @@ pub(crate) fn epoch_now() -> i64 {
     clippy::too_many_arguments,
     reason = "each argument is a distinct accounting field; a struct would only move them"
 )]
+/// The prompt-prefix length one reply's usage says was already cached.
+///
+/// Two spellings of the same count: Anthropic's `cache_read_input_tokens` on
+/// the message frames (which [`UsageScanner`] keeps, so the streamed arm reads
+/// this key too) and OpenAI's nested `prompt_tokens_details.cached_tokens`.
+/// Both are absent for a reply that cached nothing, which is the answer
+/// [`PrefixPins::record`] treats as "no signal" rather than as a zero.
+fn cached_prefix_of(usage: &serde_json::Value) -> u32 {
+    fn finite(value: Option<&serde_json::Value>) -> u32 {
+        value
+            .and_then(serde_json::Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map_or(0, |n| n.min(f64::from(u32::MAX)) as u32)
+    }
+    let anthropic = finite(usage.get("cache_read_input_tokens"));
+    let openai = finite(
+        usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens")),
+    );
+    anthropic.max(openai)
+}
+
 fn read_and_record(
     state: &AppState,
     key_id: Option<&str>,
@@ -1508,6 +1539,7 @@ fn read_and_record(
     body: &[u8],
     attempts: u16,
     elapsed: Duration,
+    session: Option<&str>,
 ) -> Option<ResponseMeta> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let usage: &serde_json::Value = if matches!(dialect, Dialect::Ollama) {
@@ -1519,6 +1551,17 @@ fn read_and_record(
         value.get("usage").unwrap_or(&value)
     };
     let pricing = &state.config.prices;
+    // The count `cache-optimized` ranks on, written where the usage is read: a
+    // reply reports it once and never again, so the second turn of the
+    // conversation has to find it here or not at all.
+    if let Some(session) = session {
+        let cached = cached_prefix_of(usage);
+        if cached > 0 {
+            state
+                .prefixes
+                .record(session, &ProviderId::new(provider), model, cached);
+        }
+    }
     // The trace and audit rows are written here, so the latency has to be on
     // the meta before `record_obs` reads it, not added to the return value.
     let meta = ResponseMeta::from_upstream(pricing, provider, model, usage).with_latency(elapsed);
@@ -1939,6 +1982,9 @@ struct UsageTee {
     /// first; a per-combo figure needs the second, and two combos sharing a
     /// target would otherwise be indistinguishable.
     combo: String,
+    /// The conversation the client named, or `None` when it named none — the
+    /// key the cached-prefix row is written under.
+    session: Option<String>,
     /// Carried so the observation reports what the router actually spent, the
     /// same figure `ar_upstream_attempts_total` counts.
     attempts: u16,
@@ -2041,6 +2087,21 @@ impl UsageTee {
         // streamed request, and the audit ledger then counted the same reply
         // three times over.
         self.record_obs(&usage);
+        // The cached-prefix row, from the same usage the ledger just read: a
+        // reply reports the count once, so this is the only moment the signal
+        // exists. `None` when the client named no session, which keeps the
+        // table empty instead of filing every anonymous caller under one row.
+        if let Some(session) = self.session.as_deref() {
+            let cached = cached_prefix_of(&usage);
+            if cached > 0 {
+                self.state.prefixes.record(
+                    session,
+                    &ProviderId::new(&self.provider),
+                    &self.model,
+                    cached,
+                );
+            }
+        }
         let Some(ledger) = self.state.ledger.as_ref() else {
             return;
         };
@@ -2080,6 +2141,7 @@ fn account_stream(
     dialect: Dialect,
     key_id: Option<&str>,
     combo: &str,
+    session: Option<&str>,
     dispatched: Instant,
 ) {
     // Before the destructure below, which holds the outcome's borrow.
@@ -2104,6 +2166,7 @@ fn account_stream(
         scanner: UsageScanner::new(dialect),
         state: state.clone(),
         key_id: key_id.unwrap_or("anonymous").to_owned(),
+        session: session.map(str::to_owned),
         provider: provider.as_str().to_owned(),
         // `Arc<str>` copy is a refcount bump; `to_owned` on the borrowed tail
         // of the destructure would allocate a second one for nothing.
@@ -3596,12 +3659,28 @@ fn chain(
 fn order(
     state: &AppState,
     strategy: Strategy,
-    candidates: Vec<Candidate>,
+    mut candidates: Vec<Candidate>,
     session: Option<&str>,
     model: &str,
 ) -> Vec<ChainTarget> {
     if candidates.is_empty() {
         return Vec::new();
+    }
+    // `cache-optimized` ranks on the cached prefix each candidate carries, and
+    // before this nothing set it: the builder had no production caller, so every
+    // candidate carried 0 and the strategy quietly ranked as its own fallback
+    // (`by_affinity` on a zero best). The count is what this session's *last*
+    // reply from that `provider:model` reported — the signal the usage path
+    // already reads for the ledger, recorded rather than dropped. It rides the
+    // candidate rather than the request because the winner is a provider, and
+    // two candidates on one provider cache their prefixes apart.
+    if let Some(session) = session {
+        for c in &mut candidates {
+            let tokens = state.prefixes.cached_prefix(session, &c.provider, &c.model);
+            if tokens > 0 {
+                c.cached_prefix_tokens = tokens;
+            }
+        }
     }
     // The session and the model are what the pin-shaped strategies rank on:
     // `lkgp` reads the pin this server wrote for the last provider that
@@ -8037,6 +8116,7 @@ mod tests {
             scanner: UsageScanner::new(Dialect::OpenAi),
             state,
             key_id: "anonymous".to_owned(),
+            session: Some("sess-x".to_owned()),
             provider: "soak-stub".to_owned(),
             model: Strng::from("m"),
             combo: "combo-under-test".to_owned(),
@@ -11036,6 +11116,107 @@ mod lane_tests {
             chain.first().map(|t| t.provider.as_str()),
             Some("nvidia"),
             "the healthy provider must lead instead: {providers:?}"
+        );
+    }
+
+    #[test]
+    fn cache_optimized_leads_with_the_provider_that_holds_the_prefix() {
+        use crate::app::Components;
+        use crate::config::ServerConfig;
+        use crate::routes::order;
+        use ar_route::{ProviderId, Strategy};
+        let config = || {
+            ServerConfig::single(
+                0,
+                Strategy::CacheOptimized,
+                vec![
+                    crate::exec::ProviderConfig::new(
+                        ProviderId::new("alpha"),
+                        "http://127.0.0.1:1/v1",
+                        "k",
+                    )
+                    .with_model("m"),
+                    crate::exec::ProviderConfig::new(
+                        ProviderId::new("beta"),
+                        "http://127.0.0.1:1/v1",
+                        "k",
+                    )
+                    .with_model("m"),
+                    crate::exec::ProviderConfig::new(
+                        ProviderId::new("gamma"),
+                        "http://127.0.0.1:1/v1",
+                        "k",
+                    )
+                    .with_model("m"),
+                ],
+            )
+        };
+        let head = |state: &crate::app::AppState, session: Option<&str>| {
+            let cands = state.config.candidates(None);
+            let chain = order(state, Strategy::CacheOptimized, cands, session, "m");
+            chain
+                .first()
+                .map(|t| t.provider.as_str().to_owned())
+                .expect("a non-empty candidate list orders into a non-empty chain")
+        };
+
+        // No recorded count: the strategy falls back to the affinity key, which
+        // ignores the prefix entirely. Whatever it picks is recorded so the
+        // next assertion is known not to be vacuous.
+        let cold = Components {
+            ..Components::unconfigured(config())
+        }
+        .into_state();
+        let fallback = head(&cold, Some("sess-warm"));
+        assert_ne!(
+            fallback, "beta",
+            "the affinity fallback happens to pick the warm target, which would make the next assertion vacuous — pick a different warm provider"
+        );
+
+        // The row the response path writes, stamped straight onto the table.
+        let warm = Components {
+            ..Components::unconfigured(config())
+        }
+        .into_state();
+        warm.prefixes
+            .record("sess-warm", &ProviderId::new("beta"), "m", 9_000);
+        assert_eq!(
+            head(&warm, Some("sess-warm")),
+            "beta",
+            "the target that already holds this session's prefix must lead: the whole point of `cache-optimized`"
+        );
+
+        // Another session is a different conversation: the row is session-keyed,
+        // so a stranger must not be routed by this session's cache.
+        assert_eq!(head(&warm, Some("sess-other")), fallback);
+    }
+
+    #[test]
+    fn the_cached_prefix_is_read_in_both_dialect_spellings() {
+        use crate::routes::cached_prefix_of;
+        use serde_json::json;
+        // Anthropic's flat count, which the stream scanner keeps.
+        assert_eq!(
+            cached_prefix_of(&json!({"cache_read_input_tokens": 4_096})),
+            4_096
+        );
+        // OpenAI's nested figure.
+        assert_eq!(
+            cached_prefix_of(&json!({"prompt_tokens_details": {"cached_tokens": 512}})),
+            512
+        );
+        // A reply that cached nothing carries no number, and that is the
+        // absence of a signal rather than a zero.
+        assert_eq!(
+            cached_prefix_of(&json!({"prompt_tokens": 7, "completion_tokens": 3})),
+            0
+        );
+        // Both present: the larger is the cached prefix, not their sum.
+        assert_eq!(
+            cached_prefix_of(
+                &json!({"cache_read_input_tokens": 4_096, "prompt_tokens_details": {"cached_tokens": 32}})
+            ),
+            4_096
         );
     }
 }

@@ -96,7 +96,7 @@ pub use contract::{
 };
 pub use error::RouteError;
 pub use explain::{RouteTrace, explain_route};
-pub use lkgp::{DEFAULT_LKGP_TTL, LkgpPins};
+pub use lkgp::{DEFAULT_LKGP_TTL, DEFAULT_PREFIX_TTL, LkgpPins, PrefixPins};
 pub use pipeline::{
     FitnessTier, PipelineConfig, PipelineResult, PipelineStage, ReflectResult, StageExecutor,
     StageExecutorArgs, StageExecutorResult, StageName, StagePrompt, StageResult, TaskType, Verdict,

@@ -708,9 +708,9 @@
     "semantic_hash": ""
   },
   "crates/ar-route/src/attempt.rs": {
-    "mtime": 1795967076.9266918,
-    "seen": 1795967532.3976345,
-    "ast_hash": "960ff3c3c9d732bddb41d4292daf679f",
+    "mtime": 1795974647.6027052,
+    "seen": 1795976495.415285,
+    "ast_hash": "7c719022fa777816e1a202923611e449",
     "semantic_hash": ""
   },
   "crates/ar-route/src/auto/engine.rs": {
@@ -762,9 +762,9 @@
     "semantic_hash": ""
   },
   "crates/ar-route/src/lib.rs": {
-    "mtime": 1795722287.3513548,
-    "seen": 1795965143.2955346,
-    "ast_hash": "02771db8311531d0eb02d0e82846c784",
+    "mtime": 1795976348.3877475,
+    "seen": 1795976495.415298,
+    "ast_hash": "9d5714b608f795eb813f0891d9c8e53f",
     "semantic_hash": ""
   },
   "crates/ar-route/src/lkgp.rs": {
@@ -780,9 +780,9 @@
     "semantic_hash": ""
   },
   "crates/ar-route/src/resilience.rs": {
-    "mtime": 1795967502.5973887,
-    "seen": 1795967532.3976622,
-    "ast_hash": "b806b8144d04acc2b9ef8a8bb71262a2",
+    "mtime": 1795974647.6307058,
+    "seen": 1795976495.415303,
+    "ast_hash": "b1d675106c505d3f2be7b25e8987f0d9",
     "semantic_hash": ""
   },
   "crates/ar-route/src/simulate.rs": {
@@ -810,9 +810,9 @@
     "semantic_hash": ""
   },
   "crates/ar-server/src/config.rs": {
-    "mtime": 1795967364.444905,
-    "seen": 1795967532.3976717,
-    "ast_hash": "657bbb781d47ef7da9780695901dce31",
+    "mtime": 1795974647.7107072,
+    "seen": 1795976495.41531,
+    "ast_hash": "aed764712f00faec14cd0cfdab344417",
     "semantic_hash": ""
   },
   "crates/ar-server/src/deferred.rs": {
@@ -882,9 +882,9 @@
     "semantic_hash": ""
   },
   "crates/ar-server/src/routes.rs": {
-    "mtime": 1795966052.3738596,
-    "seen": 1795966168.9873862,
-    "ast_hash": "a1e76ca29b5c0486551318d122ef5bb1",
+    "mtime": 1795976395.5835755,
+    "seen": 1795976495.4153254,
+    "ast_hash": "cdb2a20ba6205271b2fa9461cb290d54",
     "semantic_hash": ""
   },
   "crates/ar-server/src/text.rs": {
@@ -1830,9 +1830,9 @@
     "semantic_hash": ""
   },
   "research/audits/context-pack-2026-11-29-fallback-rotation-architecture/VERDICT.md": {
-    "mtime": 1795962475.057619,
-    "seen": 1795965143.2956884,
-    "ast_hash": "115fb6beef91d9a5b01705f29b242a26",
+    "mtime": 1795967630.9846888,
+    "seen": 1795976495.4155912,
+    "ast_hash": "d77605d67702f95123488b2bc9e8a361",
     "semantic_hash": ""
   },
   "research/audits/context-pack-2026-11-29-fallback-rotation-architecture/VOCAB-2026-11-29.md": {
