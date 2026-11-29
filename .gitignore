@@ -54,3 +54,9 @@ perf.data*
 
 # Python bytecode — scripts/genome runs under the interpreter and leaves this behind
 __pycache__/
+
+# Live production configs fetched from the hosts for an audit. Even though the
+# credentials are env references and not literals, the live config names every
+# provider, key alias and routing decision in production, so only the sanitized
+# extract under research/audits/ is committed.
+live/
