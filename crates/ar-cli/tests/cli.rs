@@ -1174,8 +1174,8 @@ fn doctor_limit_pages_and_a_status_filter_cannot_launder_a_failure() {
     let text = stdout(&out);
     assert_eq!(first_row_count(&text), 3, "three checks print: {text}");
     assert!(
-        text.contains("count: 3 of 12 total"),
-        "the fixture has 12 checks; TOTAL must be the full count: {text}"
+        text.contains("count: 3 of 13 total"),
+        "the fixture has 13 checks; TOTAL must be the full count: {text}"
     );
 
     // The exit code is the invariant. Two directions, because the
