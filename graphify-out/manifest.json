@@ -762,15 +762,15 @@
     "semantic_hash": ""
   },
   "crates/ar-route/src/lib.rs": {
-    "mtime": 1795976348.3877475,
-    "seen": 1795976495.415298,
-    "ast_hash": "9d5714b608f795eb813f0891d9c8e53f",
+    "mtime": 1795983126.1021295,
+    "seen": 1795983791.9729636,
+    "ast_hash": "30afb9755af8c68b153ec580db6659a7",
     "semantic_hash": ""
   },
   "crates/ar-route/src/lkgp.rs": {
-    "mtime": 1793582852.9609435,
-    "seen": 1795965143.2955353,
-    "ast_hash": "e60e5bd768584582c23fe9bad04a1965",
+    "mtime": 1795983216.320275,
+    "seen": 1795983791.9729655,
+    "ast_hash": "daa9e07834de493e1276874bd0e654a2",
     "semantic_hash": ""
   },
   "crates/ar-route/src/pipeline.rs": {
@@ -804,9 +804,9 @@
     "semantic_hash": ""
   },
   "crates/ar-server/src/app.rs": {
-    "mtime": 1795966848.9684935,
-    "seen": 1795967532.39767,
-    "ast_hash": "a78a91512a35d1fceefdc23cce2bd847",
+    "mtime": 1795983134.9988954,
+    "seen": 1795983791.9729729,
+    "ast_hash": "5b86110e7da13c087e7c145e9deb7b31",
     "semantic_hash": ""
   },
   "crates/ar-server/src/config.rs": {
@@ -882,9 +882,9 @@
     "semantic_hash": ""
   },
   "crates/ar-server/src/routes.rs": {
-    "mtime": 1795976395.5835755,
-    "seen": 1795976495.4153254,
-    "ast_hash": "cdb2a20ba6205271b2fa9461cb290d54",
+    "mtime": 1795983652.0026062,
+    "seen": 1795983791.9729881,
+    "ast_hash": "0d745c9525bcd5e9e709b661503cea5d",
     "semantic_hash": ""
   },
   "crates/ar-server/src/text.rs": {
@@ -1290,9 +1290,9 @@
     "semantic_hash": ""
   },
   "TODO.md": {
-    "mtime": 1795721270.0685089,
-    "seen": 1795965143.2956107,
-    "ast_hash": "887eae9f8e1bc94178ef1120aa99c8c6",
+    "mtime": 1795983724.753464,
+    "seen": 1795983791.973076,
+    "ast_hash": "fa48e734414c169f4da07558301edbe1",
     "semantic_hash": ""
   },
   "crates/ar-cache/README.md": {
@@ -1536,9 +1536,9 @@
     "semantic_hash": ""
   },
   "docs/28-gap-ledger.md": {
-    "mtime": 1794389843.063162,
-    "seen": 1795965143.2956483,
-    "ast_hash": "927f21fe3d7b262ba18064c059b83c2d",
+    "mtime": 1795983750.8078315,
+    "seen": 1795983791.9731266,
+    "ast_hash": "579ff46fa241ed1977e2d40dd171cae7",
     "semantic_hash": ""
   },
   "docs/29-routing-quality.md": {
@@ -1584,9 +1584,9 @@
     "semantic_hash": ""
   },
   "docs/36-cli-agentic-workflow-plan.md": {
-    "mtime": 1793582852.9679167,
-    "seen": 1795965143.2956548,
-    "ast_hash": "766623ec8d5989b85c9493e623ef26cd",
+    "mtime": 1795983745.0838773,
+    "seen": 1795983791.973136,
+    "ast_hash": "373e2171f4a236f87c72682cc862b0ea",
     "semantic_hash": ""
   },
   "docs/37-dashboard-deployability-plan.md": {

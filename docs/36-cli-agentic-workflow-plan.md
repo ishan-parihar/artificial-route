@@ -258,25 +258,28 @@ block the CLI cannot read is not worth creating programmatically.
 The recon produced eleven findings. This section keeps their ranking and
 gives each the agent's failure mode, the evidence, and the severity.
 
-### B-1 — `splice_section` / `remove_section` silently DELETE any top-level YAML section whose name contains a hyphen — **BLOCKING**
+### B-1 — `splice_section` / `remove_section` silently DELETE any top-level YAML section whose name contains a hyphen — **RESOLVED in code 2026-11-30**
 
-**Evidence.** `is_section_header` (`crates/ar-cli/src/commands.rs:2276-2285`):
+**Evidence.** `is_section_header` (`crates/ar-cli/src/commands.rs:7303-7305`) —
+the predicate now in the tree, which does **not** scan the key at all:
 
 ```rust
 fn is_section_header(line: &str) -> bool {
-    !line.starts_with([' ', '#'])
-        && line.ends_with(':')
-        && line[..line.len() - 1]
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    !line.starts_with([' ', '#', '\t']) && line.ends_with(':') && line.len() > 1
 }
 ```
 
-`remove_section` (`commands.rs:2221-2238`) and `splice_section`
-(`commands.rs:2243-2274`) both use it to find the **END** of the section
-being replaced. A header like `api-keys:` is not a "section header" by that
-rule, so the skip never terminates there and the section **plus everything
-under it** is swallowed.
+A header is recognized by its **indentation**, which is the property YAML
+itself nests on. The historical predicate shown in the 2026-10-20 evidence
+(scanned the key for `is_ascii_lowercase` / digits / `_`) is gone; the
+character-scan is what made `api-keys:` invisible to the `END`-of-section
+skip that `remove_section` and `splice_section` run, so the skip never
+terminated there and the section **plus everything under it** was swallowed.
+Regression tests that reproduce the original failure now pass —
+`remove_section_does_not_swallow_a_hyphenated_section_after_it`
+(`commands.rs:9023`) and `splice_section_does_not_swallow_a_hyphenated_section_after_it`
+(`commands.rs:9321`), verified with `cargo test -p ar-cli --bins --
+swallow_a_hyphenated`.
 
 **Reproduction (orchestrator, 2026-10-20).** A config whose `api-keys:`
 section follows a `limits:` section, then `aroute limits clear`, loses
@@ -312,14 +315,16 @@ section is therefore *possible* today and *destructive* the moment it exists.
 This is a latent data-loss bug, not a live one — and it becomes live the
 moment an operator adds one section.
 
-**The fix rule.** A top-level YAML key may contain a hyphen — `api-keys:` is
-valid YAML and `serde_yaml` parses it — so the character class in
-`is_section_header` must admit **every character a YAML plain key may
-contain**, not a hand-picked list. Note that the current predicate is
-`is_ascii_lowercase` (lowercase only) plus digits and `_`, so it also swallows
-an **uppercase** section header such as `Providers:` — the class is wrong in
-both directions. The minimal correct change is the one predicate at
-`commands.rs:2279-2285`.
+**How it was resolved.** The character class was not widened; the axis was
+changed. A top-level YAML key may contain a hyphen, a dot, uppercase, anything
+— so any allow-list is wrong in both directions, and the indentation rule is
+the one that cannot be. `commands.rs:7303-7305` implements it.
+
+**What is still open in this row:** the writers remain string-splicers rather
+than a YAML parse-and-emit (see §6, "the parser rewrite"); the specific
+case a hyphenated key can no longer lose a section, but an operator's
+comment styling or a multi-line scalar can still be re-spelled by a splice.
+See §6 step 1 for the follow-up.
 
 **The regression test that pins it.** A config whose **hyphenated section
 follows the spliced one**, spliced, then assert the hyphenated section and
@@ -695,25 +700,19 @@ Every step ships as a **GitHub release**, never as a copied binary
 the tag → `.github/workflows/release.yml` builds and publishes → install on the
 VPS via `ssh racknerd`.
 
-### Step 1 — Fix the hyphen-section data loss (B-1) — **ship first**
+### Step 1 — Fix the hyphen-section data loss (B-1) — **DONE 2026-11-30**
 
 **Change.**
-1. `is_section_header` (`commands.rs:2279-2285`): widen the key's character
-   class. The rule to implement: **a line is a top-level section
-   header when it is unindented, is not a comment, ends with `:`, and its
-   name is a legal YAML plain key** — the predicate must accept **every
-   character a YAML plain key may contain**, not a hand-picked list such as
-   "lowercase letters, digits, `_`, `-`, and `.`". The current class is
-   `is_ascii_lowercase` plus digits and `_`, so it wrongly rejects `-` and
-   `.` — and, in the other direction, it does not recognise an **uppercase**
-   header such as `Providers:` either, so the skip runs past that header too
-   and swallows it as well. The minimal
-   correct edit is to widen the predicate; the
-   durable correct edit is to stop hand-rolling the predicate and ask
-   `serde_yaml` what the top-level keys are. **Recommendation: widen the
-   predicate now** (one function, one blast radius) and leave the parser
-   rewrite out of scope — the parser rewrite would change how comments are
-   preserved, which is a different and larger change.
+1. `is_section_header` (`commands.rs:7303-7305`): the character class was not
+   widened — the axis was changed. The rule implemented: **a line is a
+   top-level section header when it is unindented, is not a comment, and ends
+   with `:`.** Indentation is the property YAML itself nests on, so this rule
+   cannot be wrong in either direction: it accepts `-`, `.`, uppercase, and
+   any other character a plain key may carry, which is why no key-character
+   test appears at all. `remove_section` and `splice_section` were already
+   callers and needed no second change.
+2. Add the same guard to the **panel** path implicitly (it shares the
+   helper — no separate change).
 2. Add the same guard to the **panel** path implicitly (it shares the
    helper — no separate change).
 3. `aroute import`: the renderer already never emits `oauth:`; the plan does
@@ -1477,10 +1476,10 @@ touches. They are **open**, not settled.
 
 ## 8. The single change to make first
 
-**Step 1: widen `is_section_header`'s character class so it accepts every
-character a YAML plain key may contain — `-` first among them
-(`crates/ar-cli/src/commands.rs:2279-2285`), with the byte-identical
-regression test.**
+**Step 1: recognize a top-level section header by its indentation rather than
+by its key's characters (`crates/ar-cli/src/commands.rs:7303-7305`), with the
+byte-identical regression test. DONE 2026-11-30 — see §6 step 1 for how the
+predicate was changed rather than widened.**
 
 It is first because it is the only finding that **destroys data silently**,
 and because it is a precondition for every write path the rest of this plan
