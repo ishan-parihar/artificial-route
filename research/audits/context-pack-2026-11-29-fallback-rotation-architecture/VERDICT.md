@@ -142,3 +142,28 @@ The one thing I would not do is ship any of the five on the strength of the revi
 alone. Hydrogen's reasoning is sound and its two strongest claims are now backed by
 tests I wrote, but three of the five change which target answers a request, and
 that is §0 territory.
+## What landed (2026-11-29, commits `563e019` → `2d25d2b`)
+
+All five ranked fixes are implemented, each with a test that fails without it.
+
+| Fix | Commit | What it does |
+| --- | --- | --- |
+| #1 multi-pool strikes | `07aa07e` | A multi-credential provider's 429s count to `strikes`/`key_counts`; the model is charged once every key has refused, or immediately on `Retry-After`. |
+| #2 pre-dispatch seam | `563e019` | `retain(|_, l| !l.spent(now, lock_window))` instead of `l.until > now`, so an expired-but-escalating entry survives and `failures` stops restarting at 1. |
+| #3 filter the chain | `563e019` | `pick_filtered` gated on `is_cooling_for \|\| !is_usable`, applied to the *candidate slice* because `build_chain` rebuilds from its input. |
+| #5 honest headers | `fcc1c1c` | An open breaker reports its reset window as `earliest_skipped`; a spent quota answers 402 with `ratelimit-reset` and **no** `Retry-After`, which was a promise a top-up does not keep. |
+| #4 shared billing pool | `2d25d2b` | `ProviderConfig::key_names` + `Resilience::mark_pool`/`pool_members`/`lock_pool_models`; a spent allowance now cools every alias over the same credential. |
+
+Not shipped, still needing §0 or a measurement:
+- `priority` → `p2c` on `large-stack`/`small-stack` (changes which target wins a race).
+- A per-`provider:model` 429 counter in `/metrics`, to measure whether fix #1's
+  threshold is right before trusting it.
+- `axe-smoke-warmer`'s cadence and model choice.
+- Three dead-credential items: a fresh kilocode key, a cline top-up, and 4 groq keys.
+
+One bug found while implementing #4, worth recording because it reproduces the
+overrun's exact shape: `pool_members` early-returned `[self]` for the *naming*
+member, because a pool is named after one of its members and `pool_of` therefore
+reports the provider's own id. That alias is the one a priority chain reaches
+first, so the defect survived on the target most likely to be dispatched. Fixed in
+`2d25d2b`; `three_aliases_over_one_credential_form_one_pool` fails without it.
