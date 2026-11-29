@@ -446,7 +446,15 @@ inaccuracy than leaving them. `docs/16` was amended in Step 1; `docs/34` in Step
   `docs/` returns only statements that are true after Step 2.
 - **Rollback.** Revert the doc commit. Trivial.
 
-### Step 4 (CONDITIONAL) — Remove the CLI `aroute limits set`
+### Step 4 (CONDITIONAL) — Remove the CLI `aroute limits set` — **NOT TAKEN**
+
+**RULED 2026-11-30 (decision 1): `aroute limits set` survives.** The operator chose the
+plan's recommendation over the “no ceiling may ever be armable by any means”
+intent, so the verb stays and this step stays closed. After Steps 1 and 2 the verb is
+the only writer of a `limits:` row left, which is the shape the plan argued for: a typed
+command on a box the operator holds a shell on, naming a ceiling explicitly, versus a
+browser form an audit fixture could fill. The whole step below is kept only as the
+record of what was declined and what it would have cost.
 
 Only if the operator decides (decision 1, §7) that no ceiling may be armable
 by any means. Not recommended. If taken: remove `LimitsCommand::Set`
@@ -455,7 +463,13 @@ by any means. Not recommended. If taken: remove `LimitsCommand::Set`
 `commands.rs:3753-4086`; re-read `docs/15`, `docs/23:145`, `docs/32:269`,
 `docs/33:105`. Verification: `cargo test -p ar-cli`. Rollback: revert the tag.
 
-### Step 5 (CONDITIONAL) — Option 4-large, disarm the engine entirely
+### Step 5 (CONDITIONAL) — Option 4-large, disarm the engine entirely — **NOT TAKEN**
+
+**RULED 2026-11-30 (decision 3): the engine's arms stay.** The operator chose to keep
+them, matching `CAP-05`, whose re-verification the same day confirmed the arms are
+applied at request time and the media family consults the policy. The per-target
+failover survives with them. This step stays closed; the body below is the record of
+what was declined.
 
 Only if the operator decides (decision 3, §7) that the capability itself
 must go. **Not recommended** — it destroys the per-target failover, which is
@@ -468,7 +482,7 @@ config carries a `limits:` block, because the parser changes with it.
 
 ## 6. What the sequence does to the five write paths
 
-| path | after Step 1 | after Step 2 | after Step 4 (optional) |
+| path | after Step 1 | after Step 2 | after Step 4 (**not taken**, 2026-11-30) |
 |---|---|---|---|
 | 1. `aroute limits set` (`commands.rs:703`) | unchanged | unchanged | **gone** |
 | 2. panel per-key form (`webui.rs:1975`) | unchanged | **gone** | gone |
@@ -477,9 +491,12 @@ config carries a `limits:` block, because the parser changes with it.
 | 5. `aroute sync` rpm carry (`commands.rs:2126-2151`) | **gone** | gone | gone |
 
 After Step 2 the **only** remaining writer is the CLI verb, and it requires a
-deliberate operator action. After the optional Step 4 there is no writer at
-all — but the engine would still enforce a hand-written block, which is why
-Step 5 exists only as an alternative to Step 4, not in addition to it.
+deliberate operator action. **Ruled 2026-11-30: Step 4 is not taken**, so this is
+where the table stops — paths 2, 3, 4 and 5 are gone and path 1 is the
+settled end state, not a plateau waiting for a second cut. The engine still
+enforces a hand-written block (decision 3 kept its arms), which is the
+reasoning behind ruling Step 5 out too: a hand-written ceiling remains
+enforceable, and that is the intended behaviour rather than an oversight.
 
 ## 7. Open decisions for the operator
 
@@ -496,7 +513,10 @@ also keeps the capability recoverable if a future runaway model needs one —
 which `docs/32` was built for. *Counter-argument, for completeness:* if the
 operator's intent is "no ceiling may ever exist in this system", the verb is
 the last writer and removing it is the only way to guarantee that. That
-intent is stronger than the ruling as recorded.
+intent is stronger than the ruling as originally recorded. **RULED 2026-11-30: the verb
+survives.** The operator took the recommendation, so that stronger reading is not this
+system's intent here. The counter-argument is kept, because it is the only reading
+under which Step 4 would be the right call.
 
 **Decision 2 — should the Budgets pane keep displaying ceilings for a config
 that has no `limits:` block?**
@@ -521,7 +541,8 @@ worth keeping (`docs/34:144-147`), and the **spend** arms are inert without a
 `limits:` block (`rpm` is not — §2.1). Removing them makes a future need expensive to satisfy and gives up
 the failover. Take Option 4 only if the operator's intent is "this capability
 must not exist in this codebase", which is a stronger statement than the
-ruling.
+ruling. **RULED 2026-11-30: declined.** Decision 3 kept the arms, so that stronger
+statement is not this system's intent and Option 4 and Step 5 both stay closed.
 
 **Decision 4 — should the panel's state/settings payloads keep the `limits`
 key after Step 2?**
