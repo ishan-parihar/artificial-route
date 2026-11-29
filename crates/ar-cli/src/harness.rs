@@ -1584,8 +1584,11 @@ mod tests {
         std::fs::create_dir_all(&codex).expect("codex dir");
         let cat = codex.join("cat");
         std::fs::create_dir_all(&cat).expect("cat dir");
-        std::fs::write(cat.join("models.json"), r#"{"models":[{"slug":"large-stack"},{"slug":"laguna-s-2-1"}]}"#)
-            .expect("catalog");
+        std::fs::write(
+            cat.join("models.json"),
+            r#"{"models":[{"slug":"large-stack"},{"slug":"laguna-s-2-1"}]}"#,
+        )
+        .expect("catalog");
         std::fs::write(
             codex.join("config.toml"),
             format!(

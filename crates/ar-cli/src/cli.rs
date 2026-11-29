@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::import::ImportFrom;
 
-/// Default config location, overridable with `--config` or `AR_CONFIG`.
+/// Default config location, overridable with `--config`.
 pub const DEFAULT_CONFIG: &str = "config.yaml";
 
 /// One OpenAI-compatible LLM proxy over many providers.
@@ -282,8 +282,9 @@ pub enum Command {
     /// Writes no credential: keys stay `$VAR` references. `omniroute` reads a
     /// models.dev-shaped provider map, fetching it live when `--path` is absent.
     ///
-    /// config.yaml is picked up live (ar-config watches it). registry.json is
-    /// the compile-time baseline, so it only changes after a rebuild — the live
+    /// The generated config.yaml is read by a running proxy at boot only —
+    /// apply with `aroute service restart proxy`. registry.json is the
+    /// compile-time baseline, so it only changes after a rebuild — the live
     /// catalog from the same fetch is what `aroute models` reflects meanwhile.
     ///
     /// Examples:
@@ -898,6 +899,9 @@ pub enum LimitsCommand {
     /// operator and "refill from empty forever" to the bucket, the one
     /// ambiguity the parser refuses too. To remove a row, `clear`.
     ///
+    /// A running proxy reads this at boot only — apply with `aroute service
+    /// restart proxy`.
+    ///
     /// Examples:
     ///   aroute limits set --rpm 60
     ///   aroute limits set --key ci --rpm 120 --tokens 100000
@@ -907,6 +911,9 @@ pub enum LimitsCommand {
     Set(SetLimitsArgs),
 
     /// Remove one key's row (`--key`), or the whole `limits:` block.
+    ///
+    /// A running proxy reads this at boot only — apply with `aroute service
+    /// restart proxy`.
     ///
     /// Examples:
     ///   aroute limits clear --key ci

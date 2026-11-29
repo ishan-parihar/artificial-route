@@ -6,7 +6,7 @@ The `aroute` (also `ar`) binary. Subcommands: `serve`, `run`, `doctor`, `import`
 
 ## Configuration
 
-`--config` or `AR_CONFIG` selects the config file. Provider keys are `$VAR` references resolved from the environment, typically `ar.env` loaded by the service unit. `ServeArgs` takes `--port`; the listener refuses a routable bind.
+`--config` selects the config file (`ar-config` takes an explicit path; there is no `AR_CONFIG` env override). Provider keys are `$VAR` references resolved from the environment, typically `ar.env` loaded by the service unit. `ServeArgs` takes `--port`; the listener refuses a routable bind.
 
 ## Extension points
 
