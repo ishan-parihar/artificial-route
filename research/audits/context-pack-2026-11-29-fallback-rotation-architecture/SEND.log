@@ -1,0 +1,13 @@
+[19:16:20] account slot 0 (no other account is recorded — sign a second account in to make --account a real retry)
+[19:16:20] 1 aistudio tab(s) already open: 8
+[19:16:24] opened fresh chat on page 11
+[19:16:25] account slot 0 verified: Google Account: Ishan Parihar (ishanbestdabang@gmail.com)
+[19:16:25] composer ready (empty, no attachments)
+[19:16:26] model confirmed: gemini-4-hydrogen/xhigh
+[19:16:26] this surface has no file input (measured 2026-11-07) — sending the pack inline
+[19:16:26] inline mode: message body 170232 B (sentinel last)
+[19:16:27] prompt in the composer (170232 B, sentinel present)
+[19:16:29] sent; waiting for the reply (170255 chars posted)
+[19:16:30] account slot 0 verified: Google Account: Ishan Parihar (ishanbestdabang@gmail.com)
+[19:46:42] TIMEOUT after 1800.0s (progress 0) — capturing whatever is on the page
+[19:46:42] archived RESPONSE.md (39707 chars, 40000 B) + RAW-PAGE.md
