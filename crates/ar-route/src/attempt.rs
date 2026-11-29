@@ -667,6 +667,7 @@ fn is_degenerate_text(content: &str) -> bool {
         || (trimmed.chars().count() <= 3 && !trimmed.chars().any(char::is_alphanumeric))
 }
 
+
 /// Maps an `error` value to the status the attempt fails over with.
 ///
 /// A numeric `code` that is itself an HTTP status is projected through, so a
@@ -1132,19 +1133,27 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
                 // first body read, swallowed to an early end at the exec
                 // boundary). Without the gate the client gets a zero-frame
                 // truncated stream and never learns another member existed.
-                if canonical.stream && matches!(step, Step::Success) {
-                    match gate_first_byte(&mut upstream, FIRST_BYTE_WINDOW).await {
-                        StreamGate::Byte | StreamGate::Elapsed => {}
-                        StreamGate::Empty => {
-                            tracing::warn!(
-                                provider = %provider,
-                                model,
-                                "2xx stream produced no bytes; failing over"
-                            );
-                            step = Step::Failover { status: 502 };
-                            rule = "empty_stream";
-                        }
-                    }
+                //
+                // There is deliberately **no answer gate here**. A first byte
+                // only proves bytes; what they *were* cannot be judged from this
+                // loop, because by the time an answer-shaped verdict existed the
+                // headers would already be committed and a 502 could only
+                // truncate the body the client is mid-way through reading. That
+                // verdict belongs where the body is actually assembled — the
+                // relay in `ar-server` — which is what re-asks the chain when a
+                // stream closes having delivered nothing (AR-8).
+                if canonical.stream
+                    && matches!(step, Step::Success)
+                    && let StreamGate::Empty =
+                        gate_first_byte(&mut upstream, FIRST_BYTE_WINDOW).await
+                {
+                    tracing::warn!(
+                        provider = %provider,
+                        model,
+                        "2xx stream produced no bytes; failing over"
+                    );
+                    step = Step::Failover { status: 502 };
+                    rule = "empty_stream";
                 }
                 match step {
                     Step::Success => {
@@ -1467,6 +1476,7 @@ fn terminate(
 /// gateway documents, and far above the near-instant socket death the gate
 /// exists to catch.
 const FIRST_BYTE_WINDOW: Duration = Duration::from_secs(10);
+
 
 /// Upper bound on the success body the loop buffers for its own scan.
 ///
