@@ -1098,13 +1098,22 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
                 state = ?resilience.breaker_state(provider.as_str()),
                 "skipping provider behind an open breaker"
             );
-            // An open breaker's window is `opened_at + reset_window` — not
-            // exposed per provider, but `is_retired` reports `Open` forever and
-            // a retirement has no window worth advertising. A live breaker's
-            // remaining time is approximated by the breaker reset ceiling only
-            // when it is genuinely open; the cooldown table above is the precise
-            // source for key/model windows, so this arm records nothing and the
-            // aggregate stays honest to what the tables know.
+            // An open breaker is the one skip reason with a *known* window:
+            // `opened_at + reset_window`. Reporting it lets the client see a
+            // `Retry-After` it can actually honour instead of a bare `503`,
+            // which reads as "the gateway is broken" and sends an agent that
+            // retries immediately straight back into the same cooling chain.
+            //
+            // A retired provider reports `None` here, deliberately: nothing
+            // recovers it except a restart, so any number would be a lie with
+            // a clock attached.
+            if let Some(remaining) = resilience.breaker_remaining(provider.as_str()) {
+                let is_new_min = earliest_skipped.is_none_or(|prev: Duration| remaining < prev);
+                if is_new_min {
+                    earliest_skipped = Some(remaining);
+                    skipped_by = Some(provider.clone());
+                }
+            }
             continue;
         }
 
@@ -3652,7 +3661,7 @@ mod tests {
         assert!(!r.is_usable("nvidia"));
 
         // glm-5.3-flash is healthy but the breaker makes every nvidia target
-        // unusable, so the chain aborts instead of serving glm-5.3-flash.
+        // unusable, so the chain refuses without ever dispatching it.
         let exec = Scripted::new(vec![Verdict::Ok]);
         let got = block(attempt_loop(
             &req(),
@@ -3660,9 +3669,20 @@ mod tests {
             &exec,
             &r,
         ));
+        // A chain the breaker refuses end to end used to abort with no window
+        // at all, which told the client "the gateway is broken" and sent an
+        // agent retrying immediately straight back into the same open breaker.
+        // It now carries the breaker's own reset window, so the client can
+        // honour it.
         match got {
-            Ok(AttemptOutcome::Abort { .. }) => {}
-            other => panic!("expected abort on open-breaker chain, got {other:?}"),
+            Ok(AttemptOutcome::Retry { after, .. }) => {
+                let window = BreakerClass::Key.reset();
+                assert!(
+                    after <= window && after > window / 2,
+                    "the retry window should be the breaker's reset, got {after:?}"
+                );
+            }
+            other => panic!("expected a retry carrying the breaker window, got {other:?}"),
         }
         assert_eq!(
             exec.seen().len(),

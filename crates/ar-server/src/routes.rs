@@ -4232,9 +4232,29 @@ fn decorate(
             } else {
                 StatusCode::TOO_MANY_REQUESTS
             };
+            let mut builder = builder
+                .header(header::CONTENT_TYPE, "application/json");
+            // A `Retry-After` is a *promise* that retrying then will help, and
+            // for a spent allowance it does not: topping up a balance is not
+            // something the passage of time performs. Advertising a ~20h
+            // midnight window alongside a body that says "no retry within the
+            // advertised window can help" tells the client two opposite
+            // things, and the header is the one a client library acts on.
+            //
+            // So a quota exhaustion carries `RateLimit-Reset` — the time the
+            // window *does* clear, which is honest — and no `Retry-After`,
+            // because there is no retry interval to honour. A throttle keeps
+            // both: its window genuinely does re-admit a probe.
+            //
+            // Built on the outer `builder`, which is what carried the
+            // `x-ar-*` headers: starting a fresh `Builder` here would strip
+            // every one of them off a 402, and the decision header is exactly
+            // what an operator reads to learn the chain refused.
+            if !quota {
+                builder = builder.header(header::RETRY_AFTER, secs.to_string());
+            }
             builder
-                .header(header::RETRY_AFTER, secs.to_string())
-                .header(header::CONTENT_TYPE, "application/json")
+                .header("ratelimit-reset", secs.to_string())
                 .extension(FailNote(if quota {
                     "every provider in the chain is out of quota".to_owned()
                 } else {
@@ -6033,6 +6053,95 @@ mod tests {
         assert!(
             decision.contains("last_model=nvidia/nemotron-3.5-super-vl:free"),
             "the target that was attempted and failed is named: {decision}"
+        );
+    }
+
+    /// The two terminal refusals of the attempt loop, side by side, on the
+    /// headers alone.
+    ///
+    /// A lead-out finding from the audit: a spent allowance was answering 402
+    /// (right, AR-2) but still carrying a `Retry-After` of up to ~20 hours
+    /// (wrong). `Retry-After` is a promise that retrying *then* will work, and
+    /// topping up a balance is not something time performs — the body was
+    /// already saying "no retry within the advertised window can help", so the
+    /// header and the body were giving the client opposite instructions, and the
+    /// header is the one a client library acts on. A client that honoured it
+    /// backed off twenty hours against a provider that was, and remained, usable
+    /// the moment the balance was topped up.
+    ///
+    /// Both still publish when the window clears, so nothing is hidden: the
+    /// throttle gets `Retry-After` because its window really does re-admit a
+    /// probe, the exhaustion gets `ratelimit-reset` because that is the one
+    /// claim it can honestly make.
+    #[test]
+    fn a_throttle_advertises_a_retry_after_but_an_exhausted_quota_does_not() {
+        let stages = || Stages {
+            failures: FailureSink::none(),
+            continuation: None,
+            compression: "default;engines=-".to_owned(),
+            cache_state: ar_cache::CacheState::Miss,
+            cache_key: None,
+            planned_target: None,
+            cache: None,
+            model: Strng::from("large-stack"),
+            cache_control: CacheControl::default(),
+            meta: ar_tokens::ResponseMeta::default(),
+        };
+        let throttle = decorate(
+            AttemptOutcome::Retry {
+                after: Duration::from_secs(30),
+                provider: ProviderId::new("kilocode"),
+                tried: 3,
+                diagnostic: None,
+                quota: false,
+            },
+            Arc::new(ar_route::Resilience::new()),
+            false,
+            Dialect::OpenAi,
+            Strategy::Priority,
+            stages(),
+        );
+        assert_eq!(throttle.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(throttle.headers()["retry-after"], "30");
+
+        let exhausted = decorate(
+            AttemptOutcome::Retry {
+                after: Duration::from_secs(71_200),
+                provider: ProviderId::new("nvidia"),
+                tried: 3,
+                diagnostic: None,
+                quota: true,
+            },
+            Arc::new(ar_route::Resilience::new()),
+            false,
+            Dialect::OpenAi,
+            Strategy::Priority,
+            stages(),
+        );
+        assert_eq!(exhausted.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(
+            exhausted.headers().get("retry-after").is_none(),
+            "a spent balance is not a retry interval: no header, so no client backs off twenty hours"
+        );
+        assert_eq!(
+            exhausted.headers()["ratelimit-reset"], "71200",
+            "when the window does clear is still published, it is only the promise to retry that is withdrawn"
+        );
+        // The conditional headers are added to the shared builder, not a fresh
+        // one: a `Builder::new()` here answers the request correctly but strips
+        // every `x-ar-*` header the rest of `decorate` had already written,
+        // and `x-ar-decision` is the one an operator reads to learn that the
+        // *chain* refused rather than the gateway failing.
+        assert!(
+            exhausted
+                .headers()
+                .get(DECISION_HEADER)
+                .is_some_and(|v| v.as_bytes().starts_with(b"strategy=priority;outcome=retry")),
+            "the refusal still reports why it refused: {:?}",
+            exhausted
+                .headers()
+                .get(DECISION_HEADER)
+                .map(axum::http::HeaderValue::as_bytes)
         );
     }
 

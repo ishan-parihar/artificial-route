@@ -727,6 +727,37 @@ impl Resilience {
         b.state
     }
 
+    /// Time left before an open breaker admits its next probe, or `None` when
+    /// the provider is not behind an open breaker.
+    ///
+    /// A **retired** provider reports `None` rather than a duration: nothing
+    /// recovers it except a restart, so any number here would be a lie with a
+    /// clock attached. A live open breaker reports `opened_at + reset_window`
+    /// — the same value `refresh` compares against, so the two cannot drift.
+    ///
+    /// This is what the attempt loop hands back as `earliest_skipped` when it
+    /// skips a target behind an open breaker. Without it the client was told
+    /// `503` with no `Retry-After` at all, which reads as "the gateway is
+    /// broken" and an agent that retries immediately just re-walks the same
+    /// cooling chain.
+    #[must_use]
+    pub fn breaker_remaining(&self, provider: &str) -> Option<Duration> {
+        if self.is_retired_provider(provider) {
+            return None;
+        }
+        let Ok(mut breakers) = self.breakers.lock() else {
+            return None;
+        };
+        let b = breakers.get_mut(provider)?;
+        let now = Instant::now();
+        self.refresh(b, now);
+        if b.state != BreakerState::Open {
+            return None;
+        }
+        let until = b.opened_at + self.reset_window(b.class, b.open_cycles);
+        Some(until.saturating_duration_since(now))
+    }
+
     /// Records one provider-scoped failure, opening the circuit at
     /// `class.threshold()`.
     ///
@@ -1474,6 +1505,41 @@ mod tests {
         r.record_provider_failure("p", BreakerClass::Key);
         assert_eq!(r.breaker_state("p"), BreakerState::Open);
         assert!(!r.is_usable("p"));
+    }
+
+    /// The window a skipped-behind-a-breaker target can advertise.
+    ///
+    /// Before this existed the attempt loop recorded nothing for the breaker
+    /// skip and the client got a bare `503` — a response that reads as "the
+    /// gateway is broken", so an agent that retries immediately just re-walks
+    /// the same cooling chain. The number has to come from the same value
+    /// `refresh` compares against, or the advertised window and the real one
+    /// drift apart.
+    #[test]
+    fn an_open_breaker_reports_the_window_it_will_admit_a_probe_in() {
+        let r = Resilience::new().with_test_breaker_reset(Duration::from_secs(60));
+        for _ in 0..BreakerClass::Key.threshold() {
+            r.record_provider_failure("p", BreakerClass::Key);
+        }
+        let remaining = r
+            .breaker_remaining("p")
+            .expect("an open breaker has a window");
+        assert!(
+            remaining > Duration::from_secs(50),
+            "the window should be most of the 60s reset, not an approximation: {remaining:?}"
+        );
+        assert!(remaining <= Duration::from_secs(60));
+
+        // A healthy provider has nothing to advertise, and neither does a
+        // half-open one: the probe is already admissible.
+        assert!(r.breaker_remaining("healthy").is_none());
+
+        // A retired provider must stay `None` rather than advertising a window.
+        // Nothing recovers it except a restart, so any number would be a lie
+        // with a clock attached.
+        let r2 = Resilience::new();
+        r2.retire_provider("dead");
+        assert!(r2.breaker_remaining("dead").is_none());
     }
 
     #[test]
