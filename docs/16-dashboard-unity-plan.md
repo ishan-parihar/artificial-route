@@ -26,10 +26,13 @@ The chain of decisions that produced this:
    Credentials are `$VAR` refs in yaml; the env file carries values. No DB.
 3. **`aroute sync` is the bridge** (`crates/ar-cli/src/commands.rs:1748`):
    one-way (dashboard DB → config.yaml), manual, section-splicing. It carries
-   exactly four things: the `combos:` section, the `custom_providers:` section
-   (from `provider_nodes`), provider connection keys → `ar.env` (`AR_KEY_*`
-   numbered by connection priority), and `limits.keys.<name>.rpm` (the one
-   1:1 column, docs/15).
+   exactly three things: the `combos:` section, the `custom_providers:` section
+   (from `provider_nodes`), and provider connection keys → `ar.env`
+   (`AR_KEY_*` numbered by connection priority). It used to carry
+   `limits.keys.<name>.rpm` as well and no longer does (docs/35 Step 1,
+   2026-11-30): an unattended sync made a sixth writer of the block the
+   operator has to be the only one to write.
+
 4. **`serve` never hot-reloads.** `ConfigHandle::watch` exists
    (`ar-config/src/lib.rs:1516`) but nothing attaches it; routing state is
    boot-built (`ar-cli/src/serve.rs:143`). So even synced edits land only
@@ -67,9 +70,9 @@ scheduling:
    `aroute.update.timer`'s shape; `install.sh --with-dashboard` writes them
    disabled-by-default like the dashboard unit.
 2. Document the ownership contract in README's Dashboard section:
-   *sync owns `combos:`, `custom_providers:`, numbered `keys:` rows, and
-   dashboard-carried rpm; edit those in the dashboard; everything else stays
-   hand-owned in yaml.*
+   *sync owns `combos:`, `custom_providers:` and numbered `keys:` rows; edit
+   those in the dashboard; everything else — the `limits:` block included —
+   stays hand-owned in yaml (`aroute limits set`).*
 
 Acceptance: edit a combo in the dashboard → within ~2 min `config.yaml`
 contains it and `aroute.service` restarted once; no churn when nothing

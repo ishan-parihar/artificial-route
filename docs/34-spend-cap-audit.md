@@ -148,7 +148,8 @@ enforce it again.
 - **The panel's "Limits" pane** still exists and can create a cap from a
   browser. If the answer is "no caps", that pane should go too — it is the
   one surface that can put a ceiling back without editing a file.
-- **`aroute sync`** carries the dashboard's per-key `rpm` into the
-  `limits:` block. There is no dashboard DB on the VPS, so it carries
-  nothing today — but if a dashboard is ever installed there, `sync` would
-  re-create a `limits:` block.
+- **`aroute sync`** no longer carries the dashboard's per-key `rpm` into the
+  `limits:` block (docs/35 Step 1, 2026-11-30). There was no dashboard DB on
+  the VPS, so it carried nothing there anyway — but the carry was a sixth,
+  unattended writer of the block on any host that had one, which is what
+  re-armed the ceilings behind `aroute limits clear` on 2026-10-20.

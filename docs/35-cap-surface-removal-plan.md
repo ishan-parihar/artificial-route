@@ -382,6 +382,8 @@ the rollback. The release path is §0.
 
 ### Step 1 — Delete the `sync` rpm carry
 
+**SHIPPED 2026-11-30.** The carry block, the `carried` counter and its print are gone from `sync_config`; `read_rpm` and its test are deleted with them and `render` stays. The golden test was **inverted**, not dropped: `sync_leaves_the_limits_block_to_the_operator` runs both halves against a dashboard DB naming one live key at 600 rpm and asserts a hand-written block survives byte for byte, a config with none grows none, and the combos splice still happens. Both `docs/16` invariants and the `docs/34` bullet below are amended. No new release is required: the block is the only thing that changed.
+
 - **Change.** Remove the `if !rpm.is_empty()` block at
   `crates/ar-cli/src/commands.rs:2126-2151`, the `carried` counter at
   `:2127` and its print at `:2187-2189`; delete `read_rpm`
@@ -557,8 +559,8 @@ documentation-only, and the conditional steps invert the tests listed below.
 
 | test | where | action |
 |---|---|---|
-| `sync_carries_dashboard_rpm_per_arm_and_leaves_the_rest` | `crates/ar-cli/src/commands.rs:4089-4184` | **invert** — it asserts the exact behaviour Step 1 removes. Either delete it or rewrite it as the §8.1 "leaves no `limits:` block" test. |
-| `read_rpm_treats_a_missing_table_as_nothing_to_say` | `crates/ar-cli/src/commands.rs:4185`+ | **delete** if `read_rpm` is deleted with Step 1. |
+| `sync_carries_dashboard_rpm_per_arm_and_leaves_the_rest` | ~~`crates/ar-cli/src/commands.rs:4089-4184`~~ | **DONE 2026-11-30** — inverted into `sync_leaves_the_limits_block_to_the_operator`, which runs both halves and also asserts the other sections still splice. |
+| `read_rpm_treats_a_missing_table_as_nothing_to_say` | ~~`crates/ar-cli/src/commands.rs:4185`+~~ | **DONE 2026-11-30** — deleted with `read_rpm` itself. |
 | `a_broken_gate_should_refuse_a_write_and_admit_a_read` | `crates/ar-cli/src/webui.rs:3103-3125` (its `/ui/api/limits` write at `:3112-3118`) | **rewrite** — the write it exercises no longer exists. Keep the read half (a broken gate still degrades a read to 200). Point the write half at a route that still exists and still writes (e.g. `/ui/api/settings` or `/ui/api/combos`), so the broken-gate refusal is still covered. |
 | `limits_should_refuse_a_scope_that_names_no_combo_and_write_nothing` | `crates/ar-cli/src/webui.rs:3433-3455` | **delete** with Step 2. |
 | `limits_should_keep_a_scope_when_omitted_and_clear_it_on_null` | `crates/ar-cli/src/webui.rs:3457-3502` | **delete** with Step 2. |
