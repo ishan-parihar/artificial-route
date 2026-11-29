@@ -3619,4 +3619,62 @@ mod tests {
             "glm-5.3-flash must be skipped without spending"
         );
     }
+
+    /// The other half of the 429 problem, and the reason a saturated shared model
+    /// never cools.
+    ///
+    /// `nvidia/stepfun-ai/step-5-preview` is routed to by four distinct combos
+    /// on a 7-credential provider, so it takes the multi arm. That arm returns a
+    /// cooldown but writes **nothing** to any table — and the caller never
+    /// treats a `(Duration, bool)` as a lock unless a table holds one. So the
+    /// next request to the same `provider:model` is dispatched to it again, at
+    /// full rate, with no record anywhere that the target just refused.
+    ///
+    /// The single-credential arm is spelled out beside it to make the contrast
+    /// the finding rests on: same 429, same absent `Retry-After`, opposite
+    /// outcome.
+    #[test]
+    fn a_multi_credential_provider_never_cools_a_throttled_model() {
+        // Four 429s with no Retry-After, the recorded shape (2,422 of 2,426).
+        let exec = Scripted::new(vec![
+            Verdict::RateLimited(None),
+            Verdict::RateLimited(None),
+            Verdict::RateLimited(None),
+            Verdict::RateLimited(None),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+        ]);
+        let r = Resilience::new();
+        r.mark_multi("nvidia");
+        for _ in 0..4 {
+            let _ = block(attempt_loop(
+                &req(),
+                &targets(&[("nvidia", "step-5-preview")]),
+                &exec,
+                &r,
+            ));
+        }
+        assert!(
+            !r.is_cooling_for("nvidia", "step-5-preview"),
+            "four consecutive 429s on the multi arm leave no lock: the fifth \
+             request is dispatched to the target that just refused it"
+        );
+        assert!(
+            exec.seen().len() >= 4,
+            "every one of the four requests paid a round trip"
+        );
+
+        // Now the same 429 storm on a single-credential provider: identical
+        // inputs, and the target ends up locked.
+        let exec = Scripted::new(vec![
+            Verdict::RateLimited(None),
+            Verdict::RateLimited(None),
+            Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+        ]);
+        let r = Resilience::new();
+        let _ = block(attempt_loop(&req(), &targets(&[("pgsgrove", "m")]), &exec, &r));
+        assert!(
+            r.is_cooling_for("pgsgrove", "m"),
+            "the single-credential arm locks the model on the same 429"
+        );
+    }
 }
