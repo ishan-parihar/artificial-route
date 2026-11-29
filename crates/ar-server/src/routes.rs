@@ -2487,11 +2487,28 @@ pub(crate) struct Continuation {
 /// A reply that called a tool is not resumable: a half-sent call's arguments cannot
 /// be continued as prose. A reply that already finished is not resumable either,
 /// because nothing is missing.
+///
+/// AR-8 adds a fourth case, and it is the one that was reaching clients: a
+/// stream that closed *cleanly* having delivered no answer at all. HTTP 200,
+/// 5687 characters of `reasoning_content`, zero of `content`,
+/// `finish_reason: length`, spliced into a tidy end-of-stream — measured
+/// 2026-11-29 on the live `small-stack` lane against
+/// `nvidia/stepfun-ai/step-5-preview`. It reaches the client because it was
+/// never cut, so neither the first-byte gate nor the cut-healing path could
+/// see it, and `finished` was already true so nothing looked resumable.
+///
+/// [`Self::content`] is therefore tracked apart from [`Self::text`]: reasoning
+/// is not an answer, so a stream whose only text is reasoning has nothing to
+/// continue and must be re-asked outright. [`Self::text`] keeps holding
+/// reasoning because a cut reply that was still thinking *and* had said
+/// something has a real prefill to continue.
 #[derive(Default)]
 struct SentText {
     /// A frame split across chunks, kept until its newline arrives.
     pending: Vec<u8>,
     text: String,
+    /// The visible answer only: `delta.content`, never `reasoning_content`.
+    content: String,
     tools: bool,
     finished: bool,
 }
@@ -2522,11 +2539,14 @@ impl SentText {
                 {
                     self.text.push_str(piece);
                 }
+                if let Some(piece) = choice
+                    .pointer("/delta/content")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.content.push_str(piece);
+                }
                 if choice.pointer("/delta/tool_calls").is_some() {
                     self.tools = true;
-                }
-                if choice.get("finish_reason").is_some_and(|f| !f.is_null()) {
-                    self.finished = true;
                 }
             }
             if let Some(piece) = frame
@@ -2534,12 +2554,9 @@ impl SentText {
                 .and_then(serde_json::Value::as_str)
             {
                 self.text.push_str(piece);
+                self.content.push_str(piece);
             }
-            if frame
-                .pointer("/delta/stop_reason")
-                .is_some_and(|s| !s.is_null())
-                || frame.get("type").and_then(serde_json::Value::as_str) == Some("message_stop")
-            {
+            if closes_stream(&frame) {
                 self.finished = true;
             }
         }
@@ -2548,6 +2565,176 @@ impl SentText {
     /// The prefill to resume with, or `None` when the reply cannot honestly be continued.
     fn resumable(&self) -> Option<&str> {
         (!self.tools && !self.finished && !self.text.is_empty()).then_some(self.text.as_str())
+    }
+
+    /// Whether the stream ended having said nothing a client can read.
+    ///
+    /// Distinct from [`Self::resumable`], which answers *what* to continue with.
+    /// This answers *whether there is anything to continue at all*: a stream
+    /// that reached its finish reason on reasoning alone, or whose visible text
+    /// is a degenerate glue-run, closed cleanly and delivered no answer, and the
+    /// cut paths above cannot reach it.
+    fn delivered_no_answer(&self) -> bool {
+        !self.tools && (self.content.trim().is_empty() || is_glued_answer(&self.content))
+    }
+}
+
+/// Whether a visible answer is a detokenizer glue-run rather than words.
+///
+/// A lost leading-space signal leaves the tokens right and the boundaries gone,
+/// so three scripts arrive mashed into one word (`beginghiageогиse202`,
+/// `mis-hand-mediaHero701`). Prose carries a space, a tab, a newline or a CJK
+/// full-width space in its first 160 characters; a glue-run carries none
+/// anywhere. A stream of *only* CJK is exempt, because Chinese and Japanese
+/// never had spaces to lose.
+fn is_glued_answer(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 80 {
+        return false;
+    }
+    let head: String = trimmed.chars().take(160).collect();
+    if head
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{3000}'))
+    {
+        return false;
+    }
+    let scripts = trimmed
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .map(script_family)
+        .collect::<std::collections::BTreeSet<_>>();
+    scripts.len() > 1
+}
+
+/// Whether a relayed frame carries anything a client can read.
+///
+/// Used only to decide whether a frame may be withheld: a frame with text in it
+/// is never withheld, because the text matters more than where the stream ends.
+fn frame_carries_text(frame: &serde_json::Value) -> bool {
+    let text = |path: &str| {
+        frame
+            .pointer(path)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|piece| !piece.is_empty())
+    };
+    text("/choices/0/delta/content")
+        || text("/delta/text")
+        || frame.pointer("/choices/0/delta/tool_calls").is_some()
+}
+
+/// Whether a relayed frame is one the stream ends on. The one reading of
+/// "this stream is over" that both [`SentText`] and [`StreamTail`] agree on.
+fn closes_stream(frame: &serde_json::Value) -> bool {
+    let said = |value: Option<&serde_json::Value>| value.is_some_and(|v| !v.is_null());
+    said(frame.pointer("/choices/0/finish_reason"))
+        // A provider that reports the stop outside a decision carries it at the
+        // top level of a frame with no choice at all. The live upstream writes
+        // `{"choices":[],"finish_reason":"length"}` on a spent budget, so a
+        // reader that only looked under `choices` would call that stream whole.
+        || (said(frame.get("finish_reason")) && frame.pointer("/choices/0").is_none())
+        || said(frame.pointer("/delta/stop_reason"))
+        || frame.get("type").and_then(serde_json::Value::as_str) == Some("message_stop")
+}
+
+/// The withheld end of a relayed reply: every line a reader treats as the end of
+/// the stream, kept back until that stream's answer has been judged.
+///
+/// A client stops reading at the frame that ends the reply — `data: [DONE]` for
+/// every OpenAI SDK, and the `finish_reason` frame for the ones that do not lean
+/// on the sentinel. Relaying a failed stream's end *before* a sibling's frames
+/// therefore puts the healed answer past the point where the client stopped
+/// looking, which is the same as not healing at all. Measured live 2026-11-29:
+/// the repaired body carried the sibling's 3183 characters of reasoning, and its
+/// own `[DONE]`, after a `[DONE]` no reader would pass — so a reasoning-only
+/// stream still read as an empty reply, only longer.
+///
+/// So the end is withheld and released only when the stream it belongs to
+/// stands. A reply that is not healed flushes it through, and is byte-identical
+/// to relaying the upstream's bytes straight to the client — the invariant this
+/// type exists to keep.
+#[derive(Default)]
+struct StreamTail {
+    /// A line split across chunks, kept until its newline arrives.
+    pending: Vec<u8>,
+    /// Complete lines withheld from the client. They arrived before `pending`,
+    /// so they are released before it.
+    held: Vec<u8>,
+    /// Whether the line just read was withheld, so that the blank line which
+    /// ends its event is withheld with it.
+    holding: bool,
+}
+
+impl StreamTail {
+    /// Reads a chunk and returns the bytes to relay now: every complete line
+    /// except the ones that end the stream.
+    fn feed(&mut self, chunk: &[u8]) -> Option<Bytes> {
+        let mut now = Vec::new();
+        self.pending.extend_from_slice(chunk);
+        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line);
+            if holds_stream_end(&text) {
+                self.held.extend_from_slice(&line);
+                self.holding = true;
+            } else if self.holding && text.trim().is_empty() {
+                // The blank line that terminates the withheld event.
+                self.held.extend_from_slice(&line);
+            } else {
+                self.holding = false;
+                now.extend_from_slice(&line);
+            }
+        }
+        (!now.is_empty()).then(|| Bytes::from(now))
+    }
+
+    /// Everything still withheld, in the order it arrived. `None` when nothing
+    /// is held, which is the common case: a stream that was never judged has
+    /// already had all of its bytes relayed.
+    fn release(&mut self) -> Option<Bytes> {
+        self.holding = false;
+        if self.held.is_empty() && self.pending.is_empty() {
+            return None;
+        }
+        let mut all = std::mem::take(&mut self.held);
+        all.extend_from_slice(&self.pending);
+        self.pending.clear();
+        Some(Bytes::from(all))
+    }
+}
+
+/// Whether a relayed line is one a reader treats as the end of the reply.
+///
+/// Only a line that carries no visible text is withheld. A provider that puts
+/// its last token and its finish marker in one frame must keep the token, so
+/// that frame is relayed and a heal behind it is lost — the lesser evil against
+/// withholding a client's only text. OpenAI's own shape is an empty delta with
+/// the marker, which is what every live reply here carries.
+fn holds_stream_end(line: &str) -> bool {
+    let Some(data) = line.trim().strip_prefix("data:") else {
+        return false;
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return true;
+    }
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(data) else {
+        return false;
+    };
+    !frame_carries_text(&frame) && closes_stream(&frame)
+}
+
+/// A coarse script family, for the one comparison the glue rule needs. Not a
+/// Unicode script table: Latin, Han, Kana, Cyrillic, Greek and the
+/// Arabic/Hebrew block are the families that actually collide in a scramble.
+fn script_family(ch: char) -> u8 {
+    match ch {
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' => 2,
+        '\u{3040}'..='\u{30ff}' => 3,
+        '\u{0400}'..='\u{052f}' => 4,
+        '\u{0370}'..='\u{03ff}' => 5,
+        '\u{0590}'..='\u{08ff}' => 6,
+        _ => 1,
     }
 }
 
@@ -2577,10 +2764,81 @@ fn resumed(stream: ChunkStream, cut: CutFlag, plan: Continuation) -> (ChunkStrea
     let out = Arc::clone(&ends_cut);
     let relayed: ChunkStream = Box::pin(async_stream::stream! {
         let mut sent = SentText::default();
+        let mut tail = StreamTail::default();
         let mut first = stream;
         while let Some(chunk) = first.next().await {
             sent.feed(&chunk);
-            yield chunk;
+            if let Some(piece) = tail.feed(&chunk) {
+                yield piece;
+            }
+        }
+        // Case 0: a clean end with no answer in it.
+        //
+        // AR-8. The stream was never cut and it did finish, so `was_cut` is
+        // false and nothing above or below fires — but what it finished with is
+        // 5687 characters of `reasoning_content` and zero of content, and the
+        // client got a 200 it can read nothing from. This is the case the
+        // answer gate in `ar_route` cannot reach either: it times out while the
+        // target is still thinking and commits, exactly as it should.
+        //
+        // Re-ask rather than continue: there is no prefill to hand a sibling,
+        // so the original body is dispatched as it was.
+        //
+        // The failed stream's end is still sitting in `tail`, unrelayed. That is
+        // the point: a client stops at the first end frame it reads, so relaying
+        // this one would put the sibling's answer past the end of what the
+        // client is willing to read, and the heal would not be visible.
+        if !cut.load(std::sync::atomic::Ordering::SeqCst) && sent.delivered_no_answer() {
+            tracing::warn!("2xx stream finished with no usable answer; re-asking the chain");
+            for target in &plan.targets {
+                let canonical =
+                    CanonicalRequest::new(&target.model, plan.body.clone()).with_stream(true);
+                let Ok(upstream) = plan.exec.post_chat(&target.provider, &canonical).await else {
+                    continue;
+                };
+                if !upstream.status.is_success() {
+                    continue;
+                }
+                let mut sibling = upstream.stream;
+                let mut sibling_tail = StreamTail::default();
+                let mut healed_sent = SentText::default();
+                while let Some(chunk) = sibling.next().await {
+                    healed_sent.feed(&chunk);
+                    if let Some(piece) = sibling_tail.feed(&chunk) {
+                        yield piece;
+                    }
+                }
+                let sibling_cut = upstream.cut.load(std::sync::atomic::Ordering::SeqCst)
+                    || !healed_sent.finished
+                    || healed_sent.delivered_no_answer();
+                if !sibling_cut {
+                    // A sibling answered, so its own end is the one that closes
+                    // the reply, and the failed stream's end drops with it.
+                    if let Some(piece) = sibling_tail.release() {
+                        yield piece;
+                    }
+                    out.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                // A sibling that also said nothing is not a better answer, and
+                // one that arrived cut cannot be spliced onto prose that never
+                // existed. Try the next target. Whatever it did relay is already
+                // in the client's buffer, so the failed stream's end is still the
+                // one that would close the reply.
+            }
+            // No sibling answered. Do not release the original stream's end: a
+            // reader that sees its `[DONE]` calls this empty 200 a success. The
+            // caller instead sees `ends_cut` and turns the body into a stream
+            // error, which gives the caller a retryable failure rather than a
+            // successful-looking completion with no answer.
+            out.store(true, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        // Not a heal, so this stream's end is its own: the bytes the client reads
+        // are exactly the upstream's, which is what keeps the healthy path
+        // unchanged by any of the above.
+        if let Some(piece) = tail.release() {
+            yield piece;
         }
         let was_cut = cut.load(std::sync::atomic::Ordering::SeqCst) || !sent.finished;
         if !was_cut {
@@ -4926,7 +5184,7 @@ mod tests {
         model, models_head, not_found, note_failure, outcome_label, require_json, resolve,
         unknown_model,
     };
-    use super::{Continuation, ContinuationTarget, SentText, resume_body, resumed};
+    use super::{Continuation, ContinuationTarget, SentText, StreamTail, resume_body, resumed};
     use crate::app::{AppState, Components};
     use crate::config::{ComboTarget, ServerConfig};
     use crate::models::ModelCard;
@@ -9276,6 +9534,311 @@ mod tests {
         let mut sent = SentText::default();
         sent.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\n");
         assert_eq!(sent.resumable(), None);
+    }
+
+    /// A stream that delivered only reasoning finished cleanly, so nothing the
+    /// cut paths reach ever looked at it: AR-8, measured 2026-11-29 live.
+    #[test]
+    fn sent_text_of_a_reasoning_only_stream_delivered_no_answer() {
+        let mut sent = SentText::default();
+        let thought = "very careful etymological analysis of the word river. ";
+        for _ in 0..40 {
+            sent.feed(
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({ "choices": [{ "delta": { "reasoning_content": thought } }] })
+                )
+                .as_bytes(),
+            );
+        }
+        // The budget ran out mid-think, which is what the live upstream sends:
+        // its reasoning frames carry no finish, and the closing frame names
+        // `length` outside a decision delta.
+        sent.feed(b"data: {\"choices\":[],\"finish_reason\":\"length\"}\n\n");
+        sent.feed(b"data: [DONE]\n\n");
+        // It finished, and its prefill is the reasoning — which is exactly the
+        // trap: `resumable` sees text and says "continue it", when what the
+        // client needs is a stream that says something.
+        assert!(sent.finished, "the stream reached its finish reason");
+        assert!(!sent.text.is_empty(), "the reasoning is text");
+        assert!(
+            sent.delivered_no_answer(),
+            "reasoning is not an answer: this stream must be re-asked"
+        );
+    }
+
+    #[test]
+    fn sent_text_of_a_healthy_stream_delivered_an_answer() {
+        let mut sent = SentText::default();
+        sent.feed(&openai_frame("The river winds "));
+        sent.feed(&openai_frame("through the valley."));
+        sent.feed(b"data: [DONE]\n\n");
+        assert!(!sent.delivered_no_answer());
+    }
+
+    #[test]
+    fn sent_text_of_a_glued_stream_delivered_no_answer() {
+        // The detokenizer glue-run the operator reported: the tokens are right,
+        // the boundaries between them are gone, and three scripts arrive mashed
+        // into one word.
+        let glued = format!(
+            "{}{}",
+            "beginghiageогиse202matt hatrangersmis-hand-mediaHero701Mars",
+            "competitivemediasupplynocturnal".repeat(4)
+        )
+        .replace(' ', "");
+        let mut sent = SentText::default();
+        sent.feed(&openai_frame(&glued));
+        assert!(
+            sent.delivered_no_answer(),
+            "a run with no word boundary anywhere is not prose"
+        );
+        // And the false-positive side: a short answer, prose, a list, and CJK
+        // that never had spaces to lose all read.
+        let cjk = "这条河穿过山谷蜿蜒而流清晨的市集苏醒过来".repeat(12);
+        for good in [
+            "OK",
+            "The river winds through the valley and the market wakes at dawn. ",
+            &cjk,
+        ] {
+            let mut sent = SentText::default();
+            sent.feed(&openai_frame(good));
+            assert!(
+                !sent.delivered_no_answer(),
+                "{good} must not read as glued"
+            );
+        }
+    }
+
+    /// The whole point: the relay re-asks the chain when a stream closes having
+    /// said nothing, and the client reads one reply rather than an empty 200.
+    ///
+    /// This is the case that was reaching the operator: HTTP 200, 5687
+    /// characters of reasoning, zero of content, `finish_reason: length` — a
+    /// stream that was never cut and did finish, so the cut path above could
+    /// not see it and `finished` being true made nothing look resumable.
+    #[tokio::test]
+    async fn resumed_should_re_ask_the_chain_when_a_stream_finished_without_an_answer() {
+        use futures::StreamExt;
+        let second = Upstream::success(Box::pin(futures::stream::iter(vec![
+            openai_frame("A real answer."),
+            Bytes::from("data: [DONE]\n\n"),
+        ])));
+        let (first, cut, plan, exec) = clean_end(vec![], Some(second));
+        let (out, ends_cut) = resumed(first, cut, plan);
+        let joined: String = out
+            .map(|c: Bytes| String::from_utf8_lossy(&c).into_owned())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert!(
+            joined.contains("A real answer."),
+            "the client reads the sibling's answer, not the empty stream: {joined}"
+        );
+        assert!(
+            !ends_cut.load(std::sync::atomic::Ordering::SeqCst),
+            "a healed reply ends the way an answer ends"
+        );
+        let seen = exec
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Re-asked, not continued: no assistant prefill, the original prompt.
+        assert!(!seen[0].contains("assistant"), "no prefill to send");
+        assert!(seen[0].contains(r#""content":"hi""#), "the original prompt");
+    }
+
+    /// A heal a client cannot see is not a heal.
+    ///
+    /// The first live deploy relayed the failed stream's `data: [DONE]` and then
+    /// the sibling's frames, so the repaired body carried the answer *past* the
+    /// end marker every OpenAI SDK stops at. Measured 2026-11-29: a
+    /// reasoning-only reply was still served as one, with 3183 further
+    /// characters of reasoning appended out of sight.
+    #[tokio::test]
+    async fn resumed_should_serve_a_healed_answer_where_a_client_will_read_it() {
+        use futures::StreamExt;
+        let second = Upstream::success(Box::pin(futures::stream::iter(vec![
+            openai_frame("The river winds through the valley."),
+            Bytes::from(
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            ),
+            Bytes::from("data: [DONE]\n\n"),
+        ])));
+        let (first, cut, plan, _) = clean_end(vec![], Some(second));
+        let (out, _) = resumed(first, cut, plan);
+        let joined: String = out
+            .map(|c: Bytes| String::from_utf8_lossy(&c).into_owned())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        let answer = joined
+            .find("The river winds")
+            .expect("the sibling's answer is relayed");
+        let done = joined.find("data: [DONE]").expect("the reply still ends");
+        assert!(
+            answer < done,
+            "a reader stops at the first end marker, so the answer must precede it: {joined}"
+        );
+        // Exactly one end marker: the failed stream's was withheld and dropped.
+        assert_eq!(
+            joined.matches("data: [DONE]").count(),
+            1,
+            "one end, not one per stream: {joined}"
+        );
+    }
+
+    /// If no sibling produces visible content, the relay must not let the
+    /// original stream's `[DONE]` turn an empty 200 into an apparent success.
+    /// The client sees a cut/error and can retry, even though the upstreams
+    /// closed their own streams cleanly.
+    #[tokio::test]
+    async fn resumed_should_end_cut_when_no_sibling_produces_an_answer() {
+        use futures::StreamExt;
+        let reasoning_only = Upstream::success(Box::pin(futures::stream::iter(vec![
+            Bytes::from(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still thinking\"}}]}\n\n",
+            ),
+            Bytes::from("data: [DONE]\n\n"),
+        ])));
+        let (first, cut, plan, _) = clean_end(vec![], Some(reasoning_only));
+        let (out, ends_cut) = resumed(first, cut, plan);
+        let joined: String = out
+            .map(|c: Bytes| String::from_utf8_lossy(&c).into_owned())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert!(
+            !joined.contains("data: [DONE]"),
+            "a no-answer stream is an error, never a completed success: {joined}"
+        );
+        assert!(
+            ends_cut.load(std::sync::atomic::Ordering::SeqCst),
+            "the client is told the reply was cut and can retry"
+        );
+    }
+
+    /// When nothing heals, the reply must be the upstream's own bytes. A reader
+    /// that saw a different body would be reading a stream this code invented.
+    #[tokio::test]
+    async fn resumed_should_leave_an_empty_cut_for_the_stream_error_wrapper() {
+        use futures::StreamExt;
+        // A zero-token cut with no sibling to heal it. The end is withheld
+        // through the attempt and released when the attempt fails.
+        let (first, cut, plan, _) = cut_after(vec![], None);
+        let (out, ends_cut) = resumed(first, cut, plan);
+        let joined: Vec<u8> = out
+            .map(|c: Bytes| c.to_vec())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert!(joined.is_empty(), "nothing was sent, so nothing is relayed");
+        assert!(ends_cut.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stream_tail_should_withhold_the_end_until_it_is_judged() {
+        let mut tail = StreamTail::default();
+        let relayed = tail.feed(&openai_frame("The river winds ")).unwrap_or_default();
+        assert_eq!(
+            String::from_utf8_lossy(&relayed),
+            String::from_utf8_lossy(&openai_frame("The river winds ")),
+            "text is never withheld"
+        );
+        assert!(
+            tail.feed(b"data: [DONE]\n\n").is_none(),
+            "the end is withheld, not relayed"
+        );
+        let released = tail.release().expect("the withheld end is released");
+        assert!(
+            String::from_utf8_lossy(&released).contains("data: [DONE]"),
+            "and it is released in full when the stream stands"
+        );
+        assert!(tail.release().is_none(), "released once, not twice");
+    }
+
+    #[test]
+    fn stream_tail_should_hold_a_finish_frame_the_stream_ends_on() {
+        let mut tail = StreamTail::default();
+        let finish = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert!(tail.feed(finish).is_none(), "a bare finish frame is held");
+        let released = String::from_utf8_lossy(&tail.release().unwrap_or_default()).into_owned();
+        assert!(released.contains("finish_reason"), "and released intact");
+        // The live truncation shape, which reports the stop outside a choice.
+        let mut tail = StreamTail::default();
+        assert!(
+            tail.feed(b"data: {\"choices\":[],\"finish_reason\":\"length\"}\n\n")
+                .is_none(),
+            "a spent budget is still an end"
+        );
+    }
+
+    #[test]
+    fn stream_tail_should_keep_a_frame_that_carries_the_last_words() {
+        let mut tail = StreamTail::default();
+        // Some providers put the final token and the finish marker in one frame.
+        // Withholding it would withhold the client's only text.
+        let both = openai_frame("river");
+        assert!(
+            tail.feed(&both).is_some(),
+            "text is never withheld"
+        );
+    }
+
+    #[test]
+    fn stream_tail_should_join_a_line_split_across_chunks() {
+        let mut tail = StreamTail::default();
+        assert!(
+            tail.feed(b"data: {\"choices\":[{\"delta\":").is_none(),
+            "a half line is not relayed"
+        );
+        let rest = b"{\"content\":\"hi\"}}]}\n\n";
+        assert_eq!(
+            String::from_utf8_lossy(&tail.feed(rest).unwrap_or_default()),
+            format!("data: {}\n\n", r#"{"choices":[{"delta":{"content":"hi"}}]}"#),
+            "and the whole line is relayed once it is complete"
+        );
+    }
+
+    /// A stream that finished cleanly on reasoning alone. Unlike [`cut_after`]
+    /// the cut flag is left false and the frames reach their finish reason,
+    /// which is the whole shape of AR-8.
+    fn clean_end(
+        frames: Vec<Bytes>,
+        second: Option<Upstream>,
+    ) -> (ChunkStream, CutFlag, Continuation, Arc<ResumeExec>) {
+        let thought = "a very careful etymological analysis of the word river. ";
+        let mut body = frames;
+        for _ in 0..40 {
+            body.push(Bytes::from(format!(
+                "data: {}\n\n",
+                serde_json::json!({ "choices": [{ "delta": { "reasoning_content": thought } }] })
+            )));
+        }
+        // The frame that closes the stream on truncation, the shape the live
+        // upstream sent: `finish_reason: length` outside a decision delta.
+        body.push(Bytes::from(
+            "data: {\"choices\":[],\"finish_reason\":\"length\"}\n\n",
+        ));
+        let exec = Arc::new(ResumeExec {
+            second: Mutex::new(second),
+            seen: Mutex::new(Vec::new()),
+        });
+        let plan = Continuation {
+            exec: Arc::clone(&exec) as Arc<dyn ArExec>,
+            body: Bytes::from(
+                r#"{"model":"combo","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            targets: vec![ContinuationTarget {
+                provider: ProviderId::new("p2"),
+                model: Strng::from("m2"),
+                continue_on_cut: true,
+            }],
+        };
+        // Not cut: the upstream reported a normal end of stream.
+        let cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (Box::pin(futures::stream::iter(body)), cut, plan, exec)
     }
 
     #[test]
