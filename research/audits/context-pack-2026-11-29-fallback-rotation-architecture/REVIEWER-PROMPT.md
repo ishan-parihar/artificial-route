@@ -67,9 +67,14 @@ If it does not settle one, say `not in evidence`.
 
 2. **Escalation.** `lock_model` escalates by `failures`, and `failures` is computed as
    `previous.failures + 1` only when `now - last_failure <= lock_window + p.applied`
-   (`# SECTION LAW-ESCALATION`). Given a target that fails steadily under sustained
-   load — which is the measured situation — **does the failure count ever grow past
-   2?** Show the arithmetic. If it does not, that is the defect; say so plainly.
+   (`# SECTION LAW-ESCALATION`). Do the arithmetic and settle whether the count grows.
+   Note two things that cut opposite ways: `last_failure` is reset to `now` on every
+   successful insert, so the window is `1800s + applied` and widens as `applied`
+   doubles; but `applied` is capped, and the whole path is **only** reached by the
+   single-credential arm — for a multi-credential provider the throttle never enters
+   `lock_model` at all. So the question is not whether escalation works in isolation
+   (it does, 120 -> 240 -> 480 -> 960 -> cap), but **which providers can ever use it**,
+   and whether `step-5-preview` — a multi-credential target — is one of them.
 
 3. **The walk.** `# SECTION LAW-LOOP` skips a cooling target without spending an
    attempt. With `attempt=1` and `attempt=2` observed and nothing beyond, **how many

@@ -1271,6 +1271,43 @@ mod tests {
         assert_eq!(later, Duration::from_millis(50));
     }
 
+    /// Why the two tests above do not describe the router's path.
+    ///
+    /// Both call `lock_model` twice inside the cooldown, which is the only
+    /// sequence in which `previous` is still present. The router never does
+    /// that: `attempt_loop_capped_with_pins` consults `is_cooling_for`
+    /// *before* dispatching, and that call runs the same `retain(|_, l|
+    /// l.until > now)` sweep `model_cooling` does. So on the next refailure
+    /// — the one that arrives after the cooldown has elapsed and the target is
+    /// routable again — the entry is already gone and `previous` is `None`.
+    ///
+    /// The result is that escalation never reaches 2 through the pre-dispatch
+    /// seam, which is the seam the whole design routes through. Kept as a
+    /// regression test because the comment on `lock_model` promises the
+    /// opposite ("keeps escalating instead of restarting at 1") and this is the
+    /// one behaviour the doc comment and the code disagree on.
+    #[test]
+    fn escalation_is_dead_through_the_predispatch_seam() {
+        let r = Resilience::new().with_test_lockout_window(Duration::ZERO);
+        // First throttle: locks for 50 ms, stored with failures = 1.
+        let first = r.lock_model("p", "m", LockReason::Throttled, Duration::from_millis(50));
+        assert_eq!(first, Duration::from_millis(50));
+        // The router's own check, in the order it makes it: sweep, then dispatch.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !r.is_cooling_for("p", "m"),
+            "after the cooldown the target must be routable again — that is the bug's precondition"
+        );
+        // The next refailure, the one the streak was supposed to punish.
+        let second = r.lock_model("p", "m", LockReason::Throttled, Duration::from_millis(50));
+        assert_eq!(
+            (first, second),
+            (Duration::from_millis(50), Duration::from_millis(50)),
+            "the pre-dispatch sweep deleted the ModelLock, so failures restarts at 1 and the \
+             second 429 is charged exactly like the first"
+        );
+    }
+
     #[test]
     fn retires_a_terminal_model_instead_of_cooling_it() {
         let r = Resilience::new();
