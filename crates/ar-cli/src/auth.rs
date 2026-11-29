@@ -54,9 +54,32 @@
 //! the line is a `LoginExpired`-shaped error, never a loop and never a second
 //! read. The device and anonymous halves have **no** stdin read at all: one is a
 //! code typed in a browser somewhere else, and the other is nothing to type.
+//!
+//! # Two processes, one login
+//!
+//! The stdin path is one process holding the human's attention. `--start` and
+//! `--complete` split that process in two so the human can be on another device,
+//! on their own schedule, with the agent's turn ending in between:
+//!
+//! | call | does | leaves behind |
+//! |---|---|---|
+//! | `login --start` | builds the PKCE request, prints `url` and `session id` | the verifier, the `state`, the `redirect_uri` and the expiry, encrypted in the credential store under `$AR_MASTER_KEY` |
+//! | `login --complete --session <id> --code-or-url <s>` | checks `state`, exchanges, persists, verifies | armed rows — the pending row is spent, not replayed |
+//!
+//! The verifier is secret material, which is why it rides the credential store
+//! rather than a second on-disk format: it is the one encrypted place on the
+//! host already. It is also single-use (the row goes on a successful exchange,
+//! because a verifier the provider has accepted is spent) and TTL-pruned at
+//! read time, so a login nobody comes back for does not become a live verifier
+//! forever. A host that never runs `--start` writes no such row.
+//!
+//! Nothing here is a new interaction model: the redirect half of `--start` is
+//! refused for a session that pins no `redirect_uri:`, exactly as the single
+//! process is refused when no listener binds, because the human has to be able
+//! to read the redirect off their own browser's address bar to paste it back.
 
 use std::io::BufRead as _;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ar_config::{Config, OAuthSession};
 use ar_exec::ArExec;
@@ -417,6 +440,14 @@ async fn device_login(
 
 /// Authorises one provider and stores what comes back.
 async fn login(cli: &crate::cli::Cli, args: &AuthLoginArgs) -> anyhow::Result<()> {
+    // The resumable pair first: neither half binds a listener, reads stdin, or
+    // reaches anything below this point.
+    if args.start {
+        return start_login(cli, args).await;
+    }
+    if args.complete {
+        return complete_login(cli, args).await;
+    }
     let cfg = load(cli)?;
     let declared = session_for(&cfg, &args.provider)?;
 
@@ -516,35 +547,7 @@ async fn login(cli: &crate::cli::Cli, args: &AuthLoginArgs) -> anyhow::Result<()
     }
     .map_err(|e| fail(e, login_help(&args.provider)))?;
 
-    // The client secret is a credential-store row like any other, read only
-    // because the session declared it. `None` for a public PKCE client, which is
-    // the common case.
-    let secret = match declared.client_secret_key.as_deref() {
-        None => None,
-        Some(name) => {
-            let stored = store.get(name).map_err(|e| {
-                fail(
-                    format!("client secret row {name:?} is unreadable: {e}"),
-                    "re-store it, or drop `client_secret_key:` for a public PKCE client",
-                )
-            })?;
-            let stored = stored.ok_or_else(|| {
-                fail(
-                    format!("client secret row {name:?} is not in the store"),
-                    "re-store it, or drop `client_secret_key:` for a public PKCE client",
-                )
-            })?;
-            // A client secret is form-encoded, so it has to be text: finding that
-            // out here beats sending the provider a mangled credential.
-            let text = String::from_utf8(stored.as_bytes().to_vec()).map_err(|_| {
-                fail(
-                    format!("client secret row {name:?} is not valid UTF-8"),
-                    "re-store it as text; a form-encoded secret cannot be binary",
-                )
-            })?;
-            Some(ar_config::Secret::new(&text))
-        }
-    };
+    let secret = client_secret(&store, declared)?;
 
     let core = ArExec::new().map_err(|e| {
         fail(
@@ -569,8 +572,310 @@ async fn login(cli: &crate::cli::Cli, args: &AuthLoginArgs) -> anyhow::Result<()
     Ok(())
 }
 
-/// An `io::Error` at the paste, carried through the same taxonomy the catch path
-/// uses so a caller matches on the variant rather than the string.
+/// Row-name prefix of a login `--start` began and `--complete` has not finished.
+///
+/// A prefix on the credentials store's own naming, not a second on-disk format:
+/// the store is the encrypted place on this host already, so the verifier rides
+/// it under the master key and a host that never runs `--start` writes nothing.
+const PENDING_PREFIX: &str = "pending-login/";
+
+/// A login in flight: half of a PKCE pair plus the clock it expires on.
+///
+/// Everything here is secret or single-use. The `state` is the anti-CSRF value
+/// the authorize URL carries and the paste must echo; the `verifier` is the half
+/// of the pair only the starting process ever held. Neither is printed.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PendingLogin {
+    provider: String,
+    verifier: String,
+    state: String,
+    redirect_uri: String,
+    /// Whole seconds since the epoch, so the blob carries no clock of its own and
+    /// two hosts cannot disagree about what "now" is.
+    expires_at: u64,
+}
+
+/// The row name a pending login's id maps to.
+fn pending_row(id: &str) -> String {
+    format!("{PENDING_PREFIX}{id}")
+}
+
+/// Whole seconds since the epoch, or 0 if the host clock predates 1970.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+fn pending_insert(
+    store: &ar_keys::CredentialStore,
+    id: &str,
+    pending: &PendingLogin,
+) -> anyhow::Result<()> {
+    let json = serde_json::to_string(pending).map_err(|e| {
+        fail(
+            format!("cannot encode the pending login: {e}"),
+            "a build problem",
+        )
+    })?;
+    let name = pending_row(id);
+    store
+        .insert(
+            &pending.provider,
+            &name,
+            &StoredSecret::new(json.into_bytes()),
+        )
+        .map_err(|e| store_write_error(&name, e))
+}
+
+/// The pending login `id` names, or a refusal that says why there is none.
+///
+/// Expiry is checked here, at read, and an expired row is dropped on the way
+/// out: a login nobody came back for is a live verifier otherwise, and the
+/// pruner is the only other place that would ever look at it.
+fn pending_load(store: &ar_keys::CredentialStore, id: &str) -> anyhow::Result<PendingLogin> {
+    let name = pending_row(id);
+    let raw = store.get(&name).map_err(|e| store_read_error(&name, e))?;
+    let Some(raw) = raw else {
+        return Err(fail(
+            format!("no pending login named {id}"),
+            "a login is good for the TTL `--start` printed; run `aroute auth login --provider <id> --start` for a new one",
+        ));
+    };
+    let parsed: PendingLogin = serde_json::from_slice(raw.as_bytes()).map_err(|_| {
+        fail(
+            format!("the pending login row {id} is unreadable"),
+            "start a new login; the verifier behind this row cannot be recovered",
+        )
+    })?;
+    if parsed.expires_at <= unix_now() {
+        let _ = store.remove(&name);
+        return Err(fail(
+            format!("the pending login {id} expired"),
+            "start a new login; the verifier is only good for the TTL `--start` printed",
+        ));
+    }
+    Ok(parsed)
+}
+
+fn pending_remove(store: &ar_keys::CredentialStore, id: &str) {
+    let _ = store.remove(&pending_row(id));
+}
+
+/// Drops pending logins that can no longer be completed.
+///
+/// Two rows qualify: one past its TTL, and one that will not decrypt under the
+/// master now in force — the store reports both a rotated key and an edited row
+/// as one `TagMismatch`, and either way the login behind it is unreachable. A
+/// row that is merely unreadable for a transport reason is left alone: deleting
+/// a row on a sqlite hiccup would be the pruner destroying state it cannot see.
+fn prune_pending(store: &ar_keys::CredentialStore) {
+    let Ok(names) = store.list_names() else {
+        return;
+    };
+    let now = unix_now();
+    for name in names.iter().filter(|n| n.starts_with(PENDING_PREFIX)) {
+        let expired = match store.get(name) {
+            Err(ar_keys::KeyError::TagMismatch) | Ok(None) => true,
+            Err(_) => false,
+            Ok(Some(raw)) => serde_json::from_slice::<PendingLogin>(raw.as_bytes())
+                .map(|p| p.expires_at <= now)
+                .unwrap_or(true),
+        };
+        if expired {
+            let _ = store.remove(name);
+        }
+    }
+}
+
+/// Begins a login this process will not finish.
+///
+/// The verifier is the whole reason this exists: half of a PKCE pair cannot be
+/// reconstructed, so the half that was minted has to survive the process that
+/// minted it. Nothing else is persisted — no code, no token, and no peek at the
+/// client secret, which `--complete` reads from the store the same way.
+///
+/// There is no listener: a loopback catch is the one thing a process that exits
+/// cannot do. So the redirect has to be one the provider registered, and a
+/// session that pins none is refused here exactly as the catch path refuses with
+/// no loopback to bind — the human has to be able to read the redirect off their
+/// own browser's address bar to paste it back.
+async fn start_login(cli: &crate::cli::Cli, args: &AuthLoginArgs) -> anyhow::Result<()> {
+    let cfg = load(cli)?;
+    let declared = session_for(&cfg, &args.provider)?;
+    match mechanism(declared) {
+        Mechanism::Anonymous => {
+            return Err(fail(
+                "an anonymous session has no account to authorise, so there is no login to start",
+                "the free tier dispatches with the key it already has; `aroute auth status` confirms it",
+            ));
+        }
+        // Already two calls with a human-paced gap in them: the code and the
+        // verification uri are the handle, `aroute auth status` reports the
+        // poll. A third spelling of the same handoff is not a gap.
+        Mechanism::Device => {
+            return Err(fail(
+                "a device session logs in with `aroute auth login` (no --start), which prints a code and polls",
+                "the device flow already survives the process ending; --start adds nothing to it",
+            ));
+        }
+        Mechanism::Redirect => {}
+    }
+
+    let mut session = exec_session(&args.provider, declared)?;
+    if let Some(scope) = &args.scope {
+        session = session.with_scope(scope.clone());
+    }
+    let (_path, store) = open_login_store(cli)?;
+    // Swept here rather than on every `--complete`: reading a pending row is an
+    // argon2id derivation, and the human's second command should not pay for
+    // stale rows the first command left behind.
+    prune_pending(&store);
+
+    let redirect_uri = declared.redirect_uri.clone().ok_or_else(|| {
+        fail(
+            "--start needs a `redirect_uri:`, because nothing here catches the redirect",
+            "declare `redirect_uri:` in the `oauth:` block, or run `aroute auth login` without --start on a host with a loopback",
+        )
+    })?;
+
+    let request = new_authorize_request(&session, &redirect_uri);
+    let url = authorize_url(&request).map_err(|e| fail(e, login_help(&args.provider)))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    pending_insert(
+        &store,
+        &id,
+        &PendingLogin {
+            provider: args.provider.clone(),
+            verifier: request.verifier.clone(),
+            state: request.state.clone(),
+            redirect_uri: redirect_uri.clone(),
+            expires_at: unix_now() + args.timeout,
+        },
+    )?;
+
+    println!("session id: {id}");
+    println!("url: {url}");
+    println!("provider: {}", args.provider);
+    println!("redirect uri: {redirect_uri}");
+    println!("expires in: {}s", args.timeout);
+    println!(
+        "next: aroute auth login --complete --session {id} --code-or-url \"<the redirected url, or a bare code>\""
+    );
+    Ok(())
+}
+
+/// Finishes a login `--start` began, from a process that did not start it.
+///
+/// The TTL is enforced at read, not at exchange: a login nobody completes has to
+/// stop being usable whether or not anyone comes back for it, and the read is
+/// the one moment that is guaranteed to happen.
+async fn complete_login(cli: &crate::cli::Cli, args: &AuthLoginArgs) -> anyhow::Result<()> {
+    let (Some(session), Some(pasted)) = (args.session.as_deref(), args.code_or_url.as_deref())
+    else {
+        // clap's `requires_all` already refuses one without the other; this is
+        // the arm for a caller that built the args by hand.
+        return Err(fail(
+            "--complete needs both --session and --code-or-url",
+            "copy the `session id:` `--start` printed, and the url or code the human pasted back",
+        ));
+    };
+
+    let cfg = load(cli)?;
+    let declared = session_for(&cfg, &args.provider)?;
+    let (path, store) = open_login_store(cli)?;
+    let pending = pending_load(&store, session)?;
+    if pending.provider != args.provider {
+        return Err(fail(
+            format!(
+                "session {session} belongs to provider {:?}, not {:?}",
+                pending.provider, args.provider
+            ),
+            "pass the same --provider the `--start` used",
+        ));
+    }
+
+    let code =
+        code_from_paste(pasted, &pending.state).map_err(|e| fail(e, login_help(&args.provider)))?;
+    let session_cfg = exec_session(&args.provider, declared)?;
+    let secret = client_secret(&store, declared)?;
+    let core = ArExec::new().map_err(|e| {
+        fail(
+            e,
+            "the pooled HTTP client could not start; this is a host problem",
+        )
+    })?;
+    let token = exchange_code(
+        &core,
+        &session_cfg,
+        &code,
+        &pending.verifier,
+        &pending.redirect_uri,
+        secret.as_ref(),
+    )
+    .await
+    .map_err(|e| fail(e, login_help(&args.provider)))?;
+
+    // Single use. The row goes *after* the provider accepted the verifier and
+    // before the rows are written: a verifier the exchange has spent must not be
+    // replayable, while a paste that failed to parse leaves the login intact for
+    // the human to try again.
+    pending_remove(&store, session);
+    persist_token(&store, &cfg, declared, &args.provider, &token)?;
+    report_login(&args.provider, &cfg, &path, &store);
+    Ok(())
+}
+
+/// The client secret for a session that declares one.
+///
+/// `None` for a public PKCE client, which is the common case. Shared by the
+/// single-process exchange and `--complete` so a login that worked before cannot
+/// fail here because one half of the pair reads a different row.
+fn client_secret(
+    store: &ar_keys::CredentialStore,
+    declared: &OAuthSession,
+) -> anyhow::Result<Option<ar_config::Secret>> {
+    let Some(name) = declared.client_secret_key.as_deref() else {
+        return Ok(None);
+    };
+    let stored = store
+        .get(name)
+        .map_err(|e| store_read_error(name, e))?
+        .ok_or_else(|| {
+            fail(
+                format!("client secret row {name:?} is not in the store"),
+                "re-store it, or drop `client_secret_key:` for a public PKCE client",
+            )
+        })?;
+    // A client secret is form-encoded, so it has to be text: finding that out
+    // here beats sending the provider a mangled credential.
+    let text = String::from_utf8(stored.as_bytes().to_vec()).map_err(|_| {
+        fail(
+            format!("client secret row {name:?} is not valid UTF-8"),
+            "re-store it as text; a form-encoded secret cannot be binary",
+        )
+    })?;
+    Ok(Some(ar_config::Secret::new(&text)))
+}
+
+/// A store read failure, naming the row rather than the value.
+///
+/// The read half of [`store_write_error`], for the same reason: a login failure
+/// has to name which row, and a decryption failure has to say the master may
+/// have been rotated rather than that the credential is wrong.
+fn store_read_error(name: &str, e: ar_keys::KeyError) -> anyhow::Error {
+    // `AR_MASTER_KEY` and `AR_CRED_STORE` are named in full rather than as a
+    // meta-variable-looking shell token, because the help line is the fix.
+    let master = "AR_MASTER_KEY";
+    let hint = if matches!(e, ar_keys::KeyError::TagMismatch) {
+        format!("was ${master} rotated? re-store the row, then retry")
+    } else {
+        format!("check ${master} is exported and the store path is readable")
+    };
+    fail(format!("cannot read credential row {name:?}: {e}"), hint)
+}
+
 fn paste_fault(reason: &'static str) -> LoginError {
     LoginError::ExchangeFailed(RefreshFault::Transient(reason))
 }
@@ -595,9 +900,18 @@ fn read_pasted_code(expected_state: &str) -> Result<String, LoginError> {
     if pasted.is_empty() {
         return Err(LoginError::LoginExpired);
     }
-    // A pasted *code* has no `state` to check, which is why this branch comes
-    // before the URL parser: the parser would read a bare code as a URL with no
-    // code in it and report a misleading `callback-carries-no-code`.
+    code_from_paste(pasted, expected_state)
+}
+
+/// One pasted line, held to the same bar as a caught redirect.
+///
+/// The human types this in one process and an operator pastes it into another,
+/// so it is the seam where a malformed URL would otherwise vanish into the
+/// provider's 400 and be reported as an expired verifier. The rules, shared: a
+/// line with no `?` and no `://` is a bare code and stops here, because the
+/// parser would read it as a URL carrying no code; anything else is parsed as a
+/// whole redirected URL and its `state` is checked against `expected_state`.
+fn code_from_paste(pasted: &str, expected_state: &str) -> Result<String, LoginError> {
     if !pasted.contains("?") && !pasted.contains("://") {
         if pasted.len() > PASTE_MAX {
             return Err(paste_fault("pasted-code-is-not-a-redirect"));
@@ -1121,6 +1435,142 @@ mod tests {
             no_browser: true,
             timeout: 300,
             scope: None,
+            start: false,
+            complete: false,
+            session: None,
+            code_or_url: None,
         }
+    }
+    fn pending_store() -> ar_keys::CredentialStore {
+        ar_keys::CredentialStore::open_in_memory(&ar_keys::Secret::generate())
+            .expect("in-memory store")
+    }
+
+    fn pending_row_for_test(_id: &str) -> PendingLogin {
+        PendingLogin {
+            provider: "grok-cli".to_owned(),
+            verifier: "verifier-secret".to_owned(),
+            state: "state-42".to_owned(),
+            redirect_uri: "http://127.0.0.1:1455/callback".to_owned(),
+            expires_at: unix_now() + 300,
+        }
+    }
+    /// The pair the whole feature rests on: the half `--start` mints has to be
+    /// readable by the next process, and must not be readable twice once the
+    /// exchange has been recorded.
+    #[test]
+    fn a_started_login_survives_the_process_and_is_single_use() {
+        let store = pending_store();
+        let id = "3f6d1a1c-7f2c-4b8c-9b0d-e5f6a7b8c9d0";
+        pending_insert(&store, id, &pending_row_for_test(id)).expect("row stores");
+
+        let loaded = pending_load(&store, id).expect("row reads back");
+        assert_eq!(loaded.verifier, "verifier-secret");
+        assert_eq!(loaded.state, "state-42");
+        assert_eq!(loaded.redirect_uri, "http://127.0.0.1:1455/callback");
+
+        pending_remove(&store, id);
+        let err = pending_load(&store, id).expect_err("row is gone");
+        assert!(err.to_string().contains("no pending login named"), "{err}");
+    }
+
+    /// A TTL nothing prunes has to fail at read: the human's second command is
+    /// the only guaranteed visitor, so it is the one that owns the deadline.
+    #[test]
+    fn an_expired_pending_login_is_refused_and_dropped() {
+        let store = pending_store();
+        let id = "b6d2a4c5-3e7f-4a1b-8c9d-0e1f2a3b4c5d";
+        let mut row = pending_row_for_test(id);
+        row.expires_at = unix_now() - 1;
+        pending_insert(&store, id, &row).expect("row stores");
+
+        let err = pending_load(&store, id).expect_err("expired");
+        assert!(err.to_string().contains("expired"), "{err}");
+        assert!(
+            store.get(&pending_row(id)).unwrap().is_none(),
+            "an expired row that still exists is a live verifier"
+        );
+    }
+
+    /// What `prune_pending` drops on the way to a new `--start`: the rows that
+    /// can never complete, and not the row that still can.
+    #[test]
+    fn pruning_drops_expired_rows_and_keeps_a_live_one() {
+        let store = pending_store();
+        let live = "aaaaaaaa-0000-4000-8000-000000000001";
+        let stale = "aaaaaaaa-0000-4000-8000-000000000002";
+        pending_insert(&store, live, &pending_row_for_test(live)).expect("live row stores");
+        let mut row = pending_row_for_test(stale);
+        row.expires_at = unix_now() - 5;
+        pending_insert(&store, stale, &row).expect("stale row stores");
+
+        prune_pending(&store);
+
+        assert!(pending_load(&store, live).is_ok(), "a live row survives");
+        assert!(
+            store.get(&pending_row(stale)).unwrap().is_none(),
+            "an expired row is dropped by the pruner"
+        );
+    }
+
+    /// The seam both halves share: a bare code is taken as typed, a redirected
+    /// URL is parsed and its `state` held to the authorize request's.
+    #[test]
+    fn the_paste_is_read_the_same_way_in_both_halves() {
+        assert_eq!(
+            code_from_paste("code-abc", "state-42").expect("bare code taken"),
+            "code-abc"
+        );
+        let pasted = "http://127.0.0.1:1455/callback?code=code-abc&state=state-42";
+        assert_eq!(
+            code_from_paste(pasted, "state-42").expect("redirect parsed"),
+            "code-abc"
+        );
+        let wrong = "http://127.0.0.1:1455/callback?code=code-abc&state=other";
+        let err = code_from_paste(wrong, "state-42").expect_err("state checked");
+        assert!(matches!(err, LoginError::StateMismatch), "{err:?}");
+    }
+
+    /// The flag grammar: one process starts a login or finishes one.
+    #[test]
+    fn start_refuses_to_be_paired_with_the_complete_operands() {
+        use clap::Parser as _;
+        crate::cli::Cli::try_parse_from([
+            "ar",
+            "auth",
+            "login",
+            "--provider",
+            "grok-cli",
+            "--start",
+        ])
+        .expect("--start alone parses");
+
+        let clashing = crate::cli::Cli::try_parse_from([
+            "ar",
+            "auth",
+            "login",
+            "--provider",
+            "grok-cli",
+            "--start",
+            "--session",
+            "x",
+        ])
+        .expect_err("--start conflicts with the operands");
+        assert!(clashing.to_string().contains("cannot be used with"));
+
+        let half = crate::cli::Cli::try_parse_from([
+            "ar",
+            "auth",
+            "login",
+            "--provider",
+            "grok-cli",
+            "--complete",
+        ])
+        .expect_err("--complete needs both operands");
+        assert!(
+            half.to_string()
+                .contains("required arguments were not provided"),
+            "{half}"
+        );
     }
 }

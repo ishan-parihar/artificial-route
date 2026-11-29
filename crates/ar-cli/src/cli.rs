@@ -1062,6 +1062,31 @@ pub struct AuthLoginArgs {
     /// Scope to request, overriding the session's `scope:`.
     #[arg(long, value_name = "SCOPE")]
     pub scope: Option<String>,
+
+    /// Begin a login this process will not finish.
+    ///
+    /// Prints the session id, the authorize url and the expiry, writes the PKCE
+    /// verifier encrypted under `$AR_MASTER_KEY`, and exits 0. An agent can then
+    /// hand the url to a human, end its turn, and finish the login from a later
+    /// process — the boundary the single-process stdin path cannot cross,
+    /// because closing stdin is an expiry rather than a pause.
+    ///
+    /// Conflicts with `--complete` and its operands: one process starts a login
+    /// or finishes one.
+    #[arg(long, conflicts_with_all = ["complete", "session", "code_or_url"])]
+    pub start: bool,
+
+    /// Finish a login `--start` began.
+    #[arg(long, requires_all = ["session", "code_or_url"])]
+    pub complete: bool,
+
+    /// Session id `--start` printed.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+
+    /// The redirected url, or a bare code, the human pasted back.
+    #[arg(long, value_name = "CODE-OR-URL")]
+    pub code_or_url: Option<String>,
 }
 
 /// Options for the `aroute auth` verbs that name one provider.

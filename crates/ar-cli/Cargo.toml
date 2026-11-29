@@ -57,6 +57,11 @@ ar-exec = { path = "../ar-exec" }
 # `aroute mcp`'s control plane. Optional, and only its `mcp` feature turns on the
 # transport, so the default build links the catalog and nothing else.
 ar-mcp = { path = "../ar-mcp", optional = true }
+# A v4 uuid is the handle `aroute auth login --start` mints for a login that
+# outlives the process. Already a workspace dependency (`uuid = { workspace
+# = true }` in `ar-server`, `ar-exec` and `ar-mcp`), so this names a fourth
+# consumer of a crate the default build already compiles.
+uuid = { workspace = true }
 # For the price table `ServerConfig::from_ar_config` takes, loaded from the
 # compiled-in registry so `cost-optimized` sorts on real prices.
 ar-tokens = { path = "../ar-tokens" }
