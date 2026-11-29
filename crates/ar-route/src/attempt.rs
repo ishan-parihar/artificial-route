@@ -352,6 +352,19 @@ const ACCOUNT_DEACTIVATED_SIGNALS: &[&str] = &[
     "account has been disabled",
     "account has been suspended",
     "this service has been disabled",
+    // Groq's own restriction. The account is barred from *every* model on the
+    // provider, and the message says so — the same permanent shape as the
+    // rows above, which is why it belongs here rather than in its own arm.
+    // Measured live 2026-11-29 on 4 of groq's 10 keys: 400
+    // `organization_restricted`, "Organization has been restricted. Please
+    // reach out to support if you believe this was in error."
+    //
+    // Unrecognised, it fell through to `Fault::Transient` and the loop
+    // re-dispatched the same dead key on a 3 s/6 s escalating cooldown, which
+    // is how a chain whose head target is permanently barred reads as
+    // `chain_throttled` rather than "this account needs support".
+    "organization_restricted",
+    "organization has been restricted",
 ];
 
 /// 404/410 bodies meaning the *model* is retired. A compact slice of upstream's
@@ -2918,6 +2931,66 @@ mod tests {
         assert_eq!(
             classify_fault(404, "account has been disabled: model no longer supported"),
             Fault::Terminal(Terminal::Provider)
+        );
+    }
+
+    /// The live groq refusal, on the status groq actually sends.
+    ///
+    /// `400` with `{"error":{"code":"organization_restricted",…}}`. Before
+    /// the signal was recognised this fell to `Fault::Transient`, so the loop
+    /// re-dispatched the same permanently-barred key on a 3 s/6 s escalating
+    /// cooldown — measured live on Racknerd as a run of
+    /// `status=400 classifier_rule="unclassified_400"` lines that took
+    /// `gpt-6-luna` and `deepseek-v4.1-flash` to `chain_throttled` while four
+    /// of ten groq keys answered 200.
+    ///
+    /// The body is lower-cased only by `classify_fault` itself, so the test
+    /// writes it the way groq does.
+    #[test]
+    fn an_organization_restricted_400_is_a_terminal_account_refusal() {
+        let body = r#"{"error":{"message":"Organization has been restricted. Please reach out to support if you believe this was in error.","type":"invalid_request_error","code":"organization_restricted"}}"#;
+        assert_eq!(
+            classify_fault(400, body),
+            Fault::Terminal(Terminal::Provider),
+            "a barred organization is a permanent account refusal"
+        );
+        // The bare phrase the classifier lowercases for must match on its own
+        // too, so a differently-worded body still lands.
+        assert_eq!(
+            classify_fault(400, "organization_restricted"),
+            Fault::Terminal(Terminal::Provider)
+        );
+    }
+
+    /// The multi-credential half: groq holds ten keys, and four are barred.
+    /// A provider-wide retirement on a multi-credential provider is only ever
+    /// one credential's account being banned, so the router must charge
+    /// nothing and let the executor rotate to a live key — the same split the
+    /// existing `account has been deactivated` rows take.
+    #[test]
+    fn a_restricted_organization_retires_nothing_when_siblings_answer() {
+        let r = Resilience::new();
+        r.mark_multi("groq");
+        let mut quota = false;
+        let (cooldown, retry) = super::charge_failure(
+            &r,
+            &ProviderId::new("groq"),
+            "qwen/qwen3.8-27b",
+            400,
+            r#"{"error":{"code":"organization_restricted"}}"#,
+            None,
+            &mut quota,
+        );
+        assert_eq!(cooldown, Duration::ZERO, "no cooldown: the executor owns this key");
+        assert!(!retry);
+        assert!(!quota, "a barred account is not a spent allowance");
+        assert!(
+            r.is_usable("groq"),
+            "the provider still serves its unrestricted keys"
+        );
+        assert!(
+            !r.is_cooling_for("groq", "qwen/qwen3.8-27b"),
+            "the model must not be locked for the whole provider"
         );
     }
 
