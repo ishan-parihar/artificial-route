@@ -799,7 +799,8 @@ model_list:
             compression: None,
             judge_model: None,
 
-            max_attempts: None,            context_length: Some(200_000),
+            max_attempts: None,
+            context_length: Some(200_000),
         };
         let yaml =
             render_yaml(&BTreeMap::new(), std::slice::from_ref(&combo), &[]).expect("renders");

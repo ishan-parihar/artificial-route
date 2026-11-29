@@ -776,32 +776,40 @@ previous surface with no other behaviour changed.
 **Closes.** C1 (the CLI can now reach the spend surface the panel and the MCP
 both have), C4 (bounded by `--limit`), and B-2.
 
-### Step 3 — The "not live until restart" contract on every write command, and the false help text (B-3)
+### Step 3 — The "not live until restart" contract on every write command, and the false help text (B-3) — **CLOSED 2026-11-30**
 
-**Change.**
-1. **Correct `cli.rs:147-149`.** The sentence *"config.yaml is picked up live
-   (ar-config watches it)"* is false — the watcher has no call site
-   (`crates/ar-config/src/lib.rs:1787-1832`). The replacement states the
-   truth: the proxy builds its routing tables at boot
-   (`crates/ar-server/src/app.rs:396-400`), so a config edit lands after a
-   restart.
-2. **Correct `cli.rs:14`** (`AR_CONFIG` is not read; `crates/ar-config/src/lib.rs:1749`
-   takes an explicit path).
-3. **Every write command states the effect.** `limits set`, `limits clear`,
-   `import` and `sync` each print one line naming the restart, using
-   `sync`'s existing wording verbatim (`commands.rs:2196-2198`, `:2207`,
-   `:2210`) so there is exactly one sentence in the product:
-   - *`service: aroute.service restarted — the config is live`*, or
-   - *`note: apply with `systemctl --user restart aroute.service` (or your
-     deployment's restart)`*.
-4. **Offer the restart.** `limits set`, `limits clear` and `import` gain the
-   same `--no-restart` switch `sync` has (`cli.rs` `SyncArgs`), and by
-   default perform `systemctl --user restart aroute.service` themselves
-   (`commands.rs:2200-2205` is the pattern to copy), falling back to the
-   printed instruction when the restart fails. **This is the "who restarts"
-   answer: the CLI restarts when it can, and says so when it cannot.**
-5. The panel already answers every save with `pending_restart`
-   (`webui.rs:761`); the CLI's wording should match the panel's.
+**Where it landed.**
+1. **The help text** — the false sentence *"config.yaml is picked up live
+   (ar-config watches it)"* lived in **`import`'s help** (`cli.rs:285`; the
+   numbers the plan cited, `:147-149`, are the `oauth` subcommand examples
+   now). It is replaced with the boot-only truth, and `import`'s own
+   `limits` neighbours carry it too. `cli.rs:14` and
+   `crates/ar-cli/README.md:9` both advertised an `AR_CONFIG` env override
+   that **no code reads** — a repo-wide grep hits only those two doc lines,
+   and `ar-config` takes an explicit path
+   (`crates/ar-config/src/lib.rs:1749`); both are corrected.
+2. **The printed contract already covered 16 write commands** (item 3 of
+   this step) — `limits set` (`commands.rs:996`), `server set` (`:1105`),
+   `providers add`/`add-custom`/`remove`, `provider-settings`,
+   `oauth add`/`remove`, `continue-on-cut`, `combo add`/`remove`,
+   `combo target add`/`remove`, `visibility` list/hide-paid/glob — one
+   sentence naming `aroute service restart proxy`, with its rationale at
+   `commands.rs:989-994`. The one hole was **`limits clear`**, whose three
+   write arms printed nothing: it now prints the same note once after the
+   match (`commands.rs:1220-1227`), and the error arm that writes nothing
+   stays silent.
+3. **Item 4 is closed differently, on purpose.** The other write verbs do
+   **not** gain `--no-restart` and do not restart `aroute.service`
+   themselves. The reason is the one the shipped code already argues
+   (`commands.rs:989-994`): a CLI that restarts a production listener on
+   its own makes the write and the state change one decision, and an agent
+   driving it cannot tell a config edit from an outage. The printed note
+   keeps them two decisions, and the verb it names is verified to exist
+   (`aroute service restart proxy`, `ServiceVerb`).
+   **If an operator ever wants the CLI to restart:** the single place to
+   add it is the note site, flipping the `println!` into the same
+   `std::process::Command` call `sync_config` already makes
+   (`commands.rs:6703-6713`) with the printed note as the fallback.
 
 **Verification.**
 - A test that `limits set` on a live config prints the restart line (and, with

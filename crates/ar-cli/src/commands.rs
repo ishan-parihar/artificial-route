@@ -1218,6 +1218,13 @@ pub fn limits_clear(cli: &Cli, args: &ClearLimitsArgs) -> anyhow::Result<()> {
             println!("limits: block removed");
         }
     }
+    // The running proxy builds its policy at boot, so a removed row is inert
+    // until a restart. Saying so is the B-3 contract (`docs/36` step 3), the
+    // same note `limits set` prints: naming the restart keeps the write and
+    // the state change two decisions rather than one.
+    println!(
+        "note: the running proxy reads this at boot only — apply with `aroute service restart proxy`"
+    );
     Ok(())
 }
 
@@ -2257,8 +2264,8 @@ fn providers_add(cli: &Cli, args: &crate::cli::AddProviderArgs) -> anyhow::Resul
             id: id.to_owned(),
             key: id.to_owned(),
             keys: None,
-        models: None,
-    });
+            models: None,
+        });
     }
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     let section = import::render_providers_section(&rows)?;
@@ -9483,7 +9490,8 @@ mod tests {
                 compression: None,
                 judge_model: None,
 
-                max_attempts: None,                context_length: None,
+                max_attempts: None,
+                context_length: None,
             }],
             &registry().clone(),
         );
