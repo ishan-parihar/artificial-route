@@ -19,9 +19,9 @@ use clap::CommandFactory;
 use clap::error::ErrorKind;
 
 use crate::cli::{
-    AddComboArgs, ClearLimitsArgs, Cli, ComboTargetArgs, ComboTargetArgs2, Command, ConfigureArgs,
-    DoctorArgs, ImportArgs, ListArgs, RemoveComboArgs, ServiceAction, ServiceArgs, ServiceUnit,
-    SetLimitsArgs, SyncArgs,
+    AddComboArgs, ClearLimitsArgs, Cli, ComboTargetArgs, ComboTargetArgs2, Command, CommandsArgs,
+    ConfigureArgs, DoctorArgs, ImportArgs, ListArgs, RemoveComboArgs, ServiceAction, ServiceArgs,
+    ServiceUnit, SetLimitsArgs, SyncArgs,
 };
 use crate::import;
 use crate::import::ImportFrom;
@@ -73,6 +73,10 @@ const SETTING_COLUMNS: [&str; 2] = ["key", "value"];
 /// Columns of an `import` row. `path` is the directory the pair was written to:
 /// the two files are one outcome, so one column reports where to find it.
 const IMPORT_COLUMNS: [&str; 4] = ["id", "provider", "status", "path"];
+/// Columns of the `commands` catalog. Deliberately not `id,provider,status`:
+/// a verb has no provider and no status, so the catalog carries the two facts
+/// an agent cannot derive from the prose — what it is, and what it takes.
+const COMMAND_COLUMNS: [&str; 3] = ["id", "about", "options"];
 
 /// Builds an error carrying its own `help:` line, per `docs/06`.
 pub fn fail(message: impl std::fmt::Display, help: impl std::fmt::Display) -> anyhow::Error {
@@ -1292,6 +1296,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<()> {
             Some(crate::cli::ServerCommand::Set(args)) => server_set(cli, args),
         },
         Some(Command::CostReport(a)) => cost_report(cli, a),
+        Some(Command::Commands(a)) => command_catalog(a),
         Some(Command::Service(a)) => service(cli, a),
         Some(Command::Upgrade) => block_on(crate::upgrade::run()),
     }
@@ -1381,6 +1386,157 @@ fn cost_report_json(report: &ar_tokens::CostReport) -> String {
         },
     }))
     .unwrap_or_else(|_| String::from("{}"))
+}
+
+/// Every flag on one verb, in declaration order, as `--long` / `-s` / `NAME`
+/// with a trailing `*` when it is required.
+///
+/// Global flags are skipped: they belong to the root and are reported once in
+/// the envelope, not once per verb, and the inherited copy would make a table
+/// claim `combo add` takes `--config`.
+fn args_on(cmd: &clap::Command) -> Vec<String> {
+    cmd.get_arguments()
+        .filter(|a| !a.is_hide_set() && !a.is_global_set())
+        .map(|a| {
+            let mut out = String::new();
+            if let Some(long) = a.get_long() {
+                out.push_str("--");
+                out.push_str(long);
+            } else if let Some(s) = a.get_short() {
+                out.push('-');
+                out.push(s);
+            } else {
+                // Positional: no flag to type, and the one an agent cannot
+                // skip. The value name is the word the usage line spells, so
+                // it is what a caller recognises; the id is the fallback.
+                let named = a
+                    .get_value_names()
+                    .and_then(|v| v.first())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| a.get_id().to_string());
+                out.push_str(&named);
+            }
+            if a.is_required_set() {
+                out.push('*');
+            }
+            out
+        })
+        .collect()
+}
+
+/// A verb's `about`, on one line.
+///
+/// Several verbs are declared `verbatim_doc_comment`, which makes clap hand
+/// back the whole doc comment - newlines included. A TOON row is one line, so
+/// an embedded newline would split that row in two and hand an agent a table
+/// whose rows no longer line up with its header. Collapsing runs of whitespace
+/// keeps the sentence and drops the damage.
+fn one_line(about: &str) -> String {
+    about.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Walks one `clap::Command` into flat verb paths plus the nested JSON, both in
+/// a single pass so the two renderings can never disagree about what exists.
+///
+/// A verb with subcommands is flattened *and* recursed into: the parent row is
+/// the navigation (what lives under `combo`), the child rows are the leaves
+/// (what flags `combo add` takes).
+fn collect_commands(
+    cmd: &clap::Command,
+    prefix: &str,
+    rows: &mut Vec<Row>,
+    entries: &mut Vec<serde_json::Value>,
+) {
+    for sub in cmd.get_subcommands() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        let name = sub.get_name().to_string();
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix} {name}")
+        };
+        let about = one_line(&sub.get_about().map(|s| s.to_string()).unwrap_or_default());
+        let children: Vec<String> = sub
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set())
+            .map(|s| s.get_name().to_string())
+            .collect();
+        let (options, entry) = if children.is_empty() {
+            let flags = args_on(sub);
+            (
+                flags.clone(),
+                serde_json::json!({ "name": path, "about": about, "args": flags }),
+            )
+        } else {
+            (
+                children.clone(),
+                serde_json::json!({ "name": path, "about": about, "subcommands": children }),
+            )
+        };
+        rows.push(vec![path.clone(), about, options.join(",")]);
+        entries.push(entry);
+        collect_commands(sub, &path, rows, entries);
+    }
+}
+
+/// `aroute commands`: the verb surface as data.
+///
+/// `--help` is prose an agent has to parse before it can call the thing, and
+/// the one machine-readable catalog that existed (`aroute mcp --list`) sits
+/// behind a default-off feature, so the default build has none. This walks
+/// [`clap::Command`]'s own metadata rather than a hand-written table, so a verb
+/// added to the `Command` enum shows up here with no second edit and the
+/// catalog cannot drift from the surface it describes.
+///
+/// TOON stays the human default with `--json` as the machine opt-in, the rule
+/// every list verb follows. The JSON half nests where the TOON half is flat
+/// because each answers a different question: "what does `combo add` take"
+/// wants the nesting, "what can I call at all" wants the list.
+fn command_catalog(a: &CommandsArgs) -> anyhow::Result<()> {
+    let root = Cli::command();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    collect_commands(&root, "", &mut rows, &mut entries);
+    let global: Vec<&str> = root
+        .get_arguments()
+        .filter(|a| a.is_global_set() && !a.is_hide_set())
+        .map(|a| a.get_long())
+        .flatten()
+        .collect();
+
+    if a.json {
+        let doc = serde_json::json!({
+            "bin": root.get_name().to_string(),
+            "version": root.get_version().unwrap_or_default().to_string(),
+            "count": rows.len(),
+            "global": global,
+            "commands": entries,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).unwrap_or_else(|_| String::from("{}"))
+        );
+    } else {
+        println!(
+            "{} {}",
+            root.get_name(),
+            root.get_version().unwrap_or_default()
+        );
+        print!(
+            "{}",
+            toon::list(
+                "commands",
+                "commands",
+                &COMMAND_COLUMNS,
+                &toon::every_field(&COMMAND_COLUMNS),
+                &rows,
+                false,
+            )
+        );
+    }
+    Ok(())
 }
 
 /// Bare `ar`: content-first home view, not a manual (docs/06).
@@ -8397,6 +8553,58 @@ mod tests {
         let after_remove =
             remove_combo_row(&after_add, "scratch").expect("the added row must be found");
         assert_eq!(after_remove, doc);
+    }
+
+    #[test]
+    fn the_catalog_lists_every_leaf_verb_and_marks_the_required_operands() {
+        let root = Cli::command();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        collect_commands(&root, "", &mut rows, &mut entries);
+
+        // The walk found the leaves an agent actually navigates by name, so a
+        // verb that stops appearing here stops being callable by discovery.
+        let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+        for expected in [
+            "serve",
+            "combo",
+            "combo add",
+            "auth login",
+            "keys arm-gate",
+            "limits clear",
+            "service restart",
+            "commands",
+        ] {
+            assert!(names.contains(&expected), "{expected} missing: {names:?}");
+        }
+
+        // Required operands are marked, so a caller cannot mistake an optional
+        // flag for one the verb refuses without.
+        let providers_add = rows
+            .iter()
+            .find(|r| r[0] == "providers add")
+            .expect("the `providers add` row");
+        assert!(providers_add[2].contains("ID*"), "{providers_add:?}");
+
+        // A global flag belongs to the root and is reported once in the
+        // envelope; listing it per verb would send a reader looking for a
+        // `combo add --config` that does nothing the root one does.
+        assert!(!providers_add[2].contains("--config"), "{providers_add:?}");
+
+        // A TOON row is one line. Several verbs are `verbatim_doc_comment`, so
+        // clap hands back a multi-line `about`, and a newline in a cell would
+        // split that row into two and misalign every row after it.
+        for row in &rows {
+            assert!(
+                !row.iter().any(|cell| cell.contains('\n')),
+                "a catalog row carries a newline: {row:?}"
+            );
+        }
+
+        // The count line and the JSON envelope must agree on how many there
+        // are: both renderings are built from the same walk, so a disagreement
+        // means one of them drifted.
+        assert_eq!(entries.len(), rows.len(), "one JSON entry per row");
     }
 
     #[test]

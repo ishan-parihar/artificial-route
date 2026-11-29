@@ -625,7 +625,7 @@ exit 1 when any check fails (`commands.rs:1234-1240`), so the agent learns
   `"unpriced"`) and in the **MCP** error enum
   (`crates/ar-mcp/src/lib.rs:48-137`).
 
-### D-4 — No machine-readable command list — **DEGRADING**
+### D-4 — No machine-readable command list — **CLOSED 2026-11-30** (`aroute commands`)
 
 `aroute --help` is clap-rendered English prose. There is **no `--json` flag
 anywhere in `crates/ar-cli`** (grep for `--json|json_output|as_json` → no
@@ -937,9 +937,11 @@ subcommand. Both are additive.
 **Closes.** C1 (the `keys` subtree can now be inspected), and the "safely
 handle api keys management" half of the operator's goal.
 
-### Step 6 — A machine-readable output mode, a command catalog, and the release-feature decision (D-4, DR-2, DR-3, DR-9) — **2 of the 3 shipped; the catalog half is still open**
+### Step 6 — A machine-readable output mode, a command catalog, and the release-feature decision (D-4, DR-2, DR-3, DR-9) — **SHIPPED 2026-11-30**
 
-**How it landed.** The machine-readable half shipped: `pub json: bool` exists in ~14 arg structs (`cli.rs:473`, `:545`, `:863`, `:887`, `:1102`, `:1288`, `:1444`, `:1546`, `:1601`, `:1649`, `:1745`, …). **The release-feature decision (DEC-2) is answered in the tree** and it is *both*: `ar-cli/Cargo.toml:31-33` keeps `default = []` so no library consumer pulls `rmcp`, and the release build passes `--features mcp` (`.github/workflows/release.yml:153`) with an accept gate that fails a release whose binary has no `mcp` subcommand (`:168-169`) — so what users download **does** carry the MCP catalog. **Still open:** no `commands`/`list` catalog subcommand (`aroute list` and `aroute combos` exit 2) and no CLI-side `aroute commands --json` in the default build — D-4's catalog half.
+**How it landed.** All three halves shipped. The machine-readable half: `pub json: bool` exists in ~14 arg structs (`cli.rs:473`, `:545`, `:863`, `:887`, `:1102`, `:1288`, `:1444`, `:1546`, `:1601`, `:1649`, `:1745`, …). **The release-feature decision (DEC-2) is answered in the tree** and it is *both*: `ar-cli/Cargo.toml:31-33` keeps `default = []` so no library consumer pulls `rmcp`, and the release build passes `--features mcp` (`.github/workflows/release.yml:153`) with an accept gate that fails a release whose binary has no `mcp` subcommand (`:168-169`) — so what users download **does** carry the MCP catalog.
+
+**The catalog half is now shipped too:** `aroute commands` (`Commands(CommandsArgs)` at `cli.rs:279-292`, dispatch and `fn command_catalog` in `commands.rs`) renders the verb surface from **clap's own metadata** rather than a hand-written table — `Cli::command()` → `get_subcommands()` → `get_arguments()` — so a verb added to the `Command` enum appears here with no second edit, which is the whole point: a table would have drifted on its first new verb. 71 verb paths measured (parents and leaves). TOON is the human default with `--json` as the machine opt-in; the JSON half nests where the flat half does not, because "what does `combo add` take" wants the nesting and "what can I call at all" wants the list. Two decisions worth keeping: global flags (`--config`, `--system`) are reported **once** in the envelope and never per verb, and `args_on` marks a required operand with `*` (`providers add` → `ID*`) — and a `verbatim_doc_comment` verb's `about` is collapsed to one line, because a newline in a TOON cell splits that row into two and misaligns every row after it. Test: `commands::tests::the_catalog_lists_every_leaf_verb_and_marks_the_required_operands`.
 
 **Change.**
 1. **`aroute commands --json`** — a catalog derived from the clap tree

@@ -277,6 +277,18 @@ pub enum Command {
     #[command(verbatim_doc_comment)]
     Upgrade,
 
+    /// List every verb and its flags, read out of clap's own metadata.
+    ///
+    /// `--help` is prose an agent has to parse; this is the same surface as
+    /// data, and because it walks the parsed `Cli` rather than a hand-written
+    /// table, a verb added to this enum shows up here with no second edit.
+    ///
+    /// Examples:
+    ///   aroute commands
+    ///   aroute commands --json
+    #[command(verbatim_doc_comment)]
+    Commands(CommandsArgs),
+
     /// Convert another tool's provider/model list into config.yaml + registry.json.
     ///
     /// Writes no credential: keys stay `$VAR` references. `omniroute` reads a
@@ -1813,6 +1825,17 @@ pub struct SetServerArgs {
     /// TCP port to listen on, `1..=65535`. Omit to leave it as it is.
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
+}
+
+/// Options for `aroute commands`.
+#[derive(Debug, Args)]
+pub struct CommandsArgs {
+    /// Emit the same catalog as JSON instead of TOON.
+    ///
+    /// One surface, two renderings, the same rule as the list verbs: TOON
+    /// stays the default for humans and this is the machine opt-in.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Options for `aroute import`.
