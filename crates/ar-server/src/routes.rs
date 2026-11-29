@@ -59,7 +59,7 @@ use ar_compress::Step;
 use ar_route::{
     ArExec, AttemptDiagnostic, AttemptOutcome, AutoCandidate, AutoSelector, Candidate,
     CanonicalRequest, ChainTarget, ChunkStream, CutFlag, JudgeOutcome, JudgePanel, JudgeTarget,
-    ProviderId, Resilience, RouteError, Strategy, Strng, pick_for_model, settle_stream,
+    ProviderId, Resilience, RouteError, Strategy, Strng, pick_filtered, settle_stream,
     simulate_route, synthesize, virtual_combo,
 };
 use ar_tokens::ResponseMeta;
@@ -3609,29 +3609,59 @@ fn order(
     // an HRW key. Passing `None` for the session — as this did — made all
     // three unreachable on the request path while their unit tests still
     // passed, because the unit tests call `pick` directly with a session.
-    // `pick_for_model` is the model-scoped entry point: a conversation that
-    // changes model gets a fresh pin instead of inheriting the old model's
-    // provider.
-    match pick_for_model(
+    // `pick_filtered` is the model-scoped entry point *with* the pre-dispatch
+    // gate: `Resilience::is_cooling_for` is exactly the "is this candidate
+    // unusable right now?" predicate `strategy.rs` documents as `skip`'s
+    // intended argument, and its `Resilience::is_usable` beside it.
+    //
+    // This is the seam the whole lockout design was written for. Until now the
+    // call site passed the ungated `pick_for_model`, so a cooling or retired
+    // `provider:model` could win `priority` and then cost the attempt loop a
+    // round trip to discover it was already known dead — which is how
+    // `kilocode`'s 401s became 555 refused requests at the head of
+    // `small-stack`. The gate is per-`(provider, model)`, never per-provider:
+    // a cooling key must not strand a sibling model on the same provider,
+    // because key cycling is what the credential layer rotates on.
+    let skip = |c: &Candidate| {
+        let provider = c.provider.as_str();
+        state.resilience.is_cooling_for(provider, &c.model)
+            || !state.resilience.is_usable(provider)
+    };
+
+    // The gate has to reach the *chain*, not only the winner. `build_chain`
+    // rebuilds a fallback list from the whole candidate slice, so returning the
+    // picked provider alone would put the skipped target straight back into
+    // the chain as a fallback — the head would be gone and the same round trip
+    // would still be spent one slot later. So the chain is built from the
+    // filtered slice, and the pool entries (which `candidates` never carried)
+    // are appended by the caller as before.
+    let usable: Vec<Candidate> = candidates.iter().filter(|c| !skip(c)).cloned().collect();
+    if usable.is_empty() {
+        // Nothing is dispatchable. The attempt loop's own breaker refusal is
+        // the honest answer, and it reports `earliest_skipped`; handing it an
+        // empty chain would make it 500 instead.
+        return candidates.iter().map(target_of).collect();
+    }
+    match pick_filtered(
         strategy,
         session,
         model,
-        &candidates,
+        &usable,
         &state.rr,
         Some(&state.lkgp),
+        &|_| false,
     ) {
-        Ok(picked) => build_chain(&picked, &candidates),
+        Ok(picked) => build_chain(&picked, &usable),
         Err(e) => {
             // `pick` refuses an empty list, which is checked above; anything else
             // is a strategy this build has not implemented yet. Config order is
             // the documented fallback rather than a 500.
             tracing::warn!(error = %e, strategy = %strategy, "no strategy winner; falling back to config order");
-            candidates.iter().map(target_of).collect()
+            usable.iter().map(target_of).collect()
         }
     }
 }
 
-/// Winner-first fallback chain.
 /// Winner-first fallback chain.
 fn build_chain(picked: &ProviderId, candidates: &[Candidate]) -> Vec<ChainTarget> {
     // The winner's own (provider, model) pair is what this chain leads with;
@@ -10744,5 +10774,84 @@ mod lane_tests {
     fn lane_refusal_should_answer_503_when_the_gateway_is_shutting_down() {
         let resp = lane_refusal(&AdmitError::Shutdown);
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The pre-dispatch gate, proved at the point that matters: a head target
+    /// already known dead must not lead the chain.
+    ///
+    /// This is the `kilocode` shape from the audit — the provider at the head
+    /// of `small-stack` whose every credential answers 401, so the router was
+    /// refusing requests at the head before any round trip. Before this gate
+    /// was wired, `priority` put the dead target first and the attempt loop
+    /// discovered what `Resilience` already knew.
+    ///
+    /// The retirement is per `(provider, model)`, so the proof has to show two
+    /// things together: the retired head is skipped, and a **sibling model on
+    /// the same provider is not** — because a dead credential must not strand a
+    /// model that credential never served. That second half is what keeps this
+    /// from being a provider-wide blacklist in disguise.
+    ///
+    /// `retire_model` rather than a timed lock, so the test does not depend on
+    /// a cooldown elapsing at the right moment.
+    #[test]
+    fn a_retired_head_is_skipped_and_its_sibling_model_is_not() {
+        use crate::app::Components;
+        use crate::config::{ComboTarget, ServerConfig};
+        use crate::routes::order;
+        use ar_route::{ProviderId, Strategy};
+        let mut config = ServerConfig::single(
+            0,
+            Strategy::Priority,
+            vec![
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("kilocode"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("nemotron"),
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("kilocode"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("kimi"),
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("nvidia"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("step"),
+            ],
+        );
+        config.combos = vec![crate::config::RouteCombo::new(
+            "small-stack",
+            Strategy::Priority,
+            vec![
+                ComboTarget::new(ProviderId::new("kilocode"), "nemotron"),
+                ComboTarget::new(ProviderId::new("kilocode"), "kimi"),
+                ComboTarget::new(ProviderId::new("nvidia"), "step"),
+            ],
+        )];
+        let state = Components {
+            ..Components::unconfigured(config)
+        }
+        .into_state();
+        let combo = state.config.combo("small-stack").expect("combo exists").clone();
+
+        // Retire `kilocode:nemotron` only.
+        state.resilience.retire_model("kilocode", "nemotron");
+
+        let cands = state.config.candidates(Some(&combo));
+        let chain = order(&state, combo.strategy, cands, None, "nemotron");
+        let models: Vec<&str> = chain.iter().map(|t| t.model.as_ref()).collect();
+        assert!(
+            !models.contains(&"nemotron"),
+            "a retired head must not lead the chain: {models:?}"
+        );
+        assert_eq!(
+            chain.first().map(|t| t.model.as_ref()),
+            Some("kimi"),
+            "the sibling model on a different failure domain must lead instead: {models:?}"
+        );
     }
 }

@@ -90,6 +90,43 @@ struct ModelLock {
     applied: Duration,
 }
 
+impl ModelLock {
+    /// Whether this lock is still in force.
+    fn cooling(&self, now: Instant) -> bool {
+        now < self.until
+    }
+
+    /// Whether its last failure still counts towards escalation.
+    ///
+    /// The window is measured from the **last failure** and extended by the
+    /// cooldown that failure applied (`now - last_failure <= window +
+    /// applied`) — upstream's `now - lastFailureAt <= resetAfterMs +
+    /// lastCooldownMs`. A lock that has expired but whose last failure is still
+    /// inside that window has to survive the sweep: it is the only thing that
+    /// carries `failures` forward, and the next refailure is precisely what
+    /// arrives after expiry.
+    fn escalates(&self, now: Instant, window: Duration) -> bool {
+        now.saturating_duration_since(self.last_failure)
+            <= window.saturating_add(self.applied)
+    }
+
+    /// Whether the entry has nothing left to say: neither cooling nor
+    /// escalating. Only these are swept.
+    fn spent(&self, now: Instant, window: Duration) -> bool {
+        !self.cooling(now) && !self.escalates(now, window)
+    }
+}
+
+impl Cooldown {
+    /// Whether its failure still counts, so a key's streak survives past the
+    /// instant its cooldown expires. Same rule as [`ModelLock::escalates`];
+    /// the key table records no per-failure `applied`, so the window alone
+    /// bounds it.
+    fn escalates(&self, now: Instant, window: Duration) -> bool {
+        now.saturating_duration_since(self.until) <= window
+    }
+}
+
 /// One provider's breaker.
 #[derive(Clone, Copy, Debug)]
 struct Breaker {
@@ -307,7 +344,10 @@ impl Resilience {
     pub fn cooling(&self, key: &str) -> Option<Duration> {
         let mut state = self.state.lock().ok()?;
         let now = Instant::now();
-        state.retain(|_, c| c.until > now);
+        // Keep an entry whose cooldown has expired but whose failure is still
+        // inside the window: it carries the streak the *next* failure needs.
+        // Only a genuinely spent entry is swept.
+        state.retain(|_, c| c.escalates(now, self.lock_window));
         let remaining = state.get(key)?.until.saturating_duration_since(now);
         (remaining > Duration::ZERO).then_some(remaining)
     }
@@ -370,7 +410,7 @@ impl Resilience {
             return Duration::ZERO;
         };
         let now = Instant::now();
-        scopes.locks.retain(|_, l| l.until > now);
+        scopes.locks.retain(|_, l| !l.spent(now, self.lock_window));
         let key = model_key(provider, model);
         let previous = scopes.locks.get(&key).copied();
         let failures = previous.map_or(1, |p| {
@@ -436,7 +476,7 @@ impl Resilience {
             return Duration::ZERO;
         };
         let now = Instant::now();
-        scopes.locks.retain(|_, l| l.until > now);
+        scopes.locks.retain(|_, l| !l.spent(now, self.lock_window));
         let key = model_key(provider, model);
         let previous = scopes.locks.get(&key).copied();
         let failures = previous.map_or(1, |p| {
@@ -483,7 +523,10 @@ impl Resilience {
     pub fn model_cooling(&self, provider: &str, model: &str) -> Option<Duration> {
         let mut scopes = self.scopes.lock().ok()?;
         let now = Instant::now();
-        scopes.locks.retain(|_, l| l.until > now);
+        // Only a lock that is neither cooling nor escalating is swept. Sweeping
+        // an expired-but-escalating lock is what used to reset `failures` to 1
+        // on every single refailure.
+        scopes.locks.retain(|_, l| !l.spent(now, self.lock_window));
         let remaining = scopes.locks.get(&model_key(provider, model))?.until;
         Some(remaining.saturating_duration_since(now)).filter(|d| *d > Duration::ZERO)
     }
@@ -1276,35 +1319,39 @@ mod tests {
     /// Both call `lock_model` twice inside the cooldown, which is the only
     /// sequence in which `previous` is still present. The router never does
     /// that: `attempt_loop_capped_with_pins` consults `is_cooling_for`
-    /// *before* dispatching, and that call runs the same `retain(|_, l|
-    /// l.until > now)` sweep `model_cooling` does. So on the next refailure
-    /// — the one that arrives after the cooldown has elapsed and the target is
-    /// routable again — the entry is already gone and `previous` is `None`.
+    /// *before* dispatching, and that call runs the same sweep `model_cooling`
+    /// does. So the question is what the sweep keeps.
     ///
-    /// The result is that escalation never reaches 2 through the pre-dispatch
-    /// seam, which is the seam the whole design routes through. Kept as a
-    /// regression test because the comment on `lock_model` promises the
-    /// opposite ("keeps escalating instead of restarting at 1") and this is the
-    /// one behaviour the doc comment and the code disagree on.
+    /// It keeps an expired lock whose last failure is still inside the
+    /// escalation window (`window + applied`, the production `LOCKOUT_ESCALATION_WINDOW`
+    /// of 30 min). So a refailure after the cooldown elapses now sees `previous`,
+    /// `failures` climbs to 2, and the second 429 is charged double the first —
+    /// which is what `lock_model`'s doc comment promises and what the code did
+    /// not do.
+    ///
+    /// Note the window is deliberately *not* zeroed here. Zeroing it is what
+    /// the two sibling tests do to isolate the window arithmetic; it would also
+    /// make this test's 80 ms sleep fall outside `0 + 50ms`, sweeping the entry
+    /// and proving nothing about the router's path. The production window is
+    /// the one this exercises.
     #[test]
-    fn escalation_is_dead_through_the_predispatch_seam() {
-        let r = Resilience::new().with_test_lockout_window(Duration::ZERO);
-        // First throttle: locks for 50 ms, stored with failures = 1.
+    fn escalation_survives_the_predispatch_seam() {
+        let r = Resilience::new(); // production LOCKOUT_ESCALATION_WINDOW
         let first = r.lock_model("p", "m", LockReason::Throttled, Duration::from_millis(50));
         assert_eq!(first, Duration::from_millis(50));
         // The router's own check, in the order it makes it: sweep, then dispatch.
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             !r.is_cooling_for("p", "m"),
-            "after the cooldown the target must be routable again — that is the bug's precondition"
+            "after the cooldown the target must be routable again — the streak survives but the lock must not"
         );
         // The next refailure, the one the streak was supposed to punish.
         let second = r.lock_model("p", "m", LockReason::Throttled, Duration::from_millis(50));
         assert_eq!(
             (first, second),
-            (Duration::from_millis(50), Duration::from_millis(50)),
-            "the pre-dispatch sweep deleted the ModelLock, so failures restarts at 1 and the \
-             second 429 is charged exactly like the first"
+            (Duration::from_millis(50), Duration::from_millis(100)),
+            "the sweep kept the expired lock (its failure is inside the window), \
+             so failures reached 2 and the second 429 is charged double the first"
         );
     }
 
