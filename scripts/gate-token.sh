@@ -12,11 +12,21 @@
 #   ./scripts/gate-token.sh show          # print where the token lives (not the token)
 #
 # Consumers, and how each one reads it:
-#   opencode  ~/.config/opencode/opencode.json   {file:<canonical>}  — read at request time
-#   pi        ~/.pi/agent/models.json            !cat <canonical>   — read at request time
-#   omp       ~/.omp/agent/models.yml             apiKey: <jwt>      — inline, regenerated here
-#   jcode     ~/.jcode/provider-omniroute.env     OMNIROUTE_API_KEY=<jwt> — inline, regenerated here
-#   claude    ~/.claude/settings.json             env.ANTHROPIC_AUTH_TOKEN=<jwt> — inline
+#   opencode    ~/.config/opencode/opencode.json   {file:<canonical>}  — read at request time
+#   pi          ~/.pi/agent/models.json            !cat <canonical>   — read at request time
+#   omp         ~/.omp/agent/models.yml            apiKey: <jwt>       — inline, regenerated here
+#   jcode       ~/.config/jcode/provider-aroute.env  AROUTE_API_KEY=<jwt> — inline
+#   dsh         ~/.config/dsh-service.env          AROUTE_API_KEY=<jwt> — the value dsh-web.service
+#               exports via EnvironmentFile, which `apiKeyEnv: AROUTE_API_KEY` in
+#               ~/.dsh/profiles/web/cordis.patch.yml reads. The same variable feeds
+#               jcode's config.toml, so one line serves two harnesses.
+#   hermes      ~/.hermes/.env                    HERMES_CUSTOM_AROUTE_ISHANPARIHAR_COM_06828EFD_API_KEY=<jwt>
+#               — the `key_env:` named by the aroute custom provider in ~/.hermes/config.yaml.
+#   claude      ~/.claude/settings.json           env.ANTHROPIC_AUTH_TOKEN=<jwt> — inline
+#
+# dsh and hermes were missing here, which is the whole of the incident: their
+# tokens were minted once and never regenerated, so both held a JWT the gateway
+# had stopped accepting while every consumer this list did name was green.
 #
 # Why some are inline: opencode interpolates a file into its config, but omp,
 # jcode and claude take a literal value. Rather than teach three harnesses a
@@ -32,19 +42,23 @@ set -euo pipefail
 CANONICAL="${AR_GATE_TOKEN_FILE:-$HOME/.config/ar/racknerd-gate-token.jwt}"
 OPENCODE_JSON="${AR_OPENCODE_JSON:-$HOME/.config/opencode/opencode.json}"
 OMP_MODELS="${AR_OMP_MODELS:-$HOME/.omp/agent/models.yml}"
-# jcode resolves a profile's `env_file` against its **config home**, which on
-# this box is `~/.config/jcode/` — not `~/.jcode/`, where the config file
-# itself lives. The two drifted: the token was written to `~/.jcode/` and the
-# file jcode actually read, `~/.config/jcode/provider-omniroute.env`, kept an
-# old `sk-omni-` Dashboard key. The symptom was a 401
-# `credential_rejected` on every jcode request while `gate-token.sh verify`
-# reported "ok" — because verify checked the file it wrote, not the file
-# jcode read.
-#
-# So: write the one jcode reads, and keep the other in step so a consumer
-# that resolves either way finds a live token.
-JCODE_ENV="${AR_JCODE_ENV:-$HOME/.config/jcode/provider-omniroute.env}"
-JCODE_ENV_LEGACY="${AR_JCODE_ENV_LEGACY:-$HOME/.jcode/provider-omniroute.env}"
+# `AROUTE_API_KEY` is the variable both jcode and dsh read, and it lives in
+# `provider-aroute.env` — NOT in the `provider-omniroute.env` this script used
+# to write. The file was renamed when the provider was renamed; nothing reads
+# the old name (a grep over the configs, the shell rc and both harnesses finds
+# no reader), so the old pair is no longer written. Writing a file no consumer
+# opens is exactly how `verify` came to report "ok" while two harnesses 401ed:
+# it checked the copy it wrote, not the copy that was read.
+AROUTE_ENV="${AR_AROUTE_ENV:-$HOME/.config/jcode/provider-aroute.env}"
+AROUTE_ENV_LEGACY="${AR_AROUTE_ENV_LEGACY:-$HOME/.jcode/provider-aroute.env}"
+# dsh-web.service supplies the same variable through EnvironmentFile. It was
+# absent there entirely — the live process carried no AROUTE_API_KEY at all —
+# so the file is written in place and the rest of its 42 lines are kept.
+DSH_ENV="${AR_DSH_ENV:-$HOME/.config/dsh-service.env}"
+# hermes reads its own .env (its process env does not carry the variable), and
+# names the key itself in config.yaml, so the variable is hermes's, not ours.
+HERMES_ENV="${AR_HERMES_ENV:-$HOME/.hermes/.env}"
+HERMES_KEY="HERMES_CUSTOM_AROUTE_ISHANPARIHAR_COM_06828EFD_API_KEY"
 CLAUDE_SETTINGS="${AR_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 # pi reads its key with a `!cat` reference at REQUEST time, exactly like opencode
 # reads `{file:...}`. Both rewrite the reference and never the literal, so a
@@ -107,16 +121,38 @@ open(path, "w").write("\n".join(out))
 PY
   fi
 
-  # Both jcode paths are written: the one jcode reads and the legacy one.
-  # The write is unconditional rather than guarded on the file existing —
-  # a missing env file is the state that produced the 401, and skipping it
-  # is how the drift survived a `verify` that said "ok".
-  for env_file in "$JCODE_ENV" "$JCODE_ENV_LEGACY"; do
+  # One line per env file, rewritten in place so the other lines survive:
+  # dsh-service.env carries 42 of them, and ~/.hermes/.env carries 27k of other
+  # people's credentials. The write is unconditional rather than guarded on the
+  # file existing — a missing env file is the state that produced the 401, and
+  # skipping it is how the drift survived a `verify` that said "ok".
+  for spec in "$AROUTE_ENV:AROUTE_API_KEY" \
+             "$AROUTE_ENV_LEGACY:AROUTE_API_KEY" \
+             "$DSH_ENV:AROUTE_API_KEY" \
+             "$HERMES_ENV:$HERMES_KEY"; do
+    env_file="${spec%%:*}"
+    env_var="${spec#*:}"
     if [ "$(dirname "$env_file")" = "$HOME/.jcode" ] && [ ! -d "$HOME/.jcode" ]; then
       continue
     fi
-    printf 'OMNIROUTE_API_KEY=%s\n' "$token" > "$env_file"
-    chmod 600 "$env_file"
+    python3 - "$env_file" "$env_var" "$token" <<'PY'
+import io, os, re, sys
+path, var, token = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    s = io.open(path, encoding="utf-8").read()
+except OSError:
+    s = ""
+new, n = re.subn(rf"(?m)^{re.escape(var)}=.*$", lambda m: f"{var}={token}", s, count=1)
+if n == 0:
+    if s and not s.endswith("\n"):
+        new = s + "\n"          # a file with no trailing newline must not glue
+    else:
+        new = s
+    new += f"{var}={token}\n"
+io.open(path, "w", encoding="utf-8").write(new)
+os.chmod(path, 0o600)
+PY
+    chmod 600 "$env_file" 2>/dev/null || true
   done
 
   # pi's apiKey becomes a `!cat` reference to the canonical file, so a rotation
@@ -208,11 +244,23 @@ case "${1:-}" in
     token="$(cat "$CANONICAL")"
     printf 'canonical : %s (%s bytes)\n' "$CANONICAL" "${#token}"
     stale=0
-    for f in "$OPENCODE_JSON" "$PI_MODELS" "$OMP_MODELS" "$JCODE_ENV" "$JCODE_ENV_LEGACY" "$CLAUDE_SETTINGS"; do
+    # `file:VAR` for an env file, `file:` for one that embeds the token. The
+    # VARs matter: grepping a file for the token answers "this byte sequence is
+    # somewhere in here", which is not the same question as "the variable the
+    # harness reads holds it".
+    for spec in "$OPENCODE_JSON:" \
+                "$PI_MODELS:" \
+                "$OMP_MODELS:" \
+                "$AROUTE_ENV:AROUTE_API_KEY" \
+                "$AROUTE_ENV_LEGACY:AROUTE_API_KEY" \
+                "$DSH_ENV:AROUTE_API_KEY" \
+                "$HERMES_ENV:$HERMES_KEY" \
+                "$CLAUDE_SETTINGS:" ; do
+      f="${spec%%:*}"
+      env_var="${spec#*:}"
       if [ ! -f "$f" ]; then
-        # The legacy jcode path is optional: it only exists because the two
-        # homes drifted. Its absence is not a failure.
-        if [ "$f" = "$JCODE_ENV_LEGACY" ]; then
+        # The legacy paths are optional: they only exist because homes drifted.
+        if [ "$f" = "$AROUTE_ENV_LEGACY" ]; then
           printf '  %-44s (absent, optional)\n' "$f"
           continue
         fi
@@ -225,6 +273,28 @@ case "${1:-}" in
       # cry wolf on a healthy install, which is how an exit code gets ignored.
       if [ "$f" = "$CLAUDE_SETTINGS" ] && ! grep -q ANTHROPIC_BASE_URL "$f"; then
         printf '  %-44s (not pointed at this gateway)\n' "$f"
+        continue
+      fi
+      # An env file is judged on its variable's value, read out with the same
+      # one-line rewrite push() uses, so the two halves cannot disagree.
+      if [ -n "$env_var" ]; then
+        have="$(python3 - "$f" "$env_var" <<'PY'
+import io, re, sys
+path, var = sys.argv[1], sys.argv[2]
+try:
+    s = io.open(path, encoding="utf-8").read()
+except OSError:
+    sys.exit(1)
+m = re.search(rf"(?m)^{re.escape(var)}=(.*)$", s)
+print(m.group(1) if m else "")
+PY
+)"
+        if [ "$have" = "$token" ]; then
+          printf '  %-44s ok (%s)\n' "$f" "$env_var"
+        else
+          printf '  %-44s STALE (%s does not hold the canonical token)\n' "$f" "$env_var"
+          stale=$((stale + 1))
+        fi
         continue
       fi
       if grep -qF "$token" "$f"; then
@@ -277,8 +347,10 @@ case "${1:-}" in
     printf 'opencode  : %s\n' "$OPENCODE_JSON"
     printf 'pi        : %s\n' "$PI_MODELS"
     printf 'omp       : %s\n' "$OMP_MODELS"
-    printf 'jcode     : %s\n' "$JCODE_ENV"
-    printf 'jcode (legacy): %s\n' "$JCODE_ENV_LEGACY"
+    printf 'jcode     : %s\n' "$AROUTE_ENV"
+    printf 'jcode (legacy): %s\n' "$AROUTE_ENV_LEGACY"
+    printf 'dsh       : %s\n' "$DSH_ENV"
+    printf 'hermes    : %s\n' "$HERMES_ENV"
     printf 'claude    : %s\n' "$CLAUDE_SETTINGS"
     printf 'key id    : %s\n' "$KEY_ID"
     ;;
