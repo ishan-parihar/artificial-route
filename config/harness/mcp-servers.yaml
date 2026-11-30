@@ -33,6 +33,17 @@ servers:
     url: http://127.0.0.1:9012/mcp
     enabled: true
 
+  # The four harnesses on this box were carrying this one and the registry did
+  # not know it existed, which is the drift the registry is supposed to make
+  # impossible: `harness-sync check` reported it on every run and every apply
+  # would have removed it from four harnesses at once. Added from the shapes
+  # opencode and claude actually carry.
+  gortex:
+    transport: stdio
+    command: gortex
+    args: [mcp]
+    enabled: true
+
   memory-wire:
     transport: http
     url: http://127.0.0.1:8888/mcp/omp

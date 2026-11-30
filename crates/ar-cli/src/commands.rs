@@ -422,19 +422,29 @@ const DEFAULT_TOKEN_TTL_DAYS: u32 = 30;
 /// signed by the previous master with no warning. Use [`arm_gate_forced`],
 /// the `--force` path, when replacing is the intent.
 pub(crate) fn gate_overwrite_allowed(store: &CredentialStore, replace: bool) -> bool {
-    if !replace && gate_row_exists(store) {
+    if !replace && gate_row_state(store).is_some() {
         return false;
     }
     true
 }
 
-/// Whether the store already holds a gate master row.
+/// What the store's gate row says, and whether it was readable at all.
 ///
 /// Read-only and separate from [`arm_gate`] so the refusal is decidable before
 /// any secret is generated: refusing must not be able to leave a new master
 /// half-written, and generating first would do exactly that.
-pub(crate) fn gate_row_exists(store: &CredentialStore) -> bool {
-    matches!(store.get(GATE_ROW), Ok(Some(_)))
+///
+/// `None` — there is no gate row, and arming is free.
+/// `Some(state)` — a gate row exists, in the state named. The `Err` arm is the
+/// one that matters: **a row that exists but will not decrypt is not an absent
+/// row.** It is a row signed by a master this host can no longer produce, and
+/// reading it as "no row" is what let a silent master rotation ship.
+pub(crate) fn gate_row_state(store: &CredentialStore) -> Option<Result<(), KeyError>> {
+    match store.get(GATE_ROW) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(Ok(())),
+        Err(e) => Some(Err(e)),
+    }
 }
 
 pub fn arm_gate(cli: &Cli, key_id: &str, explicit: Option<&str>) -> anyhow::Result<()> {
@@ -462,12 +472,24 @@ fn arm_gate_with(
     // Before generating anything: if this would clobber a live master, say so
     // and stop. Refusing must leave the store exactly as it was, which is only
     // true when the check runs before `Secret::generate`.
-    let existed = gate_row_exists(&store);
+    //
+    // Two refusals, and the one that was missing is first. A row that will not
+    // decrypt is a row the operator has lost the master to; treating it as
+    // absent is the 2026-11-30 incident in one line — the VPS armed a fresh
+    // master over a dead one, and every token every harness held stopped
+    // verifying with no warning anywhere.
+    let existed = gate_row_state(&store).is_some_and(|r| r.is_ok());
     if !gate_overwrite_allowed(&store, replace) {
-        return Err(fail(
-            "the gate is already armed; arming again REPLACES the current master",
-            "pass --force to replace it, knowing every token signed by the current master stops working",
-        ));
+        return Err(match gate_row_state(&store) {
+            Some(Err(e)) => fail(
+                format!("a gate row exists but will not decrypt under this $AR_MASTER_KEY ({e})"),
+                "the store holds a master this host cannot read back; export the master it was written under, or pass --force knowing you replace a master every outstanding token was signed by",
+            ),
+            _ => fail(
+                "the gate is already armed; arming again REPLACES the current master",
+                "pass --force to replace it, knowing every token signed by the current master stops working",
+            ),
+        });
     }
     let master = match explicit {
         None => ar_keys::Secret::generate(),
@@ -5633,16 +5655,22 @@ fn findings(cfg: &Config, path: &str, store: &StoreProbe<'_>) -> Vec<Row> {
     // was booting with "serving ungated" in its own log. Two surfaces, two
     // answers, and the operator had no way to tell which one was true.
     //
-    // The row is now opened. Three answers, and the third is the one that
-    // matters:
+    // The row is now opened. Four answers, and the last two are the ones that
+    // matter:
     //
     // * no gate row — `skip`, the supported loopback-ungated install.
     // * a gate row that decrypts — `ok`, armed.
     // * a gate row that will not decrypt — **`fail`**, because the operator
     //   believes the gate is on and it is not.
+    // * a store file that will not open at all — **`fail`** (added 2026-11-30).
     //
+    // That fourth state is the one that was missing. It fell through to the
+    // catch-all below and answered `skip, no store so no gate` — a lie about a
+    // host whose own `store` row, two lines up, had just said `fail, unreadable`.
+    // One report, two answers to "is there a store", and the operator reading
+    // the gate row concludes this is the supported loopback install. It is not:
     // `fail` rather than `skip` because `doctor` exits 1 on a `fail` and that
-    // exit is the point: a broken gate is a broken install, and an install that
+    // exit is the point. A broken gate is a broken install, and an install that
     // silently serves unauthenticated traffic is the thing an operator most
     // needs a non-zero exit for.
     let gate = match store {
@@ -5682,6 +5710,31 @@ fn findings(cfg: &Config, path: &str, store: &StoreProbe<'_>) -> Vec<Row> {
                 ),
             ),
         },
+        // A file is there and could not be opened at all.
+        //
+        // **Not "no store".** This arm used to fall into the catch-all below and
+        // answer `skip, no store so no gate`, which is a lie about the same host
+        // whose `store` row two lines above had just said `fail, unreadable`: one
+        // report, two answers to "is there a store", and the operator reading
+        // the gate row concludes the host is the supported loopback install.
+        //
+        // It is not. A store that exists and will not decrypt means every JWT
+        // signed by the master it holds has stopped verifying, and a gate that
+        // downgrades to ungated in that state publishes an anonymous endpoint
+        // at whatever hostname reaches it. That is `fail`, and the recovery
+        // names the part operators skip: re-arming REPLACES the master, so the
+        // token every harness holds must be minted again and pushed afterwards.
+        // `keys mint` cannot read the old one to keep it — there is nothing
+        // left to recover — so the honest instruction is re-arm, not repair.
+        StoreProbe::Unreadable { path, reason } => (
+            "fail".to_owned(),
+            format!(
+                "{path} exists but will not decrypt ({reason}); the server is serving \
+                 UNGATED and every token the harnesses hold has stopped working — \
+                 re-arm with `aroute keys arm-gate --force`, then re-push with `gate-token.sh mint`",
+                path = path.display()
+            ),
+        ),
         _ => (
             "skip".to_owned(),
             "no store so no gate — loopback only".to_owned(),
@@ -10687,6 +10740,102 @@ mod tests {
             row[2].contains("unlimited"),
             "the zero is stated: {}",
             row[2]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The silent path that published an unauthenticated endpoint (2026-11-30).
+    ///
+    /// The VPS had a `credentials.db` whose `$AR_MASTER_KEY` was not exported,
+    /// so `StoreProbe::resolve` could not open the file. The gate row used to
+    /// answer `skip, no store so no gate - loopback only` for that state, which
+    /// is a lie about a host whose own `store` row had just said `fail` - and
+    /// the gate that `serve` builds in that state is *ungated*, so a public
+    /// hostname served anonymous traffic while `doctor` read as healthy.
+    ///
+    /// One row, one answer: `fail`, naming both the file and the re-arm every
+    /// harness holding a token signed by the dead master now needs.
+    #[test]
+    fn a_store_that_will_not_decrypt_is_a_failure_and_never_a_no_store() {
+        let dir = tmpdir("gate-unreadable");
+        let cli = limits_cli(&dir);
+        // A file at the store path that is not a credential store at all: the
+        // same `Unreadable` arm a wrong master or a truncated sqlite lands in.
+        let path = store_path(&cli.config);
+        std::fs::write(&path, b"not a credential store").unwrap();
+
+        let cfg = load(&cli).unwrap();
+        let probe = StoreProbe::resolve(&cli.config);
+        assert!(
+            matches!(probe, StoreProbe::Unreadable { .. }),
+            "a file that will not open must resolve to Unreadable, not Absent: {probe:?}"
+        );
+        let rows = findings(&cfg, "config.yaml", &probe);
+        let store_row = rows.iter().find(|r| r[0] == "store").expect("a store row");
+        assert_eq!(store_row[1], "fail", "the store row already said fail");
+
+        let gate_row = rows.iter().find(|r| r[0] == "gate").expect("a gate row");
+        assert_eq!(
+            gate_row[1], "fail",
+            "an unreadable store is a failure, not the supported loopback install: {:?}",
+            gate_row[2]
+        );
+        assert!(
+            !gate_row[2].contains("no store"),
+            "the row must not claim the store is absent: {}",
+            gate_row[2]
+        );
+        assert!(
+            gate_row[2].contains("UNGATED") && gate_row[2].contains("arm-gate"),
+            "the recovery must name the re-arm: {}",
+            gate_row[2]
+        );
+        assert!(
+            gate_row[2].contains("gate-token.sh"),
+            "and the re-push that re-arming forces: {}",
+            gate_row[2]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The other half of the same incident: the arming that ROTATED the master.
+    ///
+    /// A gate row that will not decrypt is a row the operator lost the master to,
+    /// and `gate_row_exists` read it as absent, so `arm-gate` believed there was
+    /// nothing to protect and replaced the master — invalidating every token
+    /// every harness held, with no warning on any surface. Three states, and
+    /// only `Ok(None)` is a row that does not exist.
+    #[test]
+    fn an_unreadable_gate_row_blocks_a_silent_master_rotation() {
+        let dir = tmpdir("gate-rotation");
+        let path = dir.join("credentials.db");
+        let store =
+            ar_keys::CredentialStore::open_with_material(&path, &ar_keys::Secret::generate())
+                .expect("store opens");
+        store
+            .insert(GATE_PROVIDER, GATE_ROW, &ar_keys::Secret::generate())
+            .expect("row stores");
+        drop(store);
+
+        // A different master: the row still exists, and must still be found.
+        let other = ar_keys::Secret::generate();
+        let store =
+            ar_keys::CredentialStore::open_with_material(&path, &other).expect("store reopens");
+        assert!(
+            gate_row_state(&store).is_some(),
+            "a row this master cannot decrypt is still a row: no silent rotation"
+        );
+        assert!(
+            gate_row_state(&store).is_some_and(|s| s.is_err()),
+            "and it must report WHY the arming was refused"
+        );
+        assert!(
+            !gate_overwrite_allowed(&store, false),
+            "arming without --force must be refused"
+        );
+        assert!(
+            gate_overwrite_allowed(&store, true),
+            "--force remains the explicit path"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
