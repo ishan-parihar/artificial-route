@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+# scripts/harness-sync — OWNED BY THIS REPOSITORY; the router-ops skill's copy is
+# a symlink here, and ~/.local/bin is a symlink to that, so there is ONE file.
+# Syncs MCP SERVERS (not models — that is harness-models-sync) from
+# config/harness/mcp-servers.yaml into omp/opencode/jcode/codex/pi/agy.
+# dsh and hermes are OBSERVED (their drift is reported) but NOT written:
+# their two config formats are the operator's, not ours to regenerate.
+# Registry is resolved by _default_registry(): the repo this script lives
+# beside, then ~/.config/harness/mcp-servers.yaml, then $HARNESS_MCP_REGISTRY.
+# See ../references/harness-sync.md.
 """Render the canonical MCP registry into every harness's own config format.
 
 The harnesses disagree about how an MCP server is spelled:
@@ -7,6 +16,12 @@ The harnesses disagree about how an MCP server is spelled:
   opencode  ~/.config/opencode/opencode.json  {"mcp": {name: {"type": "local"|"remote", ...}}}
   jcode     ~/.claude.json                 {"mcpServers": {name: {"type": "http"|"stdio", ...}}}
   codex     ~/.codex/config.toml           [mcp_servers.name]
+
+and two more are read-only, because writing their formats is not this tool's
+call: hermes (`mcp_servers:` in ~/.hermes/config.yaml) and dsh (`serverName:` in
+the `- insert:` plugin blocks of ~/.dsh/profiles/web/cordis.patch.yml). Both
+carry this registry's servers, so a registry change that misses them is drift
+a `check` must be able to see.
 
 A server that exists in one of these and not the others is drift, and drift is
 how a harness ends up carrying a dead port or missing a tool. This tool reads
@@ -26,6 +41,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +75,8 @@ CLAUDE_JSON = Path.home() / ".claude.json"
 CODEX_TOML = Path.home() / ".codex/config.toml"
 PI_MCP = Path.home() / ".pi/agent/mcp.json"
 AGY_MCP = Path.home() / ".gemini/config/mcp_config.json"
+HERMES_CONFIG = Path.home() / ".hermes/config.yaml"
+DSH_PATCH = Path.home() / ".dsh/profiles/web/cordis.patch.yml"
 
 # A harness may legitimately carry servers this tool does not manage (an
 # OAuth-only remote, a project-scoped server). Those are left alone; the
@@ -71,6 +89,37 @@ MANAGED = {
     "pi": PI_MCP,
     "agy": AGY_MCP,
 }
+
+# harnesses whose MCP state this tool reads but never writes. Their formats
+# belong to the harness, not to the registry: rewriting them would be a second
+# owner of a file the harness itself edits. Checking them costs a parser and
+# catches the drift class; only a deliberate add/remove needs a human.
+OBSERVED = {
+    "hermes": HERMES_CONFIG,
+    "dsh": DSH_PATCH,
+}
+
+
+def hermes_servers(text: str) -> list[str]:
+    """Server names under a top-level `mcp_servers:` block, YAML-indent aware."""
+    names: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("mcp_servers:"):
+            inside = True
+            continue
+        if inside:
+            if line and not line[0].isspace():
+                break
+            hit = re.match(r"^  ([A-Za-z0-9_-]+):", line)
+            if hit:
+                names.append(hit.group(1))
+    return sorted(set(names))
+
+
+def dsh_servers(text: str) -> list[str]:
+    """Server names out of `serverName:` in dsh's `- insert:` plugin blocks."""
+    return sorted(set(re.findall(r"serverName: *['\"]?([A-Za-z0-9_-]+)", text)))
 
 
 def load_registry() -> tuple[dict, list]:
@@ -437,6 +486,10 @@ def current_state() -> dict:
     if AGY_MCP.exists():
         data = json.loads(AGY_MCP.read_text())
         state["agy"] = {"servers": sorted(data.get("mcpServers", {}))}
+    if HERMES_CONFIG.exists():
+        state["hermes"] = {"servers": hermes_servers(HERMES_CONFIG.read_text())}
+    if DSH_PATCH.exists():
+        state["dsh"] = {"servers": dsh_servers(DSH_PATCH.read_text())}
     return state
 
 
@@ -466,6 +519,12 @@ def main() -> int:
             f"harness-sync: applied {len(servers)} servers to {len(MANAGED)} harnesses"
             + (f", retired {retired}" if retired else "")
         )
+        if any(p.exists() for p in OBSERVED.values()):
+            here = ", ".join(sorted(h for h, p in OBSERVED.items() if p.exists()))
+            print(
+                f"harness-sync: {here} are read-only in this tool; edit them by hand"
+                " if a server was added or removed"
+            )
         return 0
 
     if action != "check":
@@ -483,6 +542,17 @@ def main() -> int:
             # a project-scoped server is not drift
             extra -= set(info.get("scoped", []))
             missing -= set(info.get("scoped", []))
+        if harness in OBSERVED:
+            # The registry does not govern these two, so which servers they
+            # carry is the operator's choice and is NOT drift. What the registry
+            # does own is the claim that a RETIRED server must not still be
+            # configured — that much is a statement about the server, not about
+            # the harness.
+            if gone:
+                problems.append(
+                    f"{harness}: retired but still present -> {sorted(gone)}"
+                )
+            continue
         if extra:
             problems.append(f"{harness}: not in the registry -> {sorted(extra)}")
         if missing:
