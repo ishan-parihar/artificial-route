@@ -8,11 +8,12 @@
 #
 #   ./scripts/gate-token.sh mint          # mint a non-expiring token and push it everywhere
 #   ./scripts/gate-token.sh write <jwt>   # push an existing token everywhere
-#   ./scripts/gate-token.sh verify        # check that every consumer carries the current token
+#   ./scripts/gate-token.sh verify        # every consumer AND the endpoint; exits 1 on any drift
 #   ./scripts/gate-token.sh show          # print where the token lives (not the token)
 #
 # Consumers, and how each one reads it:
 #   opencode  ~/.config/opencode/opencode.json   {file:<canonical>}  — read at request time
+#   pi        ~/.pi/agent/models.json            !cat <canonical>   — read at request time
 #   omp       ~/.omp/agent/models.yml             apiKey: <jwt>      — inline, regenerated here
 #   jcode     ~/.jcode/provider-omniroute.env     OMNIROUTE_API_KEY=<jwt> — inline, regenerated here
 #   claude    ~/.claude/settings.json             env.ANTHROPIC_AUTH_TOKEN=<jwt> — inline
@@ -45,6 +46,10 @@ OMP_MODELS="${AR_OMP_MODELS:-$HOME/.omp/agent/models.yml}"
 JCODE_ENV="${AR_JCODE_ENV:-$HOME/.config/jcode/provider-omniroute.env}"
 JCODE_ENV_LEGACY="${AR_JCODE_ENV_LEGACY:-$HOME/.jcode/provider-omniroute.env}"
 CLAUDE_SETTINGS="${AR_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
+# pi reads its key with a `!cat` reference at REQUEST time, exactly like opencode
+# reads `{file:...}`. Both rewrite the reference and never the literal, so a
+# rotation never has to find the token in three files.
+PI_MODELS="${AR_PI_MODELS:-$HOME/.pi/agent/models.json}"
 AROUTE_BIN="${AROUTE_BIN:-$HOME/.local/bin/aroute}"
 KEY_ID="${AR_GATE_KEY_ID:-racknerd-harness}"
 
@@ -52,6 +57,18 @@ die() { printf 'gate-token: %s\n' "$1" >&2; exit 1; }
 
 # Writes the token to every consumer. Idempotent, and safe to run when only
 # one consumer is out of date: each is rewritten from the token it is given.
+pi_reads_canonical() {
+  # The reference form pi understands: an apiKey that reads the canonical file
+  # at request time, rather than a copy of the token written into the config.
+  #
+  # Matched on the TEXT, not on the parsed JSON, and on the FILE NAME rather
+  # than the absolute path: pi's reference is written with `$HOME/...` and JSON
+  # string escapes (`!cat \"$HOME/.../racknerd-gate-token.jwt\"`), so neither
+  # an unescaped literal nor the expanded path would ever match. A correct
+  # config reported itself STALE for both reasons.
+  grep -q '!cat' "$1" && grep -qF "$(basename "$CANONICAL")" "$1"
+}
+
 push() {
   local token="$1"
   [ -n "$token" ] || die "empty token"
@@ -102,6 +119,38 @@ PY
     chmod 600 "$env_file"
   done
 
+  # pi's apiKey becomes a `!cat` reference to the canonical file, so a rotation
+  # is a mint and a push rather than a hunt through a fourth config.
+  #
+  # The apiKey is on the PROVIDER, not on each model — pi applies one key per
+  # provider — so the write targets `providers.<name>.apiKey` for the providers
+  # that actually point at this gateway. Rewriting it unconditionally would
+  # clobber ollama's and pgsgrove's own keys.
+  if [ -f "$PI_MODELS" ]; then
+    python3 - "$PI_MODELS" <<'PY'
+import json, sys
+path = sys.argv[1]
+ref = '!cat "$HOME/.config/ar/racknerd-gate-token.jwt"'
+gate_host = sys.argv[2] if len(sys.argv) > 2 else "aroute.ishanparihar.com"
+with open(path) as fh:
+    cfg = json.load(fh)
+changed = 0
+for name, provider in cfg.get("providers", {}).items():
+    if not isinstance(provider, dict):
+        continue
+    if gate_host not in str(provider.get("baseUrl", "")):
+        continue
+    if provider.get("apiKey") == ref:
+        continue
+    provider["apiKey"] = ref
+    changed += 1
+if changed:
+    with open(path, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+PY
+  fi
+
   if [ -f "$CLAUDE_SETTINGS" ]; then
     python3 - "$CLAUDE_SETTINGS" "$token" <<'PY'
 import json, sys
@@ -147,10 +196,19 @@ case "${1:-}" in
     printf 'gate-token: pushed the given token to every consumer\n'
     ;;
   verify)
+    # It EXITS. It used to always exit 0, which is why everything that ran it
+    # - `router-ops-doctor` section 7, `aroute upgrade`, any pre-push hook -
+    # read the one thing it could read, the exit code, and concluded "every
+    # consumer carries the current token" while every harness was 401ing.
+    #
+    # Now: 0 only when every consumer carries the token AND the endpoint
+    # accepts it. Anything else exits 1, so a caller that has been checking the
+    # exit code all along starts being right.
     [ -f "$CANONICAL" ] || die "no canonical token file at $CANONICAL"
     token="$(cat "$CANONICAL")"
     printf 'canonical : %s (%s bytes)\n' "$CANONICAL" "${#token}"
-    for f in "$OPENCODE_JSON" "$OMP_MODELS" "$JCODE_ENV" "$JCODE_ENV_LEGACY" "$CLAUDE_SETTINGS"; do
+    stale=0
+    for f in "$OPENCODE_JSON" "$PI_MODELS" "$OMP_MODELS" "$JCODE_ENV" "$JCODE_ENV_LEGACY" "$CLAUDE_SETTINGS"; do
       if [ ! -f "$f" ]; then
         # The legacy jcode path is optional: it only exists because the two
         # homes drifted. Its absence is not a failure.
@@ -161,29 +219,67 @@ case "${1:-}" in
         printf '  %-44s (absent)\n' "$f"
         continue
       fi
+      # The same out-of-scope rule push() has: a Claude settings file that
+      # declares no ANTHROPIC_BASE_URL is not pointed at this gateway, so its
+      # token is not ours to keep current. Reporting it STALE made the script
+      # cry wolf on a healthy install, which is how an exit code gets ignored.
+      if [ "$f" = "$CLAUDE_SETTINGS" ] && ! grep -q ANTHROPIC_BASE_URL "$f"; then
+        printf '  %-44s (not pointed at this gateway)\n' "$f"
+        continue
+      fi
       if grep -qF "$token" "$f"; then
         printf '  %-44s ok\n' "$f"
       elif [ "$f" = "$OPENCODE_JSON" ] && grep -qF "{file:$CANONICAL}" "$f"; then
         printf '  %-44s ok (reads the canonical file)\n' "$f"
+      elif [ "$f" = "$PI_MODELS" ] && pi_reads_canonical "$f"; then
+        printf '  %-44s ok (reads the canonical file at request time)\n' "$f"
       else
         printf '  %-44s STALE\n' "$f"
+        stale=$((stale + 1))
       fi
     done
     printf 'remote    : '
-    if curl -fsS -m 15 -H "Authorization: Bearer $token" \
-        https://aroute.ishanparihar.com/v1/models >/dev/null 2>&1; then
-      printf 'the endpoint accepts the canonical token\n'
-    else
-      printf 'the endpoint REJECTED the canonical token\n'
+    # Three answers, not two. A 000 is "no response", which is not the same
+    # fault as "this token is wrong" and must not be reported as one: a laptop
+    # on a train and a rotated master read identically to `curl`.
+    code="$(curl -s -o /dev/null -m 15 -w '%{http_code}' \
+        -H "Authorization: Bearer $token" \
+        https://aroute.ishanparihar.com/v1/models 2>/dev/null || true)"
+    case "$code" in
+      200) printf 'the endpoint accepts the canonical token\n' ;;
+      000)
+        printf 'unknown - no response (offline, or the tunnel is down)\n'
+        ;;
+      401|403)
+        printf 'REJECTED the canonical token (HTTP %s)\n' "$code"
+        printf '\n'
+        printf '  The token is current everywhere it lives, so this is the gate\n'
+        printf '  MASTER, not the file: arming a new master invalidates every\n'
+        printf '  token it ever signed. Two steps, and the first is the one that\n'
+        printf '  has to be deliberate:\n'
+        printf '\n'
+        printf '    1. aroute keys arm-gate --force   # replaces the master\n'
+        printf '    2. gate-token.sh mint             # mints and pushes\n'
+        printf '\n'
+        printf '  Until 1 runs, NO token works: minting alone cannot help, because\n'
+        printf '  a new token is signed by the same dead master.\n'
+        stale=$((stale + 1))
+        ;;
+      *) printf 'UNEXPECTED - HTTP %s (a gateway fault, not a credential one)\n' "$code" ;;
+    esac
+    if [ "$stale" -gt 0 ]; then
+      printf '%s stale: the harnesses are not all working\n' "$stale"
+      exit 1
     fi
     ;;
   show)
     printf 'canonical : %s\n' "$CANONICAL"
     printf 'opencode  : %s\n' "$OPENCODE_JSON"
+    printf 'pi        : %s\n' "$PI_MODELS"
     printf 'omp       : %s\n' "$OMP_MODELS"
     printf 'jcode     : %s\n' "$JCODE_ENV"
     printf 'jcode (legacy): %s\n' "$JCODE_ENV_LEGACY"
-  printf 'claude    : %s\n' "$CLAUDE_SETTINGS"
+    printf 'claude    : %s\n' "$CLAUDE_SETTINGS"
     printf 'key id    : %s\n' "$KEY_ID"
     ;;
   *)

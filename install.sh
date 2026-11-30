@@ -1128,6 +1128,59 @@ else
   echo "verify:    doctor -> $(printf '%s' "$DOCTOR_OUT" | head -1)"
 fi
 
+# ---------------------------------------------------------------- gate --------
+# The one check in this installer that GATES, because every other doctor row can
+# legitimately be red on a first install and this one cannot.
+#
+# A store file that exists but will not decrypt means the gate `serve` builds at
+# boot downgraded to *ungated*, and the endpoint keeps answering - anonymously,
+# to whatever hostname reaches it. That is how this host spent a week serving
+# `aroute.ishanparihar.com` to the internet while `doctor` called the gate a
+# supported loopback-only install: the row said "no store so no gate" for a host
+# that had a store it could not read (2026-11-30).
+#
+# `aroute upgrade` and this installer both run `doctor`; neither gated on it. So:
+# read the gate row out of the doctor output that was already produced, and fail
+# the install rather than leave a build that publishes an open endpoint.
+# Every doctor row is indented two spaces by the renderer, so `^gate,` matches
+# nothing: the first revision of this block parsed an empty GATE_ROW, fell into
+# the `skip|""` branch and printed "gate: not armed - loopback only" on a host
+# whose gate row had just said `fail, will not decrypt`. The anchor therefore
+# tolerates leading whitespace, and the row is cut on the FIRST comma only.
+GATE_ROW="$(printf '%s\n' "$DOCTOR_OUT" | sed -n 's/^[[:space:]]*gate,//p' | head -1 | cut -d, -f1)"
+GATE_DETAIL="$(printf '%s\n' "$DOCTOR_OUT" | sed -n 's/^[[:space:]]*gate,[^,]*,//p' | head -1 | sed 's/^/  /')"
+case "$GATE_ROW" in
+  ok)
+    echo "gate:      armed - bearer tokens required"
+    ;;
+  fail)
+    echo "" >&2
+    echo "===============================================================" >&2
+    echo " THE INSTALL STOPPED HERE: the credential gate is NOT armed" >&2
+    echo "===============================================================" >&2
+    echo "" >&2
+    echo "  $GATE_DETAIL" >&2
+    echo "" >&2
+    echo "  The proxy that is now running answers WITHOUT a token, so any" >&2
+    echo "  hostname that reaches this host (a tunnel, a public DNS name) is" >&2
+    echo "  publishing your providers to the internet. The binary is fine;" >&2
+    echo "  this is credential drift, and the fix is two commands:" >&2
+    echo "" >&2
+    echo "    1. re-arm:  $TARGET --config $CONFIG keys arm-gate --force" >&2
+    echo "    2. re-push: gate-token.sh mint" >&2
+    echo "" >&2
+    echo "  Re-arming REPLACES the master, so every token the harnesses hold" >&2
+    echo "  stops verifying - step 2 mints a new one and pushes it to every" >&2
+    echo "  consumer. Nothing to roll back: the previous binary was the same." >&2
+    exit 1
+    ;;
+  skip|"")
+    # No store at all: the supported loopback-only install. Say so, because a
+    # host that intends to be public must notice this line and arm.
+    echo "gate:      not armed - loopback only; arm with 'keys arm-gate' before any public hostname"
+    ;;
+esac
+
 # The control page rides the proxy's own listener, so its address is the
 # configured one. Read from the file rather than assumed: the sample config
 # binds 127.0.0.1:20128 but an operator may have changed either.

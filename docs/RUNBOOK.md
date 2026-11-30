@@ -52,6 +52,15 @@
   (`scripts/gate-token.sh mint`).
 
 - **Arm the gate before any public hostname.** An unarmed listener is open to the internet
+- **Before arming anything, read `doctor`.** A store that exists but **will not decrypt**
+  is the state that rotates every master silently. It happened here (2026-11-30): the VPS
+  had a `credentials.db` but **no `AR_MASTER_KEY`**, so `gate_row_exists` read the
+  undecryptable row as *absent*, `arm-gate` "created" a new one, and every token every
+  harness held stopped verifying at once. Now `aroute doctor` fails the `gate` row and
+  `aroute keys arm-gate` **refuses** without `--force` when the row will not decrypt, and
+  `install.sh` exits 1 on a failing gate row. Symptom to look for:
+  `gate,fail … the gate row will not decrypt`. The recovery is export the master the store
+  was written under; if that is gone, `--force` accepts the replacement knowingly.
   once a tunnel reaches it. `aroute keys arm-gate` needs `$AR_MASTER_KEY` in `ar.env`
   (it encrypts the credential store). Run aroute commands with
   `systemd-run --user --pipe --wait -p EnvironmentFile=$HOME/.config/ar/ar.env`, not by
