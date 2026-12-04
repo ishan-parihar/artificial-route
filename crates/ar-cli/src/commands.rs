@@ -1589,8 +1589,7 @@ fn command_catalog(a: &CommandsArgs) -> anyhow::Result<()> {
     let global: Vec<&str> = root
         .get_arguments()
         .filter(|a| a.is_global_set() && !a.is_hide_set())
-        .map(|a| a.get_long())
-        .flatten()
+        .filter_map(|a| a.get_long())
         .collect();
 
     if a.json {

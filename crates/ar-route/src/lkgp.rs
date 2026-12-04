@@ -228,6 +228,12 @@ impl PrefixPins {
     }
 }
 
+impl Default for PrefixPins {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Default for LkgpPins {
     fn default() -> Self {
         Self::new()
