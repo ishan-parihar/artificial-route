@@ -1498,14 +1498,6 @@ pub(crate) fn epoch_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Reads the upstream's accounting out of a completed body and, when a ledger
-/// is configured, writes it. Returns `None` when the body is not parseable
-/// JSON — that relay is the error path's own upstream message, which has no
-/// usage to count and no right to be recounted from.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct accounting field; a struct would only move them"
-)]
 /// The prompt-prefix length one reply's usage says was already cached.
 ///
 /// Two spellings of the same count: Anthropic's `cache_read_input_tokens` on
@@ -1529,6 +1521,14 @@ fn cached_prefix_of(usage: &serde_json::Value) -> u32 {
     anthropic.max(openai)
 }
 
+/// Reads the upstream's accounting out of a completed body and, when a ledger
+/// is configured, writes it. Returns `None` when the body is not parseable
+/// JSON — that relay is the error path's own upstream message, which has no
+/// usage to count and no right to be recounted from.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct accounting field; a struct would only move them"
+)]
 fn read_and_record(
     state: &AppState,
     key_id: Option<&str>,
