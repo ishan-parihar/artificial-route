@@ -25,7 +25,7 @@ port-reference `../OmniRoute/open-sse/*`. Never invent provider wire formats —
 * Delegate by domain: `visual-engineering` never (no UI), `ultrabrain` hard logic, `deep` research+impl, `quick` single-file typo only. Load relevant skills in `load_skills`.
 * Subagent prompts must have TASK/EXPECTED/TOOLS/MUST-DO/MUST-NOT-DO/CONTEXT. Vague <5 lines = rejected.
 * Explore/librarian always `run_in_background=true` parallel; never re-grep same scope yourself; end turn and wait for `<system-reminder>`, then `background_output`. Cancel individually, never `all=true`.
-* This repo has a genome: start with `./scripts/genome wake`, find an answer with `./scripts/genome ask "<question>"`, end the iteration with `./scripts/genome close`.
+* This repo has a genome: start with `genome wake`, find an answer with `genome ask "<question>"`, end the iteration with `genome close`.
 
 ## 5. File map
 
