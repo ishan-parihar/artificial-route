@@ -502,13 +502,24 @@ pub struct ListArgs {
 
     /// Only models this config routes — its combo targets.
     ///
-    /// The complement of the 72 KB registry dump. `--routable` does NOT mean
-    /// `status == routable`: that string requires both provider and model to be
-    /// in the compiled-in registry, and filtering on it hid every target of a
-    /// config whose providers were all custom. A target that cannot currently
-    /// route is still listed, with the status that says why.
+    /// This is the DEFAULT: the routable set is what an agent almost always
+    /// wants, and the 72 KB registry dump is the sifting cost it was paying.
+    /// `--routable` remains accepted for callers that already pass it.
+    /// `--routable` does NOT mean `status == routable`: that string requires
+    /// both provider and model to be in the compiled-in registry, and
+    /// filtering on it hid every target of a config whose providers were all
+    /// custom. A target that cannot currently route is still listed, with the
+    /// status that says why.
     #[arg(long)]
     pub routable: bool,
+
+    /// Every catalog row, not just what this config routes — the old default.
+    ///
+    /// The routable set is the default (operator ruling 2026-12-05, AR Q19):
+    /// the full registry dump is the complement an agent sifts for, so it is
+    /// now opt-in rather than opt-out.
+    #[arg(long, conflicts_with = "routable")]
+    pub all: bool,
 
     /// Only models owned by this combo.
     #[arg(long, value_name = "ID")]
@@ -1184,6 +1195,7 @@ impl ProvidersArgs {
             limit: self.limit,
             provider: self.provider.clone(),
             routable: self.routable,
+            all: false,
             combo: self.combo.clone(),
         }
     }
@@ -1356,6 +1368,7 @@ impl ComboArgs {
             limit: self.limit,
             provider: None,
             routable: false,
+            all: false,
             combo: None,
         }
     }

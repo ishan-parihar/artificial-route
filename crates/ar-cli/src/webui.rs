@@ -103,6 +103,12 @@ pub struct Ctx {
     /// proxy actually booted with, which are not always the values the file
     /// spells (a discovered context window, a reduced model deadline).
     settings: ServerSettings,
+    /// The systemd scope `/ui/api/restart` would use, when this process is
+    /// itself a unit. `Some(true)` is `--system`, `Some(false)` `--user`;
+    /// `None` — a dev-run `serve`, or any non-systemd host — means the
+    /// endpoint answers "restart by hand" rather than guessing a manager
+    /// that is not there.
+    restart_scope: Option<bool>,
 }
 
 /// The settings the panel shows that do NOT live in the yaml.
@@ -149,7 +155,15 @@ impl Ctx {
             resilience: Arc::new(Resilience::new()),
             providers: Vec::new(),
             settings: ServerSettings::default(),
+            restart_scope: None,
         }
+    }
+
+    /// Arms `/ui/api/restart` for the systemd scope `serve` was started
+    /// under. Called only when `INVOCATION_ID` says a manager spawned this
+    /// process; anything else leaves the endpoint reporting "no unit".
+    pub fn set_restart_scope(&mut self, system: bool) {
+        self.restart_scope = Some(system);
     }
 
     /// Whether the gate is armed, read from the one gate state.
@@ -320,6 +334,7 @@ pub fn mount(proxy: Router, ctx: Ctx) -> Router {
         .route("/ui/api/provider-key", post(provider_key))
         .route("/ui/api/provider-custom", post(provider_custom))
         .route("/ui/api/provider-remove", post(provider_remove))
+        .route("/ui/api/restart", post(restart_proxy))
         .route("/ui/api/keys/mint", post(mint_key))
         .with_state(Arc::clone(&ctx));
     // One guard for the whole panel, and it is NOT the proxy's `loopback_only`.
@@ -1931,7 +1946,92 @@ async fn provider_remove(
             "check permissions on the config directory",
         );
     }
-    Json(json!({ "ok": true, "pending_restart": true })).into_response()
+    // The env-file half of the same `orphaned` set, exactly as the CLI's
+    // `providers remove` does it (AR Q20): the panel's three-part write had
+    // no removal counterpart either, which is why the ask covered both.
+    // A prune failure is reported, not fatal — the config write already
+    // landed, and the stale env line is the smaller harm.
+    let mut env_note = String::new();
+    match commands::prune_orphaned_env_keys(&ctx.env, &doc, &next) {
+        Ok(0) => {}
+        Ok(n) => env_note = format!(", dropped {n} orphaned AR_KEY_* line(s)"),
+        Err(e) => env_note = format!(", env prune failed: {e:#}"),
+    }
+    Json(json!({ "ok": true, "pending_restart": true, "note": format!("removed {id}{env_note}") }))
+        .into_response()
+}
+
+/// `POST /ui/api/restart` — restarts the unit this panel is mounted in.
+///
+/// AR Q9 (operator ruling 2026-12-05): the panel's writes all end in
+/// `pending_restart`, and the restart itself was a command the operator had
+/// to run by hand. This endpoint is that command, reachable from the panel.
+///
+/// Two deliberate shapes:
+///
+/// * **Deferred, and outside the cgroup.** The response is written before
+///   the restart fires — the panel is served by the same process the unit
+///   restart kills, so an in-band restart would drop the reply it is
+///   answering. And the restart cannot be a child of this process at all:
+///   systemd's default `KillMode=control-group` kills every process in the
+///   unit's cgroup, helper included, before its `sleep` ends. The schedule
+///   therefore goes to `systemd-run --on-active`, which asks the *manager*
+///   to run `systemctl restart` two seconds from now as a transient unit —
+///   outside this unit's cgroup, owned by the manager, and already proven
+///   by `aroute sync`'s own restart path.
+/// * **Scoped to what exists.** `restart_scope` is set only when `serve`
+///   detected `INVOCATION_ID` — a process systemd spawned. A dev-run
+///   `aroute serve` has no unit to restart, and the endpoint says so with
+///   the manual command rather than shelling out to a manager that would
+///   fail silently after the response already claimed success.
+async fn restart_proxy(State(ctx): State<Arc<Ctx>>) -> Response {
+    if let Some(refusal) = refuse_if_broken(&ctx) {
+        return refusal;
+    }
+    let Some(system) = ctx.restart_scope else {
+        return Json(json!({
+            "ok": false,
+            "restarting": false,
+            "error": "this proxy is not running under systemd, so there is no unit to restart",
+            "help": "apply the pending change with `aroute service restart proxy`, or restart the process that owns it",
+        }))
+        .into_response();
+    };
+    let scope = if system { "--system" } else { "--user" };
+    // The same unit name `aroute service restart proxy` uses — one answer to
+    // "which unit is the proxy", not a second spelling that could drift.
+    // `--on-active` is the deferral; `--timer-property=AccuracySec=1s` keeps
+    // the default 1-minute accuracy from turning "2 seconds" into "up to a
+    // minute".
+    let mut cmd = std::process::Command::new("systemd-run");
+    cmd.args([
+        if system { "--system" } else { "--user" },
+        "--on-active=2",
+        "--timer-property=AccuracySec=1s",
+        "--quiet",
+        "--collect",
+        "systemctl",
+        scope,
+        "restart",
+        "aroute.service",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(_) => Json(json!({
+            "ok": true,
+            "restarting": true,
+            "unit": "aroute.service",
+            "scope": if system { "system" } else { "user" },
+            "note": "the proxy restarts in ~2s; the panel is unreachable until it is back",
+        }))
+        .into_response(),
+        Err(e) => bad_request(
+            format!("cannot schedule the restart: {e}"),
+            "restart by hand with `aroute service restart proxy`",
+        ),
+    }
 }
 
 #[cfg(test)]

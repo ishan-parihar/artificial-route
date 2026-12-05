@@ -115,7 +115,9 @@ fn renders_models_list_shape() {
     // the full output is >1500 rows and a golden of it would churn on every
     // upstream model addition while pinning nothing. The column header is the
     // contract; the count line proves the catalog is loaded rather than empty.
-    let out = ar(&["models"]);
+    // `--all` because the routable set is the default (AR Q19): the full
+    // catalog is opt-in, and this test's intent is "the catalog is loaded".
+    let out = ar(&["models", "--all"]);
     let text = stdout(&out);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     // The `[N]` is the row count, so the header is matched in two parts; the
@@ -1138,6 +1140,23 @@ fn models_routable_keeps_targets_whose_status_is_not_routable() {
 }
 
 #[test]
+fn models_defaults_to_routable_and_all_opts_back_out() {
+    // Operator ruling 2026-12-05 (AR Q19): the routable set is the default —
+    // the 72 KB registry dump was the sifting cost every agent paid. `--all`
+    // restores the old behaviour.
+    let bare = stdout(&ar(&["models"]));
+    let flagged = stdout(&ar(&["models", "--routable"]));
+    assert_eq!(bare, flagged, "bare `models` is the routable set");
+    assert_eq!(first_row_count(&bare), 3, "fixture routes 3 targets");
+
+    let all = stdout(&ar(&["models", "--all"]));
+    assert!(
+        first_row_count(&all) > first_row_count(&bare),
+        "--all returns the full catalog: {all}"
+    );
+}
+
+#[test]
 fn models_limit_pages_and_total_names_the_unpaged_count() {
     // `count: N of TOTAL` was literally `N of N` before G3, so the field an
     // agent branches on said nothing. The contract: TOTAL is the count BEFORE
@@ -2039,6 +2058,70 @@ fn providers_remove_should_drop_the_keys_row_only_it_held() {
     assert!(
         !after.contains("custom_providers:"),
         "a writer must not invent a section the operator did not have: {after}"
+    );
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn providers_remove_should_drop_the_env_vars_only_it_referenced() {
+    // AR Q20 (operator ruling 2026-12-05): `providers remove` drops the
+    // orphaned `AR_KEY_*` lines in `ar.env`, the env-file half of the same
+    // `orphaned` set the `keys:` splice already computes. Shared and
+    // dashboard-managed vars survive.
+    let out = empty_dir("providers-remove-env");
+    std::fs::write(
+        out.join("config.yaml"),
+        concat!(
+            "keys:\n",
+            "  openai-key: $AR_KEY_OPENAI\n",
+            "  anthropic-key: $AR_KEY_ANTHROPIC\n",
+            "\n",
+            "providers:\n",
+            "  - id: openai\n",
+            "    key: openai-key\n",
+            "  - id: anthropic\n",
+            "    key: anthropic-key\n",
+        ),
+    )
+    .expect("the config fixture writes");
+    std::fs::write(
+        out.join("ar.env"),
+        concat!(
+            "AR_KEY_OPENAI=sk-aaa\n",
+            "AR_KEY_ANTHROPIC=sk-bbb\n",
+            "AR_KEY_DASHBOARD_ONLY=sk-ccc\n",
+            "# a comment the prune must keep\n",
+            "OTHER=1\n",
+        ),
+    )
+    .expect("the env fixture writes");
+
+    let res = ar_in(&out, &["providers", "remove", "openai"]);
+    assert_eq!(
+        code(&res),
+        0,
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&res.stdout),
+        stderr(&res)
+    );
+
+    let env = std::fs::read_to_string(out.join("ar.env")).expect("readable");
+    assert!(
+        !env.contains("AR_KEY_OPENAI="),
+        "the removed provider's var must be dropped: {env}"
+    );
+    assert!(
+        env.contains("AR_KEY_ANTHROPIC=sk-bbb\n"),
+        "a surviving provider's var must stay: {env}"
+    );
+    assert!(
+        env.contains("AR_KEY_DASHBOARD_ONLY=sk-ccc\n"),
+        "a var the config never named is not this edit's to drop: {env}"
+    );
+    assert!(
+        env.contains("# a comment the prune must keep\n") && env.contains("OTHER=1\n"),
+        "comments and non-key lines survive: {env}"
     );
 
     let _ = std::fs::remove_dir_all(&out);

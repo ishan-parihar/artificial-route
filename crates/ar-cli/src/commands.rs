@@ -1695,7 +1695,9 @@ fn models(cli: &Cli, args: &ListArgs) -> anyhow::Result<()> {
         });
     }
     // `--routable` keeps only what this config actually routes — a combo
-    // target.
+    // target. It is the DEFAULT (operator ruling 2026-12-05, AR Q19): the
+    // routable set is what an agent almost always wants, and `--all` opts
+    // back into the full registry dump.
     //
     // NOT `status == "routable"`. That string means "provider AND model are
     // both in the registry", which silently drops the rows an agent most needs:
@@ -1711,7 +1713,7 @@ fn models(cli: &Cli, args: &ListArgs) -> anyhow::Result<()> {
     // The complement is what an agent usually wants and what the 72 KB default
     // makes it sift for, so the name is `--routable` and the filter is the
     // route set, not a status judgement.
-    if args.routable {
+    if args.routable || !args.all {
         rows.retain(|r| r.get(3).is_some_and(|owned| owned != "-"));
     }
     let total = rows.len();
@@ -4121,10 +4123,79 @@ fn providers_remove(cli: &Cli, args: &crate::cli::RemoveProviderArgs) -> anyhow:
     }
     write_file(&cli.config, &next)?;
     println!("providers: removed {id}");
+    // The env-file half of the same `orphaned` set `splice_remove_provider`
+    // computed for `keys:` (AR Q20, operator ruling 2026-12-05): a removed
+    // provider's `$AR_KEY_*` lines must not linger in `ar.env`. The config is
+    // already written, so a prune failure is a note, not a failed command.
+    let env = env_path(&cli.config);
+    match prune_orphaned_env_keys(&env, &doc, &next) {
+        Ok(0) => {}
+        Ok(n) => println!(
+            "env: dropped {n} orphaned AR_KEY_* line(s) from {}",
+            env.display()
+        ),
+        Err(e) => eprintln!("note: {e:#}"),
+    }
     println!(
         "note: the running proxy reads its config at boot only — apply with `aroute service restart proxy`"
     );
     Ok(())
+}
+
+/// Drops `AR_KEY_*` lines from `ar.env` that `before` referenced and `after`
+/// no longer does.
+///
+/// This is the env-file half of `splice_remove_provider`'s `orphaned` set:
+/// the same "no dangling reference" rule, applied to the file the vars live
+/// in. A var survives when any surviving `$AR_KEY_*` ref still names it —
+/// shared credentials are untouched by construction. Vars the dashboard
+/// manages but the config never named are untouched too, because they were
+/// never in `before`'s ref set: this prunes what THIS edit orphaned, it is
+/// not a garbage collection of the whole file.
+pub(crate) fn prune_orphaned_env_keys(
+    env_path: &std::path::Path,
+    before: &str,
+    after: &str,
+) -> anyhow::Result<usize> {
+    if !env_path.is_file() {
+        return Ok(0);
+    }
+    let orphaned: BTreeSet<String> = ar_key_refs(before)
+        .difference(&ar_key_refs(after))
+        .cloned()
+        .collect();
+    if orphaned.is_empty() {
+        return Ok(0);
+    }
+    let body = std::fs::read_to_string(env_path).map_err(|e| {
+        fail(
+            format!("cannot read {}: {e}", env_path.display()),
+            "fix the file, or remove the stale AR_KEY_* lines by hand",
+        )
+    })?;
+    let mut dropped = 0;
+    let kept: Vec<&str> = body
+        .lines()
+        .filter(|line| {
+            let orphan = line
+                .split_once('=')
+                .is_some_and(|(k, _)| orphaned.contains(k.trim()));
+            if orphan {
+                dropped += 1;
+            }
+            !orphan
+        })
+        .collect();
+    if dropped == 0 {
+        return Ok(0);
+    }
+    write_private(env_path, &(kept.join("\n") + "\n")).map_err(|e| {
+        fail(
+            format!("cannot write {}: {e}", env_path.display()),
+            "fix the file, or remove the stale AR_KEY_* lines by hand",
+        )
+    })?;
+    Ok(dropped)
 }
 
 /// `ar.env` beside the config — the convention `aroute sync` follows and the
