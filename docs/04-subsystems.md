@@ -1,3 +1,8 @@
+---
+verified: "b7d969fb7e98ab475494217014656fd66f94b9fe"
+covers: "crates/**"
+---
+
 # 04 — Subsystems (hardened specs)
 
 ## compress (`ar-compress`)
