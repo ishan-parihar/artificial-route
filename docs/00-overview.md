@@ -1,3 +1,8 @@
+---
+verified: "b7d969fb7e98ab475494217014656fd66f94b9fe"
+covers: "crates/**"
+---
+
 # Artificial Route — Overview
 
 > Minimal-RAM Rust port of OmniRoute proxy core. CLI + file config only. No web UI.

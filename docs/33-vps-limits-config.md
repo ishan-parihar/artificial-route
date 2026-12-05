@@ -1,3 +1,8 @@
+---
+verified: "b7d969fb7e98ab475494217014656fd66f94b9fe"
+covers: "config/**,config.yaml"
+---
+
 # The VPS config change, and why each number is that number
 
 **Status: deployed and verified, 2026-10-20.** Owner: this doc, for the

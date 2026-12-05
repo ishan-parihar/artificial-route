@@ -1,3 +1,8 @@
+---
+verified: "b7d969fb7e98ab475494217014656fd66f94b9fe"
+covers: "crates/**,dashboard/**"
+---
+
 # 06 — AXI CLI gates + MCP catalog (normative)
 
 Twelve tools today: the original eight plus four browser-login tools. The count
