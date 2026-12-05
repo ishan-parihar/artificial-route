@@ -273,6 +273,15 @@ pub async fn serve(cli: &Cli, args: &ServeArgs) -> anyhow::Result<()> {
         built.ledger.clone(),
         commands::credential_store(cli),
     );
+    // AR Q9 (ruled 2026-12-05): the panel's restart endpoint exists only when
+    // this process is itself a systemd unit — `INVOCATION_ID` is the marker
+    // the manager sets, and `cli.system` is the scope `aroute service` was
+    // told to use. A dev-run `serve` gets `None`, and `/ui/api/restart`
+    // answers with the manual command instead of a manager call that would
+    // fail after claiming success.
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        ui_ctx.set_restart_scope(cli.system);
+    }
 
     // The panel's own gate, resolved by *decrypting* the gate row rather than
     // by finding its name. A row that will not decrypt under the current
