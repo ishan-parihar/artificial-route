@@ -542,6 +542,14 @@ pub struct ServerConfig {
     /// time-to-first-byte limit, where the window is that limit minus a margin.
     /// See [`DEFERRED_HEADERS_VAR`] for what the window does and does not give up.
     pub deferred_headers: Option<Duration>,
+    /// Retry / fallback / stream-healing machinery for the attempt loop.
+    ///
+    /// Defaults to [`ar_route::AttemptResilience::full`] — intra-retry on a
+    /// short-hint 429, cooldown-aware waits, and set-retry rounds — the three
+    /// mechanisms the P0 port dropped that free-tier throttling needs. Set to
+    /// [`ar_route::AttemptResilience::legacy`] to restore the single-sweep
+    /// behaviour.
+    pub resilience: ar_route::AttemptResilience,
 }
 
 impl ServerConfig {
@@ -568,6 +576,7 @@ impl ServerConfig {
             visibility: ModelVisibility::default(),
             provider_settings: BTreeMap::new(),
             deferred_headers: None,
+            resilience: ar_route::AttemptResilience::full(),
         }
     }
 
@@ -879,6 +888,7 @@ impl ServerConfig {
             visibility: cfg.visibility.clone(),
             provider_settings: cfg.provider_settings.clone(),
             deferred_headers: None,
+            resilience: ar_route::AttemptResilience::full(),
         }
         .with_http_master_key_from_env()
         .with_auth_mode_from_env()

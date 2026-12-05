@@ -36,6 +36,96 @@ use crate::simulate::ChainTarget;
 /// spends its whole 120s budget being failed over.
 pub const MAX_ATTEMPTS: usize = 3;
 
+/// Upper bound (ms) on a 429 `Retry-After` hint for which an intra-request
+/// retry against the *same* target still makes sense.
+///
+/// Ported from OmniRoute `executors/rateLimitIntraRetry.ts`
+/// (`INTRA_RETRY_MAX_HINT_MS`). A free-tier provider that says "retry in 2s"
+/// clears inside one short sleep; one that says "retry in 37s" does not, and
+/// retrying the same account just burns another round trip before the chain
+/// rotates. Above this bound the hint is handed back to the caller (cooldown
+/// wait / client 429) instead.
+pub const INTRA_RETRY_MAX_HINT: Duration = Duration::from_millis(4_000);
+
+/// Default number of whole-chain set-retry rounds after every target failed.
+///
+/// Ported from OmniRoute `comboAttemptLoop.ts` (`maxSetRetries`). Zero keeps
+/// the pre-existing single-sweep behaviour; a free model that throttles every
+/// member once is re-walked after [`DEFAULT_SET_RETRY_DELAY`] rather than
+/// surfacing a 429 the client cannot use.
+pub const DEFAULT_MAX_SET_RETRIES: usize = 1;
+
+/// Default delay between set-retry rounds.
+pub const DEFAULT_SET_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// Upper bound on the cooldown-aware wait the loop will sleep before giving up
+/// and returning the throttle to the client.
+///
+/// Ported from OmniRoute `comboCooldownRetry.ts` (`comboCooldownWait` budget).
+/// A short transient lock (a few seconds) is waited out; a lock longer than
+/// this is the client's to honour via `Retry-After`.
+pub const DEFAULT_COOLDOWN_WAIT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Upper bound on a request body the hedger will duplicate (OmniRoute
+/// `HEDGE_MAX_BODY_BYTES`). A larger body sits in the native TLS send buffer
+/// until the network drains it, so a second copy would stall both.
+pub const HEDGE_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Per-request resilience knobs, resolved by the caller (the server) from
+/// config. All-zero / `None` keeps the historical single-sweep behaviour, so
+/// every existing caller routes exactly as it did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttemptResilience {
+    /// Whole-chain set-retry rounds after every target failed (`0` = off).
+    pub max_set_retries: usize,
+    /// Delay between set-retry rounds.
+    pub set_retry_delay: Duration,
+    /// Whether to retry the *same* target on a short-hint 429 (intra-retry).
+    pub intra_retry: bool,
+    /// Upper bound on a 429 hint the intra-retry will honour.
+    pub intra_retry_max_hint: Duration,
+    /// Whether to sleep out a short transient cooldown instead of returning a
+    /// 429 the client cannot use.
+    pub cooldown_wait: bool,
+    /// Upper bound on the cooldown-aware wait.
+    pub cooldown_wait_budget: Duration,
+    /// First-output watchdog budget for a streamed attempt (OmniRoute
+    /// `firstOutputStream.ts` / `targetTimeoutRunner.ts`). A 2xx stream that
+    /// produces no byte within this window is failed over. `Duration::ZERO`
+    /// keeps the built-in [`FIRST_BYTE_WINDOW`].
+    pub first_byte_window: Duration,
+    /// Speculatively re-dispatch a small body to the next target after this
+    /// delay (OmniRoute `comboAttemptLoop.ts` hedging). `Duration::ZERO` = off.
+    pub hedge_delay: Duration,
+    /// Bodies larger than this are never hedged (a second copy would sit in the
+    /// TLS send buffer). `0` disables the size cap.
+    pub hedge_max_body: usize,
+}
+
+impl AttemptResilience {
+    /// The historical behaviour: one sweep, no intra-retry, no set-retries.
+    #[must_use]
+    pub fn legacy() -> Self {
+        Self::default()
+    }
+
+    /// The full set of resilience machinery, at its ported defaults.
+    #[must_use]
+    pub fn full() -> Self {
+        Self {
+            max_set_retries: DEFAULT_MAX_SET_RETRIES,
+            set_retry_delay: DEFAULT_SET_RETRY_DELAY,
+            intra_retry: true,
+            intra_retry_max_hint: INTRA_RETRY_MAX_HINT,
+            cooldown_wait: true,
+            cooldown_wait_budget: DEFAULT_COOLDOWN_WAIT_BUDGET,
+            first_byte_window: FIRST_BYTE_WINDOW,
+            hedge_delay: Duration::ZERO,
+            hedge_max_body: HEDGE_MAX_BODY_BYTES,
+        }
+    }
+}
+
 /// How a request finished, from the router's point of view.
 #[derive(Debug)]
 pub enum AttemptOutcome {
@@ -1032,6 +1122,105 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
     pins: Option<&crate::lkgp::LkgpPins>,
     max_attempts: usize,
 ) -> Result<AttemptOutcome, RouteError> {
+    attempt_loop_full(canonical, fallback_chain, exec, resilience, pins, max_attempts, None).await
+}
+
+/// [`attempt_loop_capped_with_pins`] with explicit resilience machinery.
+///
+/// `resilience_cfg` of [`None`] keeps the historical single-sweep behaviour;
+/// the server passes [`AttemptResilience::full`] (or a config-derived value) to
+/// enable intra-retry, cooldown-aware waits, and set-retry rounds — the three
+/// mechanisms the P0 port dropped and free-tier throttling needs.
+pub async fn attempt_loop_full<E: Executor + ?Sized>(
+    canonical: &CanonicalRequest,
+    fallback_chain: &[ChainTarget],
+    exec: &E,
+    resilience: &Resilience,
+    pins: Option<&crate::lkgp::LkgpPins>,
+    max_attempts: usize,
+    resilience_cfg: Option<AttemptResilience>,
+) -> Result<AttemptOutcome, RouteError> {
+    let cfg = resilience_cfg.unwrap_or_default();
+    if fallback_chain.is_empty() {
+        return Ok(AttemptOutcome::Abort(AbortReport {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            reason: "empty fallback chain".to_owned(),
+            tried: 0,
+            last_provider: None,
+            diagnostic: None,
+        }));
+    }
+
+    // Set-retry rounds (OmniRoute `comboAttemptLoop.ts` setTry loop). Each
+    // round is one full sweep of the chain; a round that produces a non-retry
+    // outcome (success, failover, abort) is final. A *short* all-throttled
+    // round — one whose advertised window fits inside the cooldown-wait budget
+    // — is slept out and replayed, the same condition OmniRoute's
+    // `comboCooldownWait` uses. A *long* window (a 429 with `Retry-After: 30`)
+    // is the client's to honour and is returned immediately: replaying it would
+    // only re-walk an already-cooling chain and could downgrade the honest 429
+    // to a 502 when the siblings are skipped as cooling.
+    let max_rounds = cfg.max_set_retries.saturating_add(1);
+    let mut round = 0usize;
+    loop {
+        round += 1;
+        let outcome = attempt_sweep(
+            canonical,
+            fallback_chain,
+            exec,
+            resilience,
+            pins,
+            max_attempts,
+            cfg,
+        )
+        .await?;
+
+        // Only a *short* transient throttle (not a quota lockout, window within
+        // the cooldown-wait budget) is replayable, and only while rounds and the
+        // request deadline have room for the wait plus another sweep. Any other
+        // outcome — success, failover, abort, a quota lockout, or a long window
+        // the client must honour — is final and returned as-is. Because a
+        // replay only ever follows a short-window 429, a long Retry-After (30)
+        // is never re-walked into a 502, and the honest 429 reaches the client.
+        let replayable = matches!(&outcome, AttemptOutcome::Retry { quota: false, after, .. } if *after <= cfg.cooldown_wait_budget);
+        if !cfg.cooldown_wait || !replayable || round >= max_rounds {
+            return Ok(outcome);
+        }
+        let wait = match &outcome {
+            AttemptOutcome::Retry { after, .. } => (*after).min(cfg.cooldown_wait_budget),
+            _ => unreachable!("replayable implies Retry"),
+        };
+        if let Some(deadline) = canonical.deadline {
+            let need = wait + DEFAULT_SET_RETRY_DELAY;
+            if deadline.remaining().is_none_or(|left| left <= need) {
+                return Ok(outcome);
+            }
+        }
+        tracing::info!(
+            round,
+            max_rounds,
+            wait_ms = wait.as_millis() as u64,
+            "all targets throttled with a short window; waiting then retrying set"
+        );
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// One full sweep of the fallback chain — the historical `attempt_loop` body.
+///
+/// Renamed from the old public `attempt_loop_capped_with_pins` so the
+/// set-retry orchestrator ([`attempt_loop_full`]) can replay it. Behaviour is
+/// unchanged apart from the intra-retry and cooldown-wait additions inside the
+/// per-target dispatch, both gated on [`AttemptResilience`].
+async fn attempt_sweep<E: Executor + ?Sized>(
+    canonical: &CanonicalRequest,
+    fallback_chain: &[ChainTarget],
+    exec: &E,
+    resilience: &Resilience,
+    pins: Option<&crate::lkgp::LkgpPins>,
+    max_attempts: usize,
+    cfg: AttemptResilience,
+) -> Result<AttemptOutcome, RouteError> {
     if fallback_chain.is_empty() {
         return Ok(AttemptOutcome::Abort(AbortReport {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -1178,7 +1367,67 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
         // of a request that finished.
         let load_key = crate::contract::Candidate::new(provider.clone(), model);
         crate::strategy::TargetLoads::global().acquire(&load_key);
-        let verdict = match exec.call(provider, &attempt).await {
+        // Hedging (OmniRoute `comboAttemptLoop.ts`): for a small body with a
+        // healthy sibling behind it, race a speculative second dispatch after
+        // `hedge_delay` so a slow free-tier provider is beaten by its sibling.
+        // Whichever settles first wins; the loser's future is dropped (its
+        // socket closes), and only the winner is classified below. Off by
+        // default (`hedge_delay == 0`), and never for a large body or the last
+        // target (nothing to hedge against).
+        let hedge_target = if !cfg.hedge_delay.is_zero()
+            && (cfg.hedge_max_body == 0 || canonical.body.len() <= cfg.hedge_max_body)
+            && index + 1 < fallback_chain.len()
+        {
+            fallback_chain.get(index + 1)
+        } else {
+            None
+        };
+        // Intra-retry (OmniRoute `rateLimitIntraRetry.ts`): a 429 whose
+        // `Retry-After` fits inside `intra_retry_max_hint` clears with one short
+        // sleep against the *same* target, cheaper than rotating the chain and
+        // back. A longer hint, or a non-429, returns immediately so the chain
+        // moves on. Bounded to a single extra call so a flapping target cannot
+        // spin the request.
+        let mut call = if let Some(hedge) = hedge_target {
+            let hedge_provider = hedge.provider.clone();
+            let hedge_model = hedge.model.clone();
+            let hedge_attempt = canonical
+                .clone()
+                .with_model(hedge_model.as_ref())
+                .with_deadline(canonical.deadline.map(|d| d.split_for(remaining_targets)));
+            let primary = exec.call(provider, &attempt);
+            let speculative = async move {
+                tokio::time::sleep(cfg.hedge_delay).await;
+                exec.call(&hedge_provider, &hedge_attempt).await
+            };
+            tokio::select! {
+                biased;
+                res = primary => res,
+                res = speculative => {
+                    tracing::debug!(provider = %provider, model, "hedge won; using speculative response");
+                    res
+                }
+            }
+        } else {
+            exec.call(provider, &attempt).await
+        };
+        if cfg.intra_retry
+            && let Ok(ref resp) = call
+            && resp.status.as_u16() == RATE_LIMITED
+            && let Some(hint) = resp.retry_after
+            && hint <= cfg.intra_retry_max_hint
+            && canonical.deadline.is_none_or(|d| d.remaining().is_some_and(|l| l > hint))
+        {
+            tracing::debug!(
+                provider = %provider,
+                model,
+                hint_ms = hint.as_millis() as u64,
+                "429 with short retry hint; intra-retrying same target"
+            );
+            tokio::time::sleep(hint).await;
+            call = exec.call(provider, &attempt).await;
+        }
+        let verdict = match call {
             Ok(mut upstream) => {
                 // A non-streaming attempt's body is drainable here and nowhere
                 // earlier: the executor relays the success payload as a chunk
@@ -1239,8 +1488,15 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
                 // stream closes having delivered nothing (AR-8).
                 if canonical.stream
                     && matches!(step, Step::Success)
-                    && let StreamGate::Empty =
-                        gate_first_byte(&mut upstream, FIRST_BYTE_WINDOW).await
+                    && let StreamGate::Empty = gate_first_byte(
+                        &mut upstream,
+                        if cfg.first_byte_window.is_zero() {
+                            FIRST_BYTE_WINDOW
+                        } else {
+                            cfg.first_byte_window
+                        },
+                    )
+                    .await
                 {
                     tracing::warn!(
                         provider = %provider,
@@ -1703,9 +1959,9 @@ mod tests {
 
     use super::attempt_loop_capped;
     use super::{
-        AttemptDiagnostic, Fault, MAX_ATTEMPTS, Step, Terminal, attempt_loop,
-        attempt_loop_with_pins, classify_400, classify_fault, classify_status_detailed,
-        error_status_in_body, is_degenerate_text,
+        AttemptDiagnostic, AttemptResilience, Fault, MAX_ATTEMPTS, Step, Terminal,
+        attempt_loop, attempt_loop_with_pins, classify_400, classify_fault,
+        classify_status_detailed, error_status_in_body, is_degenerate_text,
     };
     use crate::AttemptOutcome;
     use crate::contract::{CanonicalRequest, ExecError, Executor, ProviderId, Strng, Upstream};
@@ -1719,6 +1975,24 @@ mod tests {
     /// internally, so the wall clock would decide whether they pass — they
     /// failed every night between 23:00 and 00:00 UTC.
     const NOON: u64 = 12 * 60 * 60;
+
+    #[test]
+    fn legacy_resilience_is_single_sweep_and_full_enables_the_machinery() {
+        // Legacy must stay inert so every pre-existing caller routes unchanged.
+        let legacy = AttemptResilience::legacy();
+        assert_eq!(legacy.max_set_retries, 0);
+        assert!(!legacy.intra_retry);
+        assert!(!legacy.cooldown_wait);
+        assert!(legacy.hedge_delay.is_zero());
+
+        // Full turns on the three dropped mechanisms free-tier throttling needs.
+        let full = AttemptResilience::full();
+        assert!(full.max_set_retries >= 1);
+        assert!(full.intra_retry);
+        assert!(full.cooldown_wait);
+        assert!(full.intra_retry_max_hint > Duration::from_secs(0));
+        assert!(full.cooldown_wait_budget > Duration::from_secs(0));
+    }
 
     /// A cloneable verdict description; `Upstream` is not `Clone` because it
     /// owns a boxed stream, so the script stores this instead and builds a

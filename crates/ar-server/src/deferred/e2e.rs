@@ -109,6 +109,19 @@ impl ArExec for SlowSuccessExec {
 
 /// A server whose single provider is answered by `exec`.
 fn server_with(exec: Arc<dyn ArExec>, window: Option<Duration>) -> axum::Router {
+    server_with_resilience(exec, window, ar_route::AttemptResilience::full())
+}
+
+/// The same server, pinned to legacy (single-sweep) resilience.
+fn server_with_legacy(exec: Arc<dyn ArExec>, window: Option<Duration>) -> axum::Router {
+    server_with_resilience(exec, window, ar_route::AttemptResilience::legacy())
+}
+
+fn server_with_resilience(
+    exec: Arc<dyn ArExec>,
+    window: Option<Duration>,
+    resilience: ar_route::AttemptResilience,
+) -> axum::Router {
     use crate::config::{ComboTarget, RouteCombo, ServerConfig};
     use crate::exec::ProviderConfig;
 
@@ -125,6 +138,7 @@ fn server_with(exec: Arc<dyn ArExec>, window: Option<Duration>) -> axum::Router 
         vec![ComboTarget::new(ProviderId::new("p"), "m")],
     )];
     config.deferred_headers = window;
+    config.resilience = resilience;
 
     let state = crate::app::Components {
         config,
@@ -185,7 +199,11 @@ async fn a_fast_failure_keeps_its_real_status_even_with_the_window_armed() {
         delay: Duration::from_millis(5),
         status: StatusCode::TOO_MANY_REQUESTS,
     });
-    let app = server_with(exec, Some(WINDOW));
+    // Legacy resilience: this test isolates the *window* mechanism's guarantee
+    // that a fast failure keeps its real status. With the full resilience
+    // default a lone 429 is now healed (intra-retry / cooldown-wait / set
+    // retry), which is the intended new behaviour and a different concern.
+    let app = server_with_legacy(exec, Some(WINDOW));
     let response = drive(&app, chat()).await;
     assert_eq!(
         response.status(),
