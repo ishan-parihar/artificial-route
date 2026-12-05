@@ -541,13 +541,14 @@ impl ArExec {
         // The OpenAI arm is the historical path, kept whole: same bytes, same
         // `rewrite_model` behaviour, no parse through `CanonicalChat`.
         if wire == OutboundWire::Openai {
-            // The canonical body spells the reasoning effort `reasoning_effort`
-            // so it survives the read-back into a `CanonicalChat`. An OpenAI
-            // provider reads `reasoning: {"effort": …}`, so the name is
-            // rewritten here, on the way to the wire. Without it the effort
-            // would reach the provider under a name it does not know, and the
-            // model would answer as if it had been asked for less thinking.
-            let canonical = rename_reasoning_effort(canonical);
+            // Chat Completions spells the reasoning effort `reasoning_effort`;
+            // `reasoning: {"effort": …}` is the Responses envelope, which
+            // strict OpenAI-compatible upstreams reject outright (nvidia
+            // answers 400 `Unsupported parameter(s): 'reasoning'`). A client
+            // that sends the envelope — Codex does, `summary` and all — gets
+            // its effort folded onto the field this wire actually reads, so
+            // the upstream never sees the spelling it would refuse.
+            let canonical = fold_reasoning_envelope(canonical);
             // The capability row is resolved once so the body render and the
             // usage injection read the same target's declaration: an operator
             // who omits `stream_options` for this model means it for both, and
@@ -784,31 +785,61 @@ impl<'a> Dispatch<'a> {
     }
 }
 
-/// Renames the canonical `reasoning_effort` field to the OpenAI wire's own
-/// `reasoning` spelling.
+/// Folds the Responses-dialect `reasoning` object into the chat-completions
+/// `reasoning_effort` field, and drops the envelope members this wire does
+/// not read.
 ///
-/// The canonical body is what `ar-server` hands this crate, and it spells the
-/// effort `reasoning_effort` so that reading it back into a
-/// [`CanonicalChat`] keeps it. An OpenAI provider reads
-/// `reasoning: {"effort": …}`, so the name has to change on the way out.
+/// Chat Completions has one reasoning knob: a top-level `reasoning_effort`
+/// string — OpenAI's own spelling, and what the reference sends on this wire
+/// (`foldReasoningForOpenAIChat`). `reasoning: {"effort": …}` is the Responses
+/// envelope; strict OpenAI-compatible upstreams reject the parameter itself
+/// (nvidia: 400 `Unsupported parameter(s): 'reasoning'`; one nvidia model
+/// answers a bogus 422), so a client that still sends it — Codex does, with
+/// `summary` beside `effort` — would fail every target that does not grok the
+/// envelope.
 ///
-/// A body with no such field, or one that is not a JSON object, is returned
-/// unchanged: there is nothing to rename, and a body this cannot parse is
-/// the caller's to fix, not this function's to invent.
-fn rename_reasoning_effort(body: &[u8]) -> Cow<'_, [u8]> {
+/// The fold keeps an explicit `reasoning_effort` ahead of `reasoning.effort`,
+/// the precedence the reference's effort readers use. `effort` and `summary`
+/// leave the envelope (`summary` asks for a reasoning trace the reply path
+/// does not render); any other member stays, because it is a provider
+/// extension a compatible upstream may honour — and a strict one that rejects
+/// the surviving object is caught by the attempt loop's field-downgrade
+/// retry, which strips `reasoning` and re-asks once.
+///
+/// A body that is not a JSON object, or carries no `reasoning` object, is
+/// returned unchanged: there is nothing to fold, and a body this cannot parse
+/// is the caller's to fix, not this function's to invent.
+fn fold_reasoning_envelope(body: &[u8]) -> Cow<'_, [u8]> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Cow::Borrowed(body);
     };
     let Some(object) = value.as_object_mut() else {
         return Cow::Borrowed(body);
     };
-    let Some(effort) = object.remove("reasoning_effort") else {
-        return Cow::Borrowed(body);
+    let mut reasoning = match object.remove("reasoning") {
+        Some(serde_json::Value::Object(reasoning)) => reasoning,
+        // Not an object (or absent): put back whatever was there and leave
+        // the body alone — a scalar `reasoning` is the client's own field.
+        other => {
+            if let Some(other) = other {
+                object.insert("reasoning".to_owned(), other);
+            }
+            return Cow::Borrowed(body);
+        }
     };
-    object.insert(
-        "reasoning".to_owned(),
-        serde_json::json!({ "effort": effort }),
-    );
+    if !object.contains_key("reasoning_effort")
+        && let Some(effort) = reasoning.get("effort").filter(|v| v.is_string()).cloned()
+    {
+        object.insert("reasoning_effort".to_owned(), effort);
+    }
+    reasoning.remove("effort");
+    reasoning.remove("summary");
+    if !reasoning.is_empty() {
+        object.insert(
+            "reasoning".to_owned(),
+            serde_json::Value::Object(reasoning),
+        );
+    }
     Cow::Owned(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
 }
 
@@ -841,6 +872,13 @@ fn adapt_openai_chat(
     }
     for parameter in &capabilities.omit_optional_parameters {
         object.remove(parameter.as_wire());
+        // `reasoning` is the Responses envelope's spelling of the same
+        // control: a target that rejects one spelling rejects the other, so
+        // the omission drops both (any extension members the fold left
+        // behind go with it).
+        if *parameter == OpenAiOptionalParameter::Reasoning {
+            object.remove("reasoning");
+        }
     }
     Ok(Bytes::from(serde_json::to_vec(&value)?))
 }
@@ -1874,14 +1912,13 @@ mod tests {
         ));
     }
 
-    /// The canonical body spells the reasoning effort `reasoning_effort` so it
-    /// survives being read back into a `CanonicalChat`. An OpenAI provider
-    /// reads `reasoning: {"effort": …}`, so the OpenAI arm — which forwards
-    /// the canonical body rather than re-rendering it — has to rename the
-    /// field. Without that rename the provider sees a name it does not know
-    /// and answers as if it had been asked for less thinking.
+    /// Chat Completions spells the reasoning effort `reasoning_effort` — the
+    /// field OpenAI itself documents and the one strict OpenAI-compatible
+    /// upstreams accept. The canonical body already carries that name, so the
+    /// OpenAI arm forwards it untouched; the `reasoning` object is the
+    /// Responses envelope and never reaches this wire.
     #[test]
-    fn renames_the_reasoning_effort_on_the_openai_wire() {
+    fn passes_reasoning_effort_through_on_the_openai_wire() {
         let exec = ArExec::new().unwrap();
         let d = dispatch_shape(WireFormat::Openai, "m");
         let body = br#"{"model":"m","messages":[],"stream":false,
@@ -1890,18 +1927,72 @@ mod tests {
         let bytes = exec.render_request(&d, body).expect("rendered");
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
 
-        assert_eq!(value["reasoning"]["effort"], "medium", "{value}");
-        assert!(
-            value.get("reasoning_effort").is_none(),
-            "the canonical name must not reach the wire: {value}"
-        );
+        assert_eq!(value["reasoning_effort"], "medium", "{value}");
+        assert!(value.get("reasoning").is_none(), "{value}");
     }
 
-    /// A body with no effort is forwarded unchanged: there is nothing to
-    /// rename, and inventing a `reasoning` field would be a request the caller
-    /// never wrote.
+    /// A client that sends the Responses envelope — Codex does, with `summary`
+    /// beside `effort` — has the effort folded onto `reasoning_effort` and the
+    /// envelope members this wire does not read dropped, so a strict
+    /// upstream never sees the `reasoning` parameter it would 400 on.
     #[test]
-    fn leaves_a_body_with_no_reasoning_effort_alone() {
+    fn folds_the_reasoning_envelope_into_reasoning_effort() {
+        let exec = ArExec::new().unwrap();
+        let d = dispatch_shape(WireFormat::Openai, "m");
+        let body = br#"{"model":"m","messages":[],"stream":false,
+            "reasoning":{"effort":"high","summary":"auto"}}"#;
+
+        let bytes = exec.render_request(&d, body).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+
+        assert_eq!(value["reasoning_effort"], "high", "{value}");
+        assert!(value.get("reasoning").is_none(), "{value}");
+    }
+
+    /// An explicit `reasoning_effort` wins over `reasoning.effort` — the same
+    /// precedence the reference's effort readers use — while the envelope's
+    /// unread members still leave.
+    #[test]
+    fn keeps_an_explicit_reasoning_effort_over_the_envelopes_effort() {
+        let exec = ArExec::new().unwrap();
+        let d = dispatch_shape(WireFormat::Openai, "m");
+        let body = br#"{"model":"m","messages":[],"stream":false,
+            "reasoning_effort":"low",
+            "reasoning":{"effort":"high","summary":"auto"}}"#;
+
+        let bytes = exec.render_request(&d, body).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+
+        assert_eq!(value["reasoning_effort"], "low", "{value}");
+        assert!(value.get("reasoning").is_none(), "{value}");
+    }
+
+    /// Envelope members that are provider extensions — OpenRouter's
+    /// `max_tokens`/`exclude` — are not this wire's to drop: they stay on the
+    /// `reasoning` object for a compatible upstream to honour, and a strict
+    /// one that rejects the parameter is handled by the attempt loop's
+    /// field-downgrade retry.
+    #[test]
+    fn keeps_reasoning_extension_members_on_the_envelope() {
+        let exec = ArExec::new().unwrap();
+        let d = dispatch_shape(WireFormat::Openai, "m");
+        let body = br#"{"model":"m","messages":[],"stream":false,
+            "reasoning":{"effort":"high","max_tokens":2000,"exclude":true}}"#;
+
+        let bytes = exec.render_request(&d, body).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+
+        assert_eq!(value["reasoning_effort"], "high", "{value}");
+        assert_eq!(value["reasoning"]["max_tokens"], 2000, "{value}");
+        assert_eq!(value["reasoning"]["exclude"], true, "{value}");
+        assert!(value["reasoning"].get("effort").is_none(), "{value}");
+    }
+
+    /// A body with no reasoning control is forwarded unchanged: there is
+    /// nothing to fold, and inventing a `reasoning` or `reasoning_effort`
+    /// field would be a request the caller never wrote.
+    #[test]
+    fn leaves_a_body_with_no_reasoning_control_alone() {
         let exec = ArExec::new().unwrap();
         let d = dispatch_shape(WireFormat::Openai, "m");
 

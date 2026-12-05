@@ -27,6 +27,10 @@ ar-translate = { path = "../ar-translate" }
 bytes = { workspace = true }
 futures = { workspace = true }
 http = "1"
+# The 400 field-downgrade detector in `attempt.rs` ports the reference's
+# `providerFieldStrips.ts` patterns; the meta engine is already in the tree
+# via `ar-guard`.
+regex-automata = "0.4"
 # `pipeline.rs` parses the `reflect` judge's JSON verdict. Already a workspace
 # dep; the reflect parser is the only thing in this crate that needs it.
 serde_json = { workspace = true }
