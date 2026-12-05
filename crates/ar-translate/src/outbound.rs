@@ -450,23 +450,15 @@ pub fn render_openai_responses_body(chat: &CanonicalChat) -> Vec<u8> {
 /// Renders `chat` as an OpenAI chat-completions **upstream** request body.
 ///
 /// The sibling of [`crate::render_openai_body`], which builds the *canonical*
-/// body that `ar-server` hands `ar-exec`. The two differ in exactly one
-/// field: the canonical body spells the reasoning effort `reasoning_effort`
-/// (so it survives being read back into a [`CanonicalChat`]), while the
-/// upstream wire spells it `reasoning: {"effort": …}` (what an OpenAI
-/// provider reads). Everything else is the same, so this renderer is the
-/// canonical body with the one field renamed.
+/// body that `ar-server` hands `ar-exec`. The two are the same bytes: chat
+/// completions spells the reasoning effort `reasoning_effort`, the member the
+/// canonical body already carries, so there is no field left to rename. The
+/// `reasoning` object is the Responses envelope and belongs to
+/// [`render_openai_responses_body`] alone — a strict chat-completions upstream
+/// rejects it (nvidia: 400 `Unsupported parameter(s): 'reasoning'`).
 #[must_use]
 pub fn render_openai_wire_body(chat: &CanonicalChat) -> Vec<u8> {
-    let mut body: Value = serde_json::from_slice(&crate::render_openai_body(chat))
-        .unwrap_or_else(|_| Value::Object(Map::new()));
-    let Some(object) = body.as_object_mut() else {
-        return crate::render_openai_body(chat);
-    };
-    if let Some(effort) = object.remove("reasoning_effort") {
-        object.insert("reasoning".to_owned(), json!({ "effort": effort }));
-    }
-    serde_json::to_vec(&body).unwrap_or_else(|_| crate::render_openai_body(chat))
+    crate::render_openai_body(chat)
 }
 
 /// Renders `chat` as a Gemini `generateContent` request body.
@@ -1723,12 +1715,12 @@ mod tests {
         );
     }
 
-    /// The OpenAI wire renderer differs from the canonical body renderer in
-    /// exactly one field: the reasoning effort's name. Everything else has to
-    /// be byte-identical, or the wire would drift from the canonical shape
-    /// that every other renderer is written against.
+    /// The OpenAI wire renderer is the canonical body renderer: chat
+    /// completions spells the effort `reasoning_effort`, the member canonical
+    /// already carries, so the two must stay byte-identical or the wire would
+    /// drift from the shape every other renderer is written against.
     #[test]
-    fn openai_wire_differs_from_the_canonical_body_only_in_the_reasoning_name() {
+    fn openai_wire_is_the_canonical_body() {
         let canonical = chat(vec![Msg::new(Role::User, "hi")]);
         let wire = parsed(render_openai_wire_body(&canonical));
         let body = parsed(render_openai_body(&canonical));

@@ -15,10 +15,13 @@
 //! exhausted model from cooling a provider or one dead model from being
 //! re-selected forever.
 
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::StatusCode;
+use regex_automata::meta::Regex;
 
 use crate::Strng;
 use crate::contract::{CanonicalRequest, ExecError, Executor, ProviderId, Upstream};
@@ -410,6 +413,9 @@ const FORBIDDEN: u16 = 403;
 /// Rate limit. Also the status that *carries* the quota-vs-throttle split, so
 /// it gets a dedicated constant rather than a bare literal at four sites.
 const RATE_LIMITED: u16 = 429;
+
+/// The endpoint stopped answering in time — provider-side, like a 5xx.
+const REQUEST_TIMEOUT: u16 = 408;
 
 /// 429 bodies that mean the *allowance* is gone, not that the window is full.
 ///
@@ -814,6 +820,25 @@ fn classify_fault(status: u16, body: &str) -> Fault {
     Fault::Transient
 }
 
+/// Whether `status` is evidence about the endpoint rather than the request —
+/// the only failures allowed to tick the provider breaker.
+///
+/// The set is OmniRoute's provider-breaker statuses (408 and 5xx) plus the
+/// two auth refusals, which aroute keeps because it has no per-credential
+/// cooldown at this layer: for a single-credential provider a revoked key
+/// takes the whole endpoint down, and the breaker is what stops every model
+/// on it paying one upstream call per request forever. Every other 4xx —
+/// 404, 405, 409, 413, 415, 422 — is a verdict on *this request*: the model
+/// lockout already scopes it, and a breaker that counted it would open on a
+/// client's bad input rather than a sick provider.
+#[must_use]
+fn breaker_fault(status: u16) -> bool {
+    status == UNAUTHORIZED
+        || status == FORBIDDEN
+        || status == REQUEST_TIMEOUT
+        || status >= 500
+}
+
 /// Which scope a terminal body retires, if it is terminal at all.
 ///
 /// The account check runs first and wins: an account that has been deactivated
@@ -1023,19 +1048,25 @@ fn charge_failure(
             }
             let base = retry_after.map_or(DEFAULT_BASE_BACKOFF, |r| r.max(DEFAULT_BASE_BACKOFF));
             let cooldown = resilience.lock_model(provider, model, LockReason::Unavailable, base);
-            // A 400 the request itself provoked is the key's cooldown and
-            // nothing more: after a dozen oversized prompts, a breaker that
-            // counted them would be blaming the endpoint for our request.
-            // Upstream carves out the same class (`isModelCapacityOverloadError`
-            // in `circuitBreaker.ts`). All dispatched 400s reach here only
-            // after classifier rules have decided to advance.
+            // The breaker counts provider-fault statuses only. OmniRoute
+            // trips its provider breaker on 408/5xx-class answers; aroute adds
+            // the two auth refusals because a single-credential provider has
+            // no sibling key to absorb a revoked credential, and the breaker
+            // is the only provider-scoped signal left. Every other 4xx is the
+            // *request's* fault: 400 already proved the point (an oversized
+            // prompt is not an outage), and 404/413/415/422 are the same
+            // shape — the model lockout above scopes them, and letting them
+            // tick the breaker is how a client's content-safety 422s opened
+            // nvidia's circuit and took every healthy sibling model down with
+            // them.
+            //
             // A multi-credential provider fails one credential at a time: the
             // executor's per-key cycling owns that scope, and the model lockout
             // below owns this model. Tripping the shared provider breaker would
             // cool every healthy sibling model for one model's 5xx (the live
             // `glm-5.3-flash` outage), so only single-credential providers tick
             // it here.
-            if status != 400 && !multi {
+            if breaker_fault(status) && !multi {
                 resilience.record_provider_failure(provider, BreakerClass::default());
             }
             (cooldown, false)
@@ -1388,6 +1419,9 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         // back. A longer hint, or a non-429, returns immediately so the chain
         // moves on. Bounded to a single extra call so a flapping target cannot
         // spin the request.
+        // Which chain entry produced `call` — the hedge's when it won, so a
+        // field-downgrade retry re-asks that target rather than the primary.
+        let mut call_entry: Option<&ChainTarget> = None;
         let mut call = if let Some(hedge) = hedge_target {
             let hedge_provider = hedge.provider.clone();
             let hedge_model = hedge.model.clone();
@@ -1404,6 +1438,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                 biased;
                 res = primary => res,
                 res = speculative => {
+                    call_entry = Some(hedge);
                     tracing::debug!(provider = %provider, model, "hedge won; using speculative response");
                     res
                 }
@@ -1426,6 +1461,63 @@ async fn attempt_sweep<E: Executor + ?Sized>(
             );
             tokio::time::sleep(hint).await;
             call = exec.call(provider, &attempt).await;
+        }
+        // Field-downgrade recovery (OmniRoute `applyFieldDowngradeRecovery`):
+        // a 400 that names a request field the target does not accept is
+        // re-asked on the *same* target with the field removed, before the
+        // response is classified. Failing over with the poison intact just
+        // moves the same 400 down the chain — every sibling reads the same
+        // field and refuses it the same way, which is how one `reasoning`
+        // object became "all providers failed; last was nvidia".
+        //
+        // Chained like the reference's `strippedFields`: each round must
+        // strip a field not already stripped, capped at
+        // [`FIELD_DOWNGRADE_LIMIT`] rounds, so a body naming two bad fields
+        // is still answered without spending a chain slot. A hedge win
+        // retries the hedge's provider and model, not the primary's.
+        let mut stripped_top: BTreeSet<String> = BTreeSet::new();
+        let mut stripped_msg: BTreeSet<String> = BTreeSet::new();
+        let mut dispatched_body = canonical.body.clone();
+        for _ in 0..FIELD_DOWNGRADE_LIMIT {
+            let Ok(ref resp) = call else { break };
+            if resp.status != StatusCode::BAD_REQUEST {
+                break;
+            }
+            let Some((top, msg)) = plan_field_downgrade(
+                &body_text(resp),
+                &dispatched_body,
+                &stripped_top,
+                &stripped_msg,
+            ) else {
+                break;
+            };
+            let Some(body) = strip_request_fields(&dispatched_body, &top, &msg) else {
+                break;
+            };
+            for field in &top {
+                stripped_top.insert(field.clone());
+            }
+            for field in &msg {
+                stripped_msg.insert(field.clone());
+            }
+            dispatched_body = body.clone();
+            let (target_provider, target_model) = match call_entry {
+                Some(entry) => (&entry.provider, entry.model.as_ref()),
+                None => (provider, model),
+            };
+            let mut retry = canonical
+                .clone()
+                .with_model(target_model)
+                .with_deadline(canonical.deadline.map(|d| d.split_for(remaining_targets)));
+            retry.body = body;
+            tracing::info!(
+                provider = %target_provider,
+                model = target_model,
+                stripped_top = ?top,
+                stripped_msg = ?msg,
+                "upstream 400 named unsupported field(s); retrying without them"
+            );
+            call = exec.call(target_provider, &retry).await;
         }
         let verdict = match call {
             Ok(mut upstream) => {
@@ -1938,6 +2030,322 @@ fn body_text(upstream: &Upstream) -> String {
     String::from_utf8_lossy(&upstream.error_body[..end]).into_owned()
 }
 
+// ── Field-downgrade recovery ─────────────────────────────────────────
+//
+// Ported from OmniRoute `open-sse/executors/base/fieldDowngradeRecovery.ts`
+// and `open-sse/config/providerFieldStrips.ts`. The reference retries a 400
+// once per named field, on the same target, before the combo moves on; this
+// is the same decision table minus the auto-learn persistence (aroute has no
+// param blocklist — the per-request retry is the whole mechanism).
+// ─────────────────────────────────────────────────────────────────────
+
+/// Field-downgrade rounds one target may spend on a single request.
+///
+/// The reference retries once per *field* (`strippedFields`), bounded by what
+/// a body can carry; three covers the realistic worst case — a reasoning
+/// control plus two stragglers — without letting a pathological upstream walk
+/// the body down key by key.
+const FIELD_DOWNGRADE_LIMIT: usize = 3;
+
+/// Request fields whose literal appearance in a 400 body marks them as the
+/// refused parameter — the reference's `KNOWN_OFFENDING_FIELDS`, plus
+/// `reasoning` and `prompt_cache_key`: strict
+/// OpenAI-compatible upstreams reject the Responses envelope outright
+/// (nvidia: 400 `Unsupported parameter(s): 'reasoning'`), and Codex's
+/// `prompt_cache_key` meets the same wall provider-wide on nvidia
+/// (reference #7617). `thinking`/`think` are deliberately absent: an error
+/// that names them without the `Unsupported parameter` phrasing is the
+/// model-has-no-thinking-mode shape, which the family strip below owns —
+/// listing them here would collapse it to a single-field strip.
+const KNOWN_OFFENDING_FIELDS: &[&str] = &[
+    "reasoning_budget",
+    "reasoning_effort",
+    "reasoning",
+    "chat_template",
+    "reasoning_content",
+    "context_management",
+    "verbosity",
+    "diagnostics",
+    "prompt_cache_key",
+];
+
+/// The reasoning controls, in either spelling. Only the
+/// model-has-no-thinking-mode error strips them as a family — it indicts the
+/// control itself, not one spelling of it. The reference's
+/// `REASONING_REQUEST_FIELDS`.
+const REASONING_CONTROL_FIELDS: &[&str] =
+    &["reasoning_effort", "reasoning", "thinking", "think"];
+
+/// Fields a strip may never remove: they *are* the request. The reference's
+/// `NON_STRIPPABLE_PARAMS`.
+const NON_STRIPPABLE_PARAMS: &[&str] =
+    &["model", "messages", "input", "contents", "system", "stream"];
+
+/// Fields inside `messages[*]` a strip may never remove — they carry what a
+/// turn *says*, not how it is encoded. The reference's
+/// `NON_STRIPPABLE_MESSAGE_FIELDS`.
+const NON_STRIPPABLE_MESSAGE_FIELDS: &[&str] =
+    &["content", "role", "tool_calls", "tool_call_id"];
+
+/// `"Unsupported parameter(s): thinking"` / `"Unsupported parameter:
+/// max_tokens"` / `"Unsupported parameter 'reasoning_budget'"`. The reference's
+/// `UNSUPPORTED_PARAM_RE`.
+const UNSUPPORTED_PARAM_PATTERN: &str =
+    r#"(?i)unsupported\s+parameter\w*(?:\s*\(s\))?[:\s]+["'`]?(\w+)["'`]?"#;
+
+/// Anthropic's wording for a retired sampling param: `` `temperature` is
+/// deprecated for this model. `` The name must be backtick-quoted so plain
+/// prose never matches. The reference's `DEPRECATED_PARAM_RE`.
+const DEPRECATED_PARAM_PATTERN: &str = r#"(?i)`(\w+)`\s+is\s+deprecated\b"#;
+
+/// Some upstreams reject thinking by naming the *model*, not the field —
+/// `"Qwen3-Coder" does not support thinking`. The reference's
+/// `UNSUPPORTED_THINKING_RE`.
+const UNSUPPORTED_THINKING_PATTERN: &str =
+    r#"(?i)does\s+not\s+support\s+(?:thinking|reasoning)\b"#;
+
+/// Groq names a rejected per-message field as `'messages.3' : property
+/// 'reasoning_content' is unsupported`. Every quantifier is bounded and the
+/// field class excludes quotes (ReDoS-safe). The reference's
+/// `MESSAGE_PROPERTY_REJECTED_RE`.
+const MESSAGE_PROPERTY_REJECTED_PATTERN: &str = r#"(?i)messages\.\d{1,6}['"`]?\s{0,4}:\s{0,4}property\s{1,4}['"`]([A-Za-z0-9_]{1,64})['"`]\s{1,4}(?:is|was)\s{1,4}(?:unsupported|not\s{1,4}supported)"#;
+
+/// A compiled detector, or `None` when the literal pattern failed to build —
+/// a config bug that must degrade to "no detection" rather than a panic on
+/// the request path.
+macro_rules! field_pattern {
+    ($name:ident, $pattern:expr) => {
+        fn $name() -> Option<&'static Regex> {
+            static RE: OnceLock<Option<Regex>> = OnceLock::new();
+            RE.get_or_init(|| Regex::new($pattern).ok()).as_ref()
+        }
+    };
+}
+
+field_pattern!(unsupported_param_re, UNSUPPORTED_PARAM_PATTERN);
+field_pattern!(deprecated_param_re, DEPRECATED_PARAM_PATTERN);
+field_pattern!(unsupported_thinking_re, UNSUPPORTED_THINKING_PATTERN);
+field_pattern!(message_property_rejected_re, MESSAGE_PROPERTY_REJECTED_PATTERN);
+
+/// The capture-group-1 text of the first match, when there is one.
+fn first_capture<'a>(re: &Regex, text: &'a str) -> Option<&'a str> {
+    let mut caps =
+        regex_automata::util::captures::Captures::all(re.group_info().clone());
+    re.captures(text, &mut caps);
+    if !caps.is_match() {
+        return None;
+    }
+    let span = caps.get_group(1)?;
+    Some(&text[span.range()])
+}
+
+/// The parameter name an upstream 400 indicts, or `None`.
+///
+/// The reference's `detectUnsupportedParam`: the `Unsupported parameter`
+/// phrasing first, then the backtick-quoted `is deprecated` form.
+fn detect_unsupported_param(err_text: &str) -> Option<String> {
+    for re in [unsupported_param_re(), deprecated_param_re()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = first_capture(re, err_text) {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+/// Whether the 400 says the model has no thinking mode at all — the case
+/// where the error names the model rather than a field. The reference's
+/// `isUnsupportedThinkingError`.
+fn is_unsupported_thinking(err_text: &str) -> bool {
+    unsupported_thinking_re().is_some_and(|re| re.is_match(err_text))
+}
+
+/// Field names an upstream 400 rejects on individual `messages[*]` entries.
+///
+/// Two spellings, both ported: the `'messages.N' : property 'X' is
+/// unsupported` prose (Groq and friends) and pydantic/FastAPI
+/// `extra_forbidden` entries whose `loc` passes through `messages`.
+fn detect_rejected_message_fields(err_text: &str) -> Vec<String> {
+    let mut fields: BTreeSet<String> = BTreeSet::new();
+    if let Some(re) = message_property_rejected_re() {
+        for caps in re.captures_iter(err_text) {
+            if let Some(span) = caps.get_group(1) {
+                let name = &err_text[span.range()];
+                if is_message_field_name(name) {
+                    fields.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    fields.extend(extra_forbidden_message_fields(err_text));
+    fields.into_iter().collect()
+}
+
+/// Whether `name` is a `messages[*]` field worth stripping: snake_case, at
+/// most 64 chars — the reference's `MESSAGE_FIELD_NAME_RE`.
+fn is_message_field_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_lowercase())
+        && name.len() <= 64
+        && chars.all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// pydantic/FastAPI `extra_forbidden` entries whose `loc` passes through
+/// `messages`, as the reference's `extraForbiddenMessageFields` reads them.
+fn extra_forbidden_message_fields(err_text: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(err_text) else {
+        return Vec::new();
+    };
+    let detail = value
+        .get("detail")
+        .filter(|d| d.is_array())
+        .or_else(|| value.pointer("/error/detail").filter(|d| d.is_array()));
+    let Some(entries) = detail.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.get("type").and_then(serde_json::Value::as_str) == Some("extra_forbidden"))
+        .filter_map(|entry| entry.get("loc").and_then(serde_json::Value::as_array))
+        .filter(|loc| loc.iter().any(|v| v.as_str() == Some("messages")))
+        .filter_map(|loc| loc.last().and_then(serde_json::Value::as_str))
+        .filter(|name| is_message_field_name(name))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The reasoning-control fields `object` still carries that have not already
+/// been stripped.
+fn reasoning_fields_present(
+    object: &serde_json::Map<String, serde_json::Value>,
+    stripped: &BTreeSet<String>,
+) -> Vec<String> {
+    REASONING_CONTROL_FIELDS
+        .iter()
+        .filter(|name| object.contains_key(**name) && !stripped.contains(**name))
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+/// What a 400 body indicts, split into top-level keys and `messages[*]`
+/// keys, or `None` when it names nothing strippable.
+///
+/// Detection order follows the reference's `applyFieldDowngradeRecovery` —
+/// named field, message fields, thinking-by-model-name — with the explicit
+/// `Unsupported parameter` parse promoted to the front because it is the most
+/// precise signal and there is no auto-learn gate behind it here.
+fn plan_field_downgrade(
+    err_text: &str,
+    request_body: &[u8],
+    stripped_top: &BTreeSet<String>,
+    stripped_msg: &BTreeSet<String>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_slice(request_body).ok()?;
+    let object = value.as_object()?;
+
+    // A named parameter strips exactly that key — the reference deletes
+    // `record[offending]` and nothing else. The reasoning spellings are *not*
+    // collapsed here: `reasoning` (the Responses envelope) and
+    // `reasoning_effort` (the chat-completions knob) are different fields an
+    // upstream can accept independently — nvidia refuses the object and
+    // honours the string — so indicting one must not cost the other. Only
+    // the model-has-no-thinking-mode error, which indicts the control
+    // itself, drops the family (below).
+    let top_fields = |name: &str| -> Option<Vec<String>> {
+        let lowered = name.to_ascii_lowercase();
+        if NON_STRIPPABLE_PARAMS.contains(&lowered.as_str()) {
+            return None;
+        }
+        // Error text and body keys agree on case in practice; the lowercase
+        // probe only covers a provider that echoes the param differently
+        // than it was sent.
+        for candidate in [name, lowered.as_str()] {
+            if object.contains_key(candidate) && !stripped_top.contains(candidate) {
+                return Some(vec![candidate.to_owned()]);
+            }
+        }
+        None
+    };
+
+    if let Some(name) = detect_unsupported_param(err_text)
+        && let Some(fields) = top_fields(&name)
+    {
+        return Some((fields, Vec::new()));
+    }
+    // The thinking-by-model-name check runs before the literal scan: an error
+    // like "X does not support reasoning" contains the bare word `reasoning`,
+    // which the literal scan would collapse to an envelope-only strip while
+    // the upstream meant the whole control.
+    if is_unsupported_thinking(err_text) {
+        let fields = reasoning_fields_present(object, stripped_top);
+        if !fields.is_empty() {
+            return Some((fields, Vec::new()));
+        }
+    }
+    for field in KNOWN_OFFENDING_FIELDS {
+        if err_text.contains(field)
+            && let Some(fields) = top_fields(field)
+        {
+            return Some((fields, Vec::new()));
+        }
+    }
+    let messages_have = |name: &str| {
+        object
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|m| {
+                    m.as_object().is_some_and(|m| m.contains_key(name))
+                })
+            })
+    };
+    let msg_fields: Vec<String> = detect_rejected_message_fields(err_text)
+        .into_iter()
+        .filter(|name| {
+            !NON_STRIPPABLE_MESSAGE_FIELDS.contains(&name.as_str())
+                && !stripped_msg.contains(name)
+                && messages_have(name)
+        })
+        .collect();
+    if !msg_fields.is_empty() {
+        return Some((Vec::new(), msg_fields));
+    }
+    None
+}
+
+/// Removes the indicted fields from the request body and re-encodes it.
+///
+/// `None` when the body is not a JSON object — there is nothing to strip, and
+/// the 400 belongs to the classifier, not to this recovery.
+fn strip_request_fields(
+    body: &[u8],
+    top: &[String],
+    msg: &[String],
+) -> Option<Bytes> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object_mut()?;
+    for field in top {
+        object.remove(field);
+    }
+    if !msg.is_empty()
+        && let Some(serde_json::Value::Array(messages)) = object.get_mut("messages")
+    {
+        for message in messages.iter_mut() {
+            if let Some(message) = message.as_object_mut() {
+                for field in msg {
+                    message.remove(field);
+                }
+            }
+        }
+    }
+    serde_json::to_vec(&value).ok().map(Bytes::from)
+}
+
 /// Client-safe reason for an abort. Never echoes the upstream body.
 fn abort_reason(status: StatusCode) -> String {
     match status {
@@ -2054,6 +2462,7 @@ mod tests {
         calls: AtomicUsize,
         seen: Mutex<Vec<String>>,
         models: Mutex<Vec<String>>,
+        bodies: Mutex<Vec<String>>,
     }
 
     impl Scripted {
@@ -2063,6 +2472,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 seen: Mutex::new(Vec::new()),
                 models: Mutex::new(Vec::new()),
+                bodies: Mutex::new(Vec::new()),
             }
         }
 
@@ -2073,6 +2483,12 @@ mod tests {
         /// The model each dispatch asked for, in call order.
         fn models(&self) -> Vec<String> {
             self.models.lock().map(|s| s.clone()).unwrap_or_default()
+        }
+
+        /// The body each dispatch carried, in call order — what a
+        /// field-downgrade retry actually sent upstream.
+        fn bodies(&self) -> Vec<String> {
+            self.bodies.lock().map(|s| s.clone()).unwrap_or_default()
         }
     }
 
@@ -2087,6 +2503,9 @@ mod tests {
             }
             if let Ok(mut m) = self.models.lock() {
                 m.push(canonical.model.as_ref().to_owned());
+            }
+            if let Ok(mut b) = self.bodies.lock() {
+                b.push(String::from_utf8_lossy(&canonical.body).into_owned());
             }
             let idx = self.calls.fetch_add(1, Ordering::Relaxed);
             let verdict = self.script.get(idx).cloned().unwrap_or(Verdict::Ok);
@@ -2875,6 +3294,176 @@ mod tests {
         assert_eq!(provider.as_str(), "p2");
     }
 
+    /// The request that motivated the recovery: nvidia's 400
+    /// `Unsupported parameter(s): 'reasoning'` must be re-asked on the same
+    /// target without the field, not failed over with the poison intact.
+    #[test]
+    fn retries_the_same_target_without_the_field_a_400_names() {
+        let exec = Scripted::new(vec![
+            Verdict::Status(
+                400,
+                r#"{"error":{"message":"Unsupported parameter(s): 'reasoning'"}}"#,
+            ),
+            Verdict::Ok,
+        ]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[],"reasoning":{"effort":"high"},"reasoning_effort":"high","temperature":0.5}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Succeeded { .. })),
+            "the stripped retry must succeed: {got:?}"
+        );
+        let bodies = exec.bodies();
+        assert_eq!(bodies.len(), 2, "one dispatch, one downgrade retry");
+        assert_eq!(exec.seen(), ["p1", "p1"], "the retry stays on the target");
+        let retry: serde_json::Value =
+            serde_json::from_str(&bodies[1]).expect("retry body is json");
+        // Only the indicted spelling leaves: nvidia refuses the `reasoning`
+        // envelope but honours `reasoning_effort`, so the effort survives.
+        assert!(retry.get("reasoning").is_none(), "{retry}");
+        assert_eq!(retry["reasoning_effort"], "high", "{retry}");
+        assert_eq!(retry["temperature"], 0.5, "unrelated fields survive");
+    }
+
+    /// A 400 that names no strippable field — a shape refusal, a malformed
+    /// body — is classified as it always was: one dispatch, then failover.
+    #[test]
+    fn does_not_retry_a_400_that_names_no_strippable_field() {
+        let exec = Scripted::new(vec![MALFORMED]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(matches!(got, Ok(AttemptOutcome::Failover { .. })), "{got:?}");
+        assert_eq!(exec.bodies().len(), 1, "no downgrade retry was spent");
+    }
+
+    /// A 422 is not a 400: the recovery only fires on the status the
+    /// reference gates on, so an upstream's content-safety quirk still fails
+    /// over rather than burning retries on a field it never named.
+    #[test]
+    fn does_not_retry_a_422_even_when_it_names_a_field() {
+        let exec = Scripted::new(vec![Verdict::Status(
+            422,
+            r#"{"error":{"message":"Unsupported parameter(s): 'reasoning'"}}"#,
+        )]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(matches!(got, Ok(AttemptOutcome::Failover { status: 422, .. })), "{got:?}");
+        assert_eq!(exec.bodies().len(), 1, "a 422 earns no downgrade retry");
+    }
+
+    /// The thinking-by-model-name shape: the error indicts no field, so the
+    /// recovery drops every reasoning control the body carries — the
+    /// reference's `applyThinkingUnsupportedRecovery`.
+    #[test]
+    fn strips_every_reasoning_control_when_the_model_has_no_thinking_mode() {
+        let exec = Scripted::new(vec![
+            Verdict::Status(
+                400,
+                r#"{"error":{"message":"qwen3-coder does not support thinking"}}"#,
+            ),
+            Verdict::Ok,
+        ]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[],"reasoning_effort":"high","thinking":{"type":"enabled"},"temperature":0.5}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(matches!(got, Ok(AttemptOutcome::Succeeded { .. })), "{got:?}");
+        let retry: serde_json::Value =
+            serde_json::from_str(&exec.bodies()[1]).expect("retry body is json");
+        assert!(retry.get("reasoning_effort").is_none(), "{retry}");
+        assert!(retry.get("thinking").is_none(), "{retry}");
+        assert_eq!(retry["temperature"], 0.5, "{retry}");
+    }
+
+    /// Groq's per-message refusal: `'messages.N' : property 'X' is
+    /// unsupported` strips `X` from every message, leaving the semantic
+    /// fields (`content`, `role`) alone.
+    #[test]
+    fn strips_a_rejected_field_from_each_message_entry() {
+        let exec = Scripted::new(vec![
+            Verdict::Status(
+                400,
+                r#"{"error":{"message":"'messages.1' : property 'cache_control' is unsupported"}}"#,
+            ),
+            Verdict::Ok,
+        ]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"user","content":"hi","cache_control":{"type":"ephemeral"}}]}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(matches!(got, Ok(AttemptOutcome::Succeeded { .. })), "{got:?}");
+        let retry: serde_json::Value =
+            serde_json::from_str(&exec.bodies()[1]).expect("retry body is json");
+        assert!(
+            retry["messages"][0].get("cache_control").is_none(),
+            "{retry}"
+        );
+        assert_eq!(retry["messages"][0]["content"], "hi", "{retry}");
+    }
+
+    /// A second 400 naming a *different* field chains: each round strips one
+    /// more field, up to the limit, before the verdict is classified.
+    #[test]
+    fn chains_field_strips_until_the_400_names_nothing_left() {
+        let exec = Scripted::new(vec![
+            Verdict::Status(400, "Unsupported parameter(s): 'reasoning_effort'"),
+            Verdict::Status(400, "Unsupported parameter(s): 'prompt_cache_key'"),
+            Verdict::Ok,
+        ]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[],"reasoning_effort":"high","prompt_cache_key":"k"}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(matches!(got, Ok(AttemptOutcome::Succeeded { .. })), "{got:?}");
+        let bodies = exec.bodies();
+        assert_eq!(bodies.len(), 3, "two strips, then the answer");
+        let last: serde_json::Value =
+            serde_json::from_str(&bodies[2]).expect("retry body is json");
+        assert!(last.get("reasoning_effort").is_none(), "{last}");
+        assert!(last.get("prompt_cache_key").is_none(), "{last}");
+    }
+
     #[test]
     fn reports_502_when_only_transport_errors() {
         let exec = Scripted::new(vec![Verdict::Transport("dns"), Verdict::Transport("reset")]);
@@ -3628,6 +4217,29 @@ mod tests {
         }
         assert_eq!(exec.seen().len() as u32, rounds, "every round dispatched");
         assert!(r.is_usable("p1"), "an oversized prompt is not an outage");
+    }
+
+    #[test]
+    fn a_repeated_content_safety_422_does_not_trip_the_provider_breaker() {
+        // nvidia's bogus 422s were the incident's tail: a request-shaped
+        // rejection that locked the model *and* ticked the endpoint breaker,
+        // so enough poisoned requests would have opened nvidia's circuit and
+        // taken every healthy sibling model down with them. A 422 is a verdict
+        // on the request, not the endpoint — the breaker must not count it.
+        let rounds = BreakerClass::Key.threshold() + 4;
+        let r = Resilience::new();
+        let exec = Scripted::new(vec![Verdict::Status(422, "input rejected"); rounds as usize]);
+        for i in 0..rounds {
+            let model = format!("m{i}");
+            let _ = block(attempt_loop(
+                &req(),
+                &targets(&[("p1", model.as_str())]),
+                &exec,
+                &r,
+            ));
+        }
+        assert_eq!(exec.seen().len() as u32, rounds, "every round dispatched");
+        assert!(r.is_usable("p1"), "a content-safety 422 is not an outage");
     }
 
     #[test]

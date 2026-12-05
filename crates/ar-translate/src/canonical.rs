@@ -234,9 +234,10 @@ pub struct CanonicalChat {
 
 /// How hard the caller asked the model to think.
 ///
-/// The Responses wire spells the effort as a bare string (`"medium"`), the
-/// OpenAI chat wire as a field on a `reasoning` object, and Anthropic as a
-/// `thinking.budget_tokens` budget. This is the one shape all three reduce
+/// The Responses wire spells the effort as a bare string inside a
+/// `reasoning` object, the OpenAI chat wire as the top-level
+/// `reasoning_effort` string, and Anthropic as a `thinking.budget_tokens`
+/// budget. This is the one shape all three reduce
 /// to, and it is carried as an enum so an effort this build does not know is
 /// refused at the edge rather than quietly mapped onto the nearest one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,15 +404,11 @@ pub enum ToolChoice {
 ///   `max_tokens` or the model's own end of turn.
 /// * `n` — multiple candidates are not a canonical concept; one request yields
 ///   one response, and the renderer's `choices` is a single index-0 entry.
-/// * `reasoning_effort` — thinking traces are *rejected* on the way in
-///   ([`crate::TranslateError::UnsupportedPart`] on an Anthropic `thinking`
-///   block, `GeminiPart::thought` on the Gemini side), so there is nothing to
-///   ask the upstream to reason harder.
 ///
 /// Each is a request capability this build does not have, and each is visible
-/// rather than silently substituted. The samplers, `stop`, `n` and
-/// `reasoning_effort` each need their own canonical field before a renderer can
-/// read them; re-add them here and in the per-wire renderers alongside it.
+/// rather than silently substituted. The samplers, `stop` and `n` each need
+/// their own canonical field before a renderer can read them; re-add them
+/// here and in the per-wire renderers alongside it.
 #[must_use]
 pub fn render_openai_body(chat: &CanonicalChat) -> Vec<u8> {
     let messages: Vec<serde_json::Value> =
@@ -438,12 +435,10 @@ pub fn render_openai_body(chat: &CanonicalChat) -> Vec<u8> {
         body.insert("tool_choice".to_owned(), openai_tool_choice(choice));
     }
     if let Some(effort) = chat.reasoning_effort {
-        // The canonical name, not the wire's `reasoning`. This body is read
-        // back into a `CanonicalChat` by `ar-exec` before it renders the
-        // upstream's wire, so a body that spelled the field `reasoning` would
-        // not survive that crossing, and the effort would be lost exactly
-        // where it matters. [`crate::render_openai_wire_body`] maps it to the
-        // OpenAI wire's own spelling.
+        // `reasoning_effort` is already the chat-completions spelling, so the
+        // canonical body carries it under the name the OpenAI wire reads.
+        // [`crate::render_openai_wire_body`] is the same bytes; the Responses
+        // renderer is the one that re-spells it into the `reasoning` envelope.
         body.insert(
             "reasoning_effort".to_owned(),
             serde_json::json!(effort.as_wire()),

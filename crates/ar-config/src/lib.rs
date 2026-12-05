@@ -1157,12 +1157,17 @@ pub enum OpenAiOptionalParameter {
     Stop,
     /// End-user identifier.
     User,
-    /// The reasoning-effort object.
+    /// The reasoning-effort control.
     ///
     /// Not every OpenAI-compatible provider reads it: one that does not
     /// answers `400 Unsupported parameter(s): reasoning` and the whole
     /// request fails. An operator declares the omission per model, the same
     /// way they declare it for `temperature` or `top_p`.
+    ///
+    /// The control reaches the chat-completions wire under two spellings —
+    /// the top-level `reasoning_effort` string and the Responses envelope's
+    /// `reasoning` object — and a target that rejects one rejects the other,
+    /// so the omission drops both.
     Reasoning,
     /// The `stream_options` object, whose `include_usage` member asks for a
     /// terminal usage frame.
@@ -1190,7 +1195,7 @@ impl OpenAiOptionalParameter {
             Self::TopLogprobs => "top_logprobs",
             Self::Stop => "stop",
             Self::User => "user",
-            Self::Reasoning => "reasoning",
+            Self::Reasoning => "reasoning_effort",
             Self::StreamOptions => "stream_options",
         }
     }

@@ -674,8 +674,9 @@ mod tests {
         assert_eq!(back.reasoning_effort, Some(ReasoningEffort::High));
     }
 
-    /// The upstream wire spells the effort `reasoning`, not `reasoning_effort`.
-    /// A provider reads the wire spelling, so the wire renderer has to emit it.
+    /// The upstream wire spells the effort `reasoning_effort` — the
+    /// chat-completions spelling OmniRoute sends — folded from the canonical
+    /// `reasoning_effort` field, never the `reasoning` object nvidia rejects.
     #[test]
     fn reasoning_effort_should_render_on_the_openai_wire_in_its_own_spelling() {
         let raw = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
@@ -684,10 +685,7 @@ mod tests {
 
         let body = render(&crate::outbound::render_openai_wire_body(&chat));
 
-        assert_eq!(body["reasoning"]["effort"], "medium", "{body}");
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "the wire spelling only: {body}"
-        );
+        assert_eq!(body["reasoning_effort"], "medium", "{body}");
+        assert!(body.get("reasoning").is_none(), "the wire spelling only: {body}");
     }
 }
