@@ -1094,6 +1094,7 @@ async fn handle_chat_inner(
     let deferred_lkgp = Arc::clone(&state.lkgp);
     let deferred_exec = Arc::clone(&state.exec);
     let deferred_max_attempts = plan.max_attempts.unwrap_or(0);
+    let deferred_resilience_cfg = state.config.resilience;
     // The body's own deadline BUDGET, not the request's.
     //
     // `canonical.deadline` is an absolute instant set before the attempt loop
@@ -1119,13 +1120,14 @@ async fn handle_chat_inner(
         c
     };
 
-    let attempt_fut = ar_route::attempt_loop_capped_with_pins(
+    let attempt_fut = ar_route::attempt_loop_full(
         &canonical,
         &plan.chain,
         state.exec.as_ref(),
         &state.resilience,
         Some(&state.lkgp),
         plan.max_attempts.unwrap_or(0),
+        Some(state.config.resilience),
     );
     let (commit, pending) = crate::deferred::race_window(
         commit_window,
@@ -1160,13 +1162,14 @@ async fn handle_chat_inner(
             let outcome = deadline_timeout(
                 body_canonical.deadline,
                 deferred_budget,
-                ar_route::attempt_loop_capped_with_pins(
+                ar_route::attempt_loop_full(
                     &body_canonical,
                     &deferred_chain,
                     deferred_exec.as_ref(),
                     deferred_resilience.as_ref(),
                     Some(deferred_lkgp.as_ref()),
                     deferred_max_attempts,
+                    Some(deferred_resilience_cfg),
                 ),
             )
             .await;
@@ -1176,8 +1179,48 @@ async fn handle_chat_inner(
             // frame says the request failed, which is the truth.
             if let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = outcome {
                 let mut stream = upstream.stream;
+                // AR-8 (OmniRoute `truncatedStreamFailover.ts`): count the
+                // answer frames as they cross. A stream that closes having
+                // delivered *nothing* is a dead attempt wearing a 200 — the
+                // headers are already committed, so the only honest recovery
+                // left is to re-ask the chain for the remaining targets and
+                // relay whichever member answers. A stream that delivered
+                // real content is left untouched: a partial answer still beats
+                // a re-spend of the prompt, and the cut itself was already
+                // charged to the breaker by `settle_stream` on drop.
+                let mut delivered = 0u64;
                 while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+                    delivered += 1;
                     yield Ok::<bytes::Bytes, std::convert::Infallible>(chunk);
+                }
+                if delivered == 0 && deferred_resilience_cfg.cooldown_wait {
+                    // Re-ask: a fresh sweep over the same chain, bounded by the
+                    // body's own deadline. The first member's key/model is now
+                    // cooling (the empty stream charged it), so the re-ask
+                    // skips it and reaches a healthy sibling.
+                    let mut reask_canonical = deferred_canonical.clone();
+                    reask_canonical.deadline =
+                        body_canonical.deadline.map(|_| ar_route::Deadline::from_now(deferred_budget));
+                    let reask = deadline_timeout(
+                        reask_canonical.deadline,
+                        deferred_budget,
+                        ar_route::attempt_loop_full(
+                            &reask_canonical,
+                            &deferred_chain,
+                            deferred_exec.as_ref(),
+                            deferred_resilience.as_ref(),
+                            Some(deferred_lkgp.as_ref()),
+                            deferred_max_attempts,
+                            Some(deferred_resilience_cfg),
+                        ),
+                    )
+                    .await;
+                    if let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = reask {
+                        let mut stream = upstream.stream;
+                        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+                            yield Ok::<bytes::Bytes, std::convert::Infallible>(chunk);
+                        }
+                    }
                 }
             }
         };

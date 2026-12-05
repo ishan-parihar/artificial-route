@@ -63,7 +63,7 @@ blake3 = "1.8.7"
 # `default-features = false` keeps the SDK's own `client`, `auth` and reqwest
 # halves out of the graph: this crate is a server. `server` is the only feature
 # that matters until the transports land -- see `src/transport.rs`.
-rmcp = { version = "3.5.0", optional = true, default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.12.0", optional = true, default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 # The StreamableHTTP listener is an axum router, so `aroute mcp --http` mounts the
 # same service the stdio transport serves. Optional with the SDK.
 axum = { workspace = true, optional = true }
