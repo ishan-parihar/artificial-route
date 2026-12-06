@@ -26,6 +26,11 @@
 # list is a connection error on every start of that harness.
 retired:
   - cloakctl
+  # Removed from the machine 2026-12-07 (operator ruling): the uv tools are
+  # uninstalled and the hermes entries deleted. Any harness still carrying
+  # one is drift to REMOVE.
+  - headroom
+  - token-savior
 
 servers:
   browseros-neo:
@@ -53,25 +58,6 @@ servers:
     transport: stdio
     command: sourcehound
     args: [mcp]
-    enabled: true
-
-  headroom:
-    transport: stdio
-    command: /home/ishanp/.local/bin/headroom
-    args: [mcp, serve]
-    env:
-      HEADROOM_PROXY_URL: http://127.0.0.1:8788
-    enabled: true
-
-  token-savior:
-    transport: stdio
-    command: /home/ishanp/.local/bin/token-savior
-    args: []
-    env:
-      TOKEN_SAVIOR_CLIENT: claude-code
-      TOKEN_SAVIOR_PROFILE: optimized
-      TS_BASH_COMPACT: "0"
-      TS_BASH_REWRITE: "0"
     enabled: true
 
   # A project-scoped remote (Supabase project ref) that only opencode carried.

@@ -1441,6 +1441,7 @@ fn jcode_block_count(text: &str) -> usize {
 fn dsh_models(text: &str) -> BTreeMap<String, u32> {
     let mut out = BTreeMap::new();
     let mut in_provider = false;
+    let mut provider_indent = 0_usize;
     let mut list_indent = 0_usize;
     let mut in_list = false;
     let mut id: Option<String> = None;
@@ -1453,12 +1454,23 @@ fn dsh_models(text: &str) -> BTreeMap<String, u32> {
         }
         if trimmed == "ar:" || trimmed == "aroute:" {
             in_provider = true;
+            provider_indent = indent;
             in_list = false;
             continue;
         }
         // A top-level list entry starts the next patch entry, which ends the
         // provider block this scan was inside.
         if indent == 0 {
+            in_provider = false;
+            in_list = false;
+            continue;
+        }
+        // A sibling provider key sits at the same indent as `aroute:` did —
+        // `providers:` carries `aroute:`, `llamacpp:` and friends side by
+        // side, and without this the scan stayed "inside" aroute through the
+        // llamacpp block and read ITS models as router lanes (the
+        // inkling-2-mini-uncensored / qwen4-35b-a3b-uncensored false positive).
+        if in_provider && indent <= provider_indent {
             in_provider = false;
             in_list = false;
             continue;
@@ -1691,6 +1703,38 @@ mod tests {
 ";
         let models = dsh_models(text);
         assert_eq!(models.get("jev"), Some(&128_000));
+    }
+
+    /// The real patch carries sibling providers under `providers:` — a local
+    /// `llamacpp:` block with its own `models:` list sits next to `aroute:`.
+    /// Those rows are not router lanes and must not be read as such.
+    #[test]
+    fn dsh_models_ignores_a_sibling_providers_model_list() {
+        let text = "\
+- id: llm-pi-ai
+  config:
+    providers:
+      aroute:
+        baseURL: https://example.invalid/v1
+        models:
+          - id: large-stack
+            contextWindow: 1048576
+      llamacpp:
+        displayName: llama.cpp (local)
+        baseURL: http://127.0.0.1:18080/v1
+        models:
+          - id: inkling-2-mini-uncensored
+            contextWindow: 262144
+          - id: qwen4-35b-a3b-uncensored
+            contextWindow: 262144
+";
+        let models = dsh_models(text);
+        assert_eq!(models.get("large-stack"), Some(&1_048_576));
+        assert!(
+            !models.contains_key("inkling-2-mini-uncensored")
+                && !models.contains_key("qwen4-35b-a3b-uncensored"),
+            "a sibling provider's models are not router lanes: {models:?}"
+        );
     }
 
     /// A patch layer shaped like the real one: comments, unrelated patch
