@@ -845,12 +845,30 @@ fn breaker_fault(status: u16) -> bool {
 /// whose spent allowance is likewise per-account. The attempt loop re-asks
 /// the same target on these while a sibling credential can still serve —
 /// OmniRoute's per-connection retry inside `executeTargetAttempt.ts`, which
-/// is what "try every key, then the next model" means. Every other status
-/// convicts the request (other 4xx), the endpoint (408/5xx, transport), or
-/// is terminal, and rotating keys would only re-spend it.
+/// is what "try every key, then the next model" means. 5xx joins them via
+/// [`is_capacity_refusal`]; every other status convicts the request (other
+/// 4xx), the endpoint (408, transport), or is terminal, and rotating keys
+/// would only re-spend it.
 #[must_use]
 fn is_credential_refusal(status: u16) -> bool {
     matches!(status, UNAUTHORIZED | PAYMENT_REQUIRED | FORBIDDEN | RATE_LIMITED)
+}
+
+/// Whether `status` is a 5xx a *sibling credential* might survive — the
+/// capacity half of the credential-rollback set. A per-account queue-full
+/// (nvidia's 503 `queue max_wait_ms limit reached`) or a flaky upstream
+/// 500/502 is exactly what another key on the same provider can answer, so
+/// the loop re-asks the same target on these too, bounded by the same pool
+/// budget. The provider breaker still ticks (`breaker_fault` is unchanged):
+/// rotation absorbs per-account capacity first, and a genuinely
+/// endpoint-wide outage opens the circuit as before. Request-shaped 4xx —
+/// including 422 — stay out: they convict the request, and rotating keys
+/// would only re-spend the verdict. Transport-synthesized 502s never reach
+/// this check: their verdict is marked `from_upstream: false`, because a
+/// dead socket is the endpoint's problem and no credential can fix it.
+#[must_use]
+fn is_capacity_refusal(status: u16) -> bool {
+    status >= 500
 }
 
 /// Which scope a terminal body retires, if it is terminal at all.
@@ -1413,11 +1431,12 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         let load_key = crate::contract::Candidate::new(provider.clone(), model);
         // Credential rollback (OmniRoute's per-connection retry inside
         // `executeTargetAttempt.ts`): a refusal that belongs to one
-        // credential — 401/402/403/429 — is re-asked on this same target
-        // while a sibling credential can still serve, so a multi-key
-        // provider's pool is exhausted *before* the chain spends its next
-        // slot on a different model. The budget is the usable pool the
-        // credential layer reported before the first dispatch: every
+        // credential — 401/402/403/429, or a 5xx that may be one account's
+        // capacity rather than the endpoint's — is re-asked on this same
+        // target while a sibling credential can still serve, so a
+        // multi-key provider's pool is exhausted *before* the chain spends
+        // its next slot on a different model. The budget is the usable pool
+        // the credential layer reported before the first dispatch: every
         // credential is tested at most once, a keyless or single-key
         // provider answers 0/1 and never re-asks, and each re-ask is a
         // fresh `exec.call`, so `post_chat`'s `pick_key` lands on the next
@@ -1733,6 +1752,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                                 error_body: upstream.error_body.clone(),
                                 retry_after: upstream.retry_after,
                                 quota,
+                                from_upstream: true,
                             }
                         }
                     }
@@ -1783,6 +1803,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                         error_body: Bytes::new(),
                         retry_after: None,
                         quota: transport_quota,
+                        from_upstream: false,
                     }
                 }
             };
@@ -1793,8 +1814,11 @@ async fn attempt_sweep<E: Executor + ?Sized>(
             // pool still has a sibling the picker can reach, bounded by the
             // usable pool seen before the first dispatch. Success, aborts
             // and non-credential statuses returned or broke out above, so
-            // only a failover verdict reaches this check.
-            if is_credential_refusal(v.status)
+            // only a failover verdict reaches this check. `from_upstream`
+            // keeps a transport-synthesized 502 out: it is the endpoint's
+            // fault, and rotating keys would only re-spend dead sockets.
+            if v.from_upstream
+                && (is_credential_refusal(v.status) || is_capacity_refusal(v.status))
                 && credential_retries + 1 < credential_budget
                 && exec.usable_credentials(provider) > 0
                 && canonical
@@ -1888,6 +1912,11 @@ struct AttemptVerdict {
     retry_after: Option<Duration>,
     /// AR-2: a spent allowance rather than a full window.
     quota: bool,
+    /// Whether `status` is a real upstream HTTP status (`true`) or the
+    /// loop's own 502 for a transport failure (`false`). Only upstream
+    /// verdicts can be per-credential refusals — a dead socket convicts
+    /// the endpoint, and no sibling key can answer it.
+    from_upstream: bool,
 }
 
 /// Collapses the chain's verdicts into the loop's terminal outcome.
@@ -4939,15 +4968,81 @@ mod tests {
         );
     }
 
-    /// A 5xx is the endpoint's fault, not one credential's: the pool is
-    /// not re-asked and the chain moves on immediately.
+    /// A 5xx may be one account's capacity rather than the endpoint's —
+    /// nvidia's per-key queue-full is the measured case — so the pool is
+    /// re-asked on the same target until a sibling credential answers or
+    /// the pool is spent, before the chain moves to the next model.
     #[test]
-    fn an_endpoint_failure_does_not_spend_the_credential_pool() {
+    fn a_capacity_refusal_retries_the_same_target_until_a_key_answers() {
+        let exec = Pooled::new(
+            "nvidia",
+            3,
+            vec![
+                Verdict::Status(503, "queue max_wait_ms limit reached"),
+                Verdict::Status(503, "queue max_wait_ms limit reached"),
+                Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ],
+        );
+        let r = Resilience::new();
+        let got = block(attempt_loop(
+            &req(),
+            &chain(&["nvidia", "cline"]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "nvidia"),
+            "the third credential's answer must win on the first target: {got:?}"
+        );
+        assert_eq!(
+            exec.seen(),
+            vec!["nvidia", "nvidia", "nvidia"],
+            "every dispatch stayed on the pool target until a key answered"
+        );
+    }
+
+    /// A spent pool on capacity refusals fails over to the next model, and
+    /// each refused key still counts one multi-credential strike.
+    #[test]
+    fn an_exhausted_capacity_pool_fails_over_to_the_next_model() {
+        let exec = Pooled::new(
+            "nvidia",
+            2,
+            vec![
+                Verdict::Status(503, "queue full"),
+                Verdict::Status(503, "queue full"),
+                Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ],
+        );
+        let r = Resilience::new();
+        r.mark_multi("nvidia", 2);
+        let got = block(attempt_loop(
+            &req(),
+            &chain(&["nvidia", "cline"]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "cline"),
+            "the sibling model must serve once the pool is spent: {got:?}"
+        );
+        assert_eq!(exec.seen(), vec!["nvidia", "nvidia", "cline"]);
+        assert!(
+            r.is_cooling_for("nvidia", "m"),
+            "each capacity refusal locks the model scope for the next request"
+        );
+    }
+
+    /// A transport failure wears a synthetic 502 but is the *endpoint's*
+    /// fault: no credential can answer a dead socket, so the pool is not
+    /// re-asked and the chain moves on immediately.
+    #[test]
+    fn a_transport_failure_does_not_spend_the_credential_pool() {
         let exec = Pooled::new(
             "kilocode",
             3,
             vec![
-                Verdict::Status(500, "upstream died"),
+                Verdict::Transport("connection refused"),
                 Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
             ],
         );
@@ -4960,7 +5055,7 @@ mod tests {
         ));
         assert!(
             matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "cline"),
-            "a 500 must fail straight over, not rotate keys: {got:?}"
+            "a dead socket must fail straight over, not rotate keys: {got:?}"
         );
         assert_eq!(exec.seen(), vec!["kilocode", "cline"]);
     }

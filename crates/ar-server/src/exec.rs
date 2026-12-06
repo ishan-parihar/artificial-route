@@ -154,6 +154,13 @@ struct KeySlot {
     auth_strikes: u16,
     /// Consecutive throttles (429). Exponential backoff when Retry-After is absent.
     throttle_strikes: u16,
+    /// Consecutive capacity refusals (5xx). A per-account queue-full is the
+    /// credential's problem even though the status looks like the
+    /// endpoint's, so the key cools on its own short ladder.
+    capacity_strikes: u16,
+    /// Consecutive spent-allowance refusals (402). Quota windows are
+    /// measured in hours, so this ladder starts far above the throttle's.
+    quota_strikes: u16,
     /// Number of concurrent requests currently in flight on this key.
     in_flight: u32,
     /// Exponential weighted moving average latency (ms) for this key.
@@ -179,6 +186,19 @@ struct KeyCursor {
 /// dispatch for does.
 const KEY_THROTTLE: std::time::Duration = std::time::Duration::from_secs(3);
 const KEY_THROTTLE_CAP: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A 5xx capacity refusal cools the credential on its own ladder: long
+/// enough for a per-account queue to drain, short enough that a transient
+/// blip does not sideline the key. Doubles per consecutive strike, capped —
+/// the same shape as the throttle ladder, at capacity scale.
+const KEY_CAPACITY: std::time::Duration = std::time::Duration::from_secs(60);
+const KEY_CAPACITY_CAP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A spent allowance (402) cools the credential on a quota scale: provider
+/// quota windows are usually hours, so the ladder starts at fifteen minutes
+/// and caps at six hours, honouring `Retry-After` when one is sent.
+const KEY_QUOTA: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const KEY_QUOTA_CAP: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
 /// An RAII stream wrapper that releases the provider key's in-flight counter on drop.
 struct KeyReleaseStream<S> {
@@ -732,10 +752,13 @@ impl ProviderConfig {
 
     /// Charges or clears the credential an attempt used, per its verdict.
     ///
-    /// A throttle (429) and an auth refusal (401/403) are the only statuses a
-    /// *credential* earns: those move traffic to the next key. A 5xx is the
-    /// endpoint's fault — the router's own cooldown table handles it, and
-    /// charging a key for it would rotate away from a healthy credential.
+    /// A throttle (429), an auth refusal (401/403), a spent allowance (402)
+    /// and a capacity refusal (5xx) are the statuses a *credential* can
+    /// earn: each moves traffic to the next key, on a ladder sized to the
+    /// window the status implies — seconds for a throttle, minutes for
+    /// capacity, hours for quota. A request-shaped 4xx convicts the
+    /// request and charges nothing here; the router's own cooldown table
+    /// and the provider breaker handle the endpoint-level view.
     fn note_key_result(
         &self,
         key: usize,
@@ -762,6 +785,8 @@ impl ProviderConfig {
         if status.is_success() {
             slot.auth_strikes = 0;
             slot.throttle_strikes = 0;
+            slot.capacity_strikes = 0;
+            slot.quota_strikes = 0;
             slot.blocked_until = None;
             return;
         }
@@ -781,6 +806,29 @@ impl ProviderConfig {
                 slot.auth_strikes = slot.auth_strikes.saturating_add(1).min(6);
                 let lockout = KEY_LOCKOUT_BASE * (1 << slot.auth_strikes);
                 slot.blocked_until = Some(now + lockout.min(KEY_LOCKOUT_CAP));
+            }
+            402 => {
+                slot.quota_strikes = slot.quota_strikes.saturating_add(1).min(6);
+                let backoff = match retry_after {
+                    Some(after) => after.max(KEY_QUOTA),
+                    None => {
+                        let multiplier = 1_u32 << slot.quota_strikes.saturating_sub(1).min(5);
+                        (KEY_QUOTA * multiplier).min(KEY_QUOTA_CAP)
+                    }
+                };
+                slot.blocked_until = Some(now + backoff);
+            }
+            code if code >= 500 => {
+                slot.capacity_strikes = slot.capacity_strikes.saturating_add(1).min(6);
+                let backoff = match retry_after {
+                    Some(after) => after.max(KEY_CAPACITY),
+                    None => {
+                        let multiplier =
+                            1_u32 << slot.capacity_strikes.saturating_sub(1).min(5);
+                        (KEY_CAPACITY * multiplier).min(KEY_CAPACITY_CAP)
+                    }
+                };
+                slot.blocked_until = Some(now + backoff);
             }
             _ => {}
         }
@@ -1465,7 +1513,9 @@ mod tests {
     use axum::http::StatusCode;
     use bytes::Bytes;
 
-    use super::{Dispatch, HttpExec, OAuthAuth, OAuthKind, ProviderConfig, Session};
+    use super::{
+        Dispatch, HttpExec, KEY_CAPACITY, KEY_QUOTA, OAuthAuth, OAuthKind, ProviderConfig, Session,
+    };
 
     fn cfg(id: &str) -> ProviderConfig {
         ProviderConfig::new(ProviderId::new(id), "https://x/v1", "k")
@@ -1972,7 +2022,12 @@ mod tests {
         assert_eq!(
             p.pick_key(),
             1,
-            "a 5xx does not advance the rotation past a healthy sibling"
+            "a 5xx capacity strike cools the key so the sibling serves"
+        );
+        assert_eq!(
+            p.usable_key_count(),
+            1,
+            "the capacity-cooled key leaves the pool the loop re-asks"
         );
 
         p.note_key_result(1, StatusCode::FORBIDDEN, None);
@@ -2007,6 +2062,46 @@ mod tests {
             p.usable_key_count(),
             1,
             "a success re-admits its credential to the count"
+        );
+    }
+
+    #[test]
+    fn capacity_and_quota_refusals_cool_the_key_on_their_own_ladders() {
+        // The credential-rollback set's two newest members: a 5xx cools on
+        // the capacity ladder (minutes), a 402 on the quota ladder (hours),
+        // and a request-shaped 4xx charges nothing at all.
+        let p = ProviderConfig::with_keys(
+            ProviderId::new("ladder-keys"),
+            "https://x/v1",
+            vec!["a".to_owned(), "b".to_owned()],
+        );
+
+        p.note_key_result(0, StatusCode::SERVICE_UNAVAILABLE, None);
+        let capacity_until = p.key_state.lock().unwrap()[0].blocked_until;
+        assert!(
+            capacity_until.is_some_and(|t| t > std::time::Instant::now() + KEY_CAPACITY / 2),
+            "a 503 must cool the key on the capacity ladder"
+        );
+
+        p.note_key_result(1, StatusCode::PAYMENT_REQUIRED, None);
+        let quota_until = p.key_state.lock().unwrap()[1].blocked_until;
+        assert!(
+            quota_until.is_some_and(|t| t > std::time::Instant::now() + KEY_QUOTA / 2),
+            "a 402 must cool the key on the quota ladder, far above capacity"
+        );
+
+        p.note_key_result(0, StatusCode::UNPROCESSABLE_ENTITY, None);
+        let still_capacity = p.key_state.lock().unwrap()[0].blocked_until;
+        assert_eq!(
+            still_capacity, capacity_until,
+            "a request-shaped 4xx must not touch the credential's window"
+        );
+
+        p.note_key_result(0, StatusCode::OK, None);
+        assert_eq!(
+            p.usable_key_count(),
+            1,
+            "only the quota-cooled key remains out of the pool"
         );
     }
 
