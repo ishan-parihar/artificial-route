@@ -4423,7 +4423,26 @@ fn decorate(
             // must return BAD_REQUEST at the boundary rather than mutating to BAD_GATEWAY.
             // Mutating to 502 causes edge proxies (e.g. Cloudflare) to drop the JSON
             // payload and serve generic HTML error pages that crash client JSON parsers.
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            //
+            // B2 ruling (2026-12-07): chain exhaustion is a *service-level* failure,
+            // not the client's. A last-status 400 — an upstream rejecting the
+            // request itself (context length, capability) — still reaches the
+            // client as 400, because that is the one status that asks the client
+            // to change the request. Every other last-status collapses to 503
+            // (or 429 when the last refusal was a throttle): an echoed 422/404/500
+            // reads as "your
+            // request is bad" to clients and upstream proxies that do not retry
+            // 4xx, and OmniRoute's terminal combo statuses are service-level
+            // (503/429/504) for the same reason. 503 survives the Cloudflare edge —
+            // only origin 502/504 get their bodies replaced
+            // (docs/plans/2026-10-30-upstream-rejections-and-502-cloudflare-html.md).
+            let status = match upstream_status {
+                x if x == StatusCode::BAD_REQUEST.as_u16() => StatusCode::BAD_REQUEST,
+                x if x == StatusCode::TOO_MANY_REQUESTS.as_u16() => {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
             // The last provider's own identifier, when it is one this build
             // passes through. The reference projects upstream codes through
             // an allowlist (`open-sse/utils/error.ts:43-352`, ~310 entries)
@@ -10316,10 +10335,67 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             resp.headers()[axum::http::header::CONTENT_TYPE],
             "application/json"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_exhaustion_is_service_level_not_the_last_upstreams_status() {
+        // B2 ruling (2026-12-07): a transient upstream flake must not reach the
+        // client as the upstream's own 4xx — an echoed 422 reads as "your
+        // request is bad" and clients/proxies do not retry it. Only a 400,
+        // where every upstream rejected the request itself, still passes.
+        let exec = Arc::new(FailingExec(422, r#"{"error":{"message":"flaky"}}"#));
+        let router = crate::app::app(routed_under(exec));
+        let resp = drive(
+            &router,
+            chat(
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                &[],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_of(resp).await;
+        assert_eq!(body["error"]["code"], "upstream_unavailable");
+        assert_eq!(body["error"]["type"], "server_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("all providers failed")),
+            "the message still names the chain: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_unanimous_upstream_400_still_reaches_the_client_as_400() {
+        // The one status that asks the client to change the request: context
+        // length and capability rejections must not be laundered into a 503
+        // the client would retry unchanged.
+        let exec = Arc::new(FailingExec(
+            400,
+            r#"{"error":{"message":"context length exceeded"}}"#,
+        ));
+        let router = crate::app::app(routed_under(exec));
+        let resp = drive(
+            &router,
+            chat(
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                &[],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_of(resp).await;
+        assert_eq!(body["error"]["code"], "upstream_request_rejected");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("all providers rejected")),
+            "the message still names the chain: {body}"
         );
     }
 
@@ -10843,10 +10919,10 @@ mod tests {
     }
 
     // A JSON body on a chat route that is a valid canonical request reaches the
-    // pipeline, where the null executor refuses with a 502. That 502 is the proof
-    // the body was translated rather than refused at the edge — and the charset
-    // parameter is the interesting half, since refusing it would break every
-    // client that sets one.
+    // pipeline, where the null executor refuses and the chain-exhausted arm
+    // answers 503. That 503 is the proof the body was translated rather than
+    // refused at the edge — and the charset parameter is the interesting half,
+    // since refusing it would break every client that sets one.
     #[tokio::test]
     async fn a_json_body_with_a_charset_reaches_the_pipeline() {
         let router = crate::app::app(routed());
@@ -10860,7 +10936,7 @@ mod tests {
         .await;
         assert_eq!(
             resp.status(),
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "the body was refused at the edge"
         );
     }
