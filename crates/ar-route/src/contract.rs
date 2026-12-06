@@ -681,6 +681,22 @@ pub trait ArExec: Send + Sync {
         content_type: &'a str,
         body: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<MediaReply, ExecError>> + Send + 'a>>;
+
+    /// How many credentials could still serve `provider` right now.
+    ///
+    /// The credential layer's answer to "is there a sibling to rotate to":
+    /// `0` for a keyless row, a provider whose every credential is cooling or
+    /// auth-locked, and an OAuth session — which rotates inside its own
+    /// connection rather than through this pool. The attempt loop reads it
+    /// to re-ask a target whose refusal belonged to one credential
+    /// (OmniRoute's per-connection retry inside `executeTargetAttempt`)
+    /// without spending a chain slot per key.
+    ///
+    /// Defaults to `0`: an executor with no credential pool has no sibling
+    /// to offer, and the loop's one dispatch per target is unchanged.
+    fn usable_credentials(&self, _provider: &ProviderId) -> usize {
+        0
+    }
 }
 
 /// What [`Router::attempt_loop`](crate::Router::attempt_loop) executes against.
@@ -696,6 +712,10 @@ impl<T: ArExec + ?Sized> Executor for T {
         canonical: &'a CanonicalRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Upstream, ExecError>> + Send + 'a>> {
         self.post_chat(provider, canonical)
+    }
+
+    fn usable_credentials(&self, provider: &ProviderId) -> usize {
+        <T as ArExec>::usable_credentials(self, provider)
     }
 }
 
@@ -716,6 +736,15 @@ pub trait Executor: Send + Sync {
         provider: &'a ProviderId,
         canonical: &'a CanonicalRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Upstream, ExecError>> + Send + 'a>>;
+
+    /// [`ArExec::usable_credentials`] at the loop's seam.
+    ///
+    /// Defaults to `0` — no credential pool, no sibling to rotate to — so a
+    /// test double or a bespoke executor keeps the one-dispatch-per-target
+    /// behaviour unless it opts in.
+    fn usable_credentials(&self, _provider: &ProviderId) -> usize {
+        0
+    }
 }
 
 #[cfg(test)]

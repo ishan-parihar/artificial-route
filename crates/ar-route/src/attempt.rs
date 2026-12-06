@@ -839,6 +839,20 @@ fn breaker_fault(status: u16) -> bool {
         || status >= 500
 }
 
+/// Whether `status` is a refusal of *one credential* rather than of the
+/// request or the endpoint — the set the executor's per-key cooldowns
+/// already charge (401/403 auth strikes, 429 throttle backoff) plus 402,
+/// whose spent allowance is likewise per-account. The attempt loop re-asks
+/// the same target on these while a sibling credential can still serve —
+/// OmniRoute's per-connection retry inside `executeTargetAttempt.ts`, which
+/// is what "try every key, then the next model" means. Every other status
+/// convicts the request (other 4xx), the endpoint (408/5xx, transport), or
+/// is terminal, and rotating keys would only re-spend it.
+#[must_use]
+fn is_credential_refusal(status: u16) -> bool {
+    matches!(status, UNAUTHORIZED | PAYMENT_REQUIRED | FORBIDDEN | RATE_LIMITED)
+}
+
 /// Which scope a terminal body retires, if it is terminal at all.
 ///
 /// The account check runs first and wins: an account that has been deactivated
@@ -1397,365 +1411,406 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         // paired with every exit below, so a target never looks busy because
         // of a request that finished.
         let load_key = crate::contract::Candidate::new(provider.clone(), model);
-        crate::strategy::TargetLoads::global().acquire(&load_key);
-        // Hedging (OmniRoute `comboAttemptLoop.ts`): for a small body with a
-        // healthy sibling behind it, race a speculative second dispatch after
-        // `hedge_delay` so a slow free-tier provider is beaten by its sibling.
-        // Whichever settles first wins; the loser's future is dropped (its
-        // socket closes), and only the winner is classified below. Off by
-        // default (`hedge_delay == 0`), and never for a large body or the last
-        // target (nothing to hedge against).
-        let hedge_target = if !cfg.hedge_delay.is_zero()
-            && (cfg.hedge_max_body == 0 || canonical.body.len() <= cfg.hedge_max_body)
-            && index + 1 < fallback_chain.len()
-        {
-            fallback_chain.get(index + 1)
-        } else {
-            None
-        };
-        // Intra-retry (OmniRoute `rateLimitIntraRetry.ts`): a 429 whose
-        // `Retry-After` fits inside `intra_retry_max_hint` clears with one short
-        // sleep against the *same* target, cheaper than rotating the chain and
-        // back. A longer hint, or a non-429, returns immediately so the chain
-        // moves on. Bounded to a single extra call so a flapping target cannot
-        // spin the request.
-        // Which chain entry produced `call` — the hedge's when it won, so a
-        // field-downgrade retry re-asks that target rather than the primary.
-        let mut call_entry: Option<&ChainTarget> = None;
-        let mut call = if let Some(hedge) = hedge_target {
-            let hedge_provider = hedge.provider.clone();
-            let hedge_model = hedge.model.clone();
-            let hedge_attempt = canonical
-                .clone()
-                .with_model(hedge_model.as_ref())
-                .with_deadline(canonical.deadline.map(|d| d.split_for(remaining_targets)));
-            let primary = exec.call(provider, &attempt);
-            let speculative = async move {
-                tokio::time::sleep(cfg.hedge_delay).await;
-                exec.call(&hedge_provider, &hedge_attempt).await
+        // Credential rollback (OmniRoute's per-connection retry inside
+        // `executeTargetAttempt.ts`): a refusal that belongs to one
+        // credential — 401/402/403/429 — is re-asked on this same target
+        // while a sibling credential can still serve, so a multi-key
+        // provider's pool is exhausted *before* the chain spends its next
+        // slot on a different model. The budget is the usable pool the
+        // credential layer reported before the first dispatch: every
+        // credential is tested at most once, a keyless or single-key
+        // provider answers 0/1 and never re-asks, and each re-ask is a
+        // fresh `exec.call`, so `post_chat`'s `pick_key` lands on the next
+        // unblocked key while the verdict it returns is charged like any
+        // other — one multi-credential strike per refused key.
+        let credential_budget = exec.usable_credentials(provider);
+        let mut credential_retries = 0usize;
+        let verdict = loop {
+            crate::strategy::TargetLoads::global().acquire(&load_key);
+            // Hedging (OmniRoute `comboAttemptLoop.ts`): for a small body with a
+            // healthy sibling behind it, race a speculative second dispatch after
+            // `hedge_delay` so a slow free-tier provider is beaten by its sibling.
+            // Whichever settles first wins; the loser's future is dropped (its
+            // socket closes), and only the winner is classified below. Off by
+            // default (`hedge_delay == 0`), and never for a large body or the last
+            // target (nothing to hedge against).
+            let hedge_target = if !cfg.hedge_delay.is_zero()
+                && (cfg.hedge_max_body == 0 || canonical.body.len() <= cfg.hedge_max_body)
+                && index + 1 < fallback_chain.len()
+            {
+                fallback_chain.get(index + 1)
+            } else {
+                None
             };
-            tokio::select! {
-                biased;
-                res = primary => res,
-                res = speculative => {
-                    call_entry = Some(hedge);
-                    tracing::debug!(provider = %provider, model, "hedge won; using speculative response");
-                    res
-                }
-            }
-        } else {
-            exec.call(provider, &attempt).await
-        };
-        if cfg.intra_retry
-            && let Ok(ref resp) = call
-            && resp.status.as_u16() == RATE_LIMITED
-            && let Some(hint) = resp.retry_after
-            && hint <= cfg.intra_retry_max_hint
-            && canonical.deadline.is_none_or(|d| d.remaining().is_some_and(|l| l > hint))
-        {
-            tracing::debug!(
-                provider = %provider,
-                model,
-                hint_ms = hint.as_millis() as u64,
-                "429 with short retry hint; intra-retrying same target"
-            );
-            tokio::time::sleep(hint).await;
-            call = exec.call(provider, &attempt).await;
-        }
-        // Field-downgrade recovery (OmniRoute `applyFieldDowngradeRecovery`):
-        // a 400 that names a request field the target does not accept is
-        // re-asked on the *same* target with the field removed, before the
-        // response is classified. Failing over with the poison intact just
-        // moves the same 400 down the chain — every sibling reads the same
-        // field and refuses it the same way, which is how one `reasoning`
-        // object became "all providers failed; last was nvidia".
-        //
-        // Chained like the reference's `strippedFields`: each round must
-        // strip a field not already stripped, capped at
-        // [`FIELD_DOWNGRADE_LIMIT`] rounds, so a body naming two bad fields
-        // is still answered without spending a chain slot. A hedge win
-        // retries the hedge's provider and model, not the primary's.
-        let mut stripped_top: BTreeSet<String> = BTreeSet::new();
-        let mut stripped_msg: BTreeSet<String> = BTreeSet::new();
-        let mut dispatched_body = canonical.body.clone();
-        for _ in 0..FIELD_DOWNGRADE_LIMIT {
-            let Ok(ref resp) = call else { break };
-            if resp.status != StatusCode::BAD_REQUEST {
-                break;
-            }
-            let Some((top, msg)) = plan_field_downgrade(
-                &body_text(resp),
-                &dispatched_body,
-                &stripped_top,
-                &stripped_msg,
-            ) else {
-                break;
-            };
-            let Some(body) = strip_request_fields(&dispatched_body, &top, &msg) else {
-                break;
-            };
-            for field in &top {
-                stripped_top.insert(field.clone());
-            }
-            for field in &msg {
-                stripped_msg.insert(field.clone());
-            }
-            dispatched_body = body.clone();
-            let (target_provider, target_model) = match call_entry {
-                Some(entry) => (&entry.provider, entry.model.as_ref()),
-                None => (provider, model),
-            };
-            let mut retry = canonical
-                .clone()
-                .with_model(target_model)
-                .with_deadline(canonical.deadline.map(|d| d.split_for(remaining_targets)));
-            retry.body = body;
-            tracing::info!(
-                provider = %target_provider,
-                model = target_model,
-                stripped_top = ?top,
-                stripped_msg = ?msg,
-                "upstream 400 named unsupported field(s); retrying without them"
-            );
-            call = exec.call(target_provider, &retry).await;
-        }
-        let verdict = match call {
-            Ok(mut upstream) => {
-                // A non-streaming attempt's body is drainable here and nowhere
-                // earlier: the executor relays the success payload as a chunk
-                // stream, and `error_body` only ever holds non-2xx. Draining a
-                // streamed attempt would serialize the relay the client is
-                // already reading, so the scan below reaches streaming bodies
-                // as the empty string and can never fail them.
-                let drained = if canonical.stream {
-                    String::new()
-                } else {
-                    let body = drain_success_body(&mut upstream).await;
-                    // `drain_success_body` leaves the stream holding the whole
-                    // body again — the head it scanned, the tail past the cap,
-                    // and whatever the upstream had left — so the relay below
-                    // needs no re-wrap of its own. The head is what the scan
-                    // reads; the client keeps the original.
-                    String::from_utf8_lossy(&body).into_owned()
+            // Intra-retry (OmniRoute `rateLimitIntraRetry.ts`): a 429 whose
+            // `Retry-After` fits inside `intra_retry_max_hint` clears with one short
+            // sleep against the *same* target, cheaper than rotating the chain and
+            // back. A longer hint, or a non-429, returns immediately so the chain
+            // moves on. Bounded to a single extra call so a flapping target cannot
+            // spin the request.
+            // Which chain entry produced `call` — the hedge's when it won, so a
+            // field-downgrade retry re-asks that target rather than the primary.
+            let mut call_entry: Option<&ChainTarget> = None;
+            let mut call = if let Some(hedge) = hedge_target {
+                let hedge_provider = hedge.provider.clone();
+                let hedge_model = hedge.model.clone();
+                let hedge_attempt = canonical
+                    .clone()
+                    .with_model(hedge_model.as_ref())
+                    .with_deadline(canonical.deadline.map(|d| d.split_for(remaining_targets)));
+                let primary = exec.call(provider, &attempt);
+                let speculative = async move {
+                    tokio::time::sleep(cfg.hedge_delay).await;
+                    exec.call(&hedge_provider, &hedge_attempt).await
                 };
-                let scan = if drained.is_empty() {
-                    body_text(&upstream)
-                } else {
-                    drained
-                };
-                let classification = classify_status_detailed(upstream.status.as_u16(), &scan);
-                let mut step = classification.step;
-                let mut rule = classification.rule;
-                // Empty-completion classifier (docs/22, D5). Only fails over when
-                // another target exists: a single-target chain relays its empty
-                // answer as it always did, rather than turning it into a 502.
-                if !canonical.stream
-                    && matches!(step, Step::Success)
-                    && empty_failovers == 0
-                    && index + 1 < fallback_chain.len()
-                    && is_empty_completion(&scan)
-                {
-                    empty_failovers += 1;
-                    tracing::warn!(provider = %provider, model, "2xx completion is empty; failing over");
-                    step = Step::Failover { status: 502 };
-                    rule = "empty_completion";
-                }
-                // The first-byte gate: a streamed attempt is only committed
-                // once its first byte crosses (or the window gives up on it).
-                // The client's 200 + SSE headers are sent when this loop
-                // returns, so until then a 200 whose stream dies byte-less is
-                // still failover-able — and that is exactly the shape nvidia's
-                // transport drops produce (a 2xx, then a decode error on the
-                // first body read, swallowed to an early end at the exec
-                // boundary). Without the gate the client gets a zero-frame
-                // truncated stream and never learns another member existed.
-                //
-                // There is deliberately **no answer gate here**. A first byte
-                // only proves bytes; what they *were* cannot be judged from this
-                // loop, because by the time an answer-shaped verdict existed the
-                // headers would already be committed and a 502 could only
-                // truncate the body the client is mid-way through reading. That
-                // verdict belongs where the body is actually assembled — the
-                // relay in `ar-server` — which is what re-asks the chain when a
-                // stream closes having delivered nothing (AR-8).
-                if canonical.stream
-                    && matches!(step, Step::Success)
-                    && let StreamGate::Empty = gate_first_byte(
-                        &mut upstream,
-                        if cfg.first_byte_window.is_zero() {
-                            FIRST_BYTE_WINDOW
-                        } else {
-                            cfg.first_byte_window
-                        },
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        provider = %provider,
-                        model,
-                        "2xx stream produced no bytes; failing over"
-                    );
-                    step = Step::Failover { status: 502 };
-                    rule = "empty_stream";
-                }
-                match step {
-                    Step::Success => {
-                        // Success clears all error state for this key
-                        // (`connectionCooldown.ts`), so the next failure of an
-                        // otherwise-healthy provider starts from `base` again — and
-                        // closes the breaker, since a working call is proof the
-                        // provider is back.
-                        resilience.record_success(provider.as_str());
-                        // A successful dispatch is also proof the model itself
-                        // is answering, so the multi-credential strike count for
-                        // this `provider:model` is wiped. Without it a target
-                        // that throttles intermittently would bank strikes
-                        // across minutes and eventually lock while still
-                        // healthy.
-                        resilience.clear_multi_strikes(provider.as_str(), model);
-                        // A non-stream body is whole here, so the breaker is credited
-                        // now. A stream's verdict waits for its body to end (R5):
-                        // `settle_stream` takes it in the server, where the body is read.
-                        // The one exception is a half-open probe, which closes at first
-                        // byte so a long stream cannot hold the breaker shut for its length.
-                        if canonical.stream {
-                            resilience.credit_first_byte(provider.as_str());
-                        } else {
-                            resilience.record_provider_success(provider.as_str());
-                        }
-                        // The request is done with this target.
-                        crate::strategy::TargetLoads::global().release(&load_key);
-                        return Ok(AttemptOutcome::Succeeded {
-                            provider: provider.clone(),
-                            // One allocation, on the request path, at most
-                            // once per request: converting `&str` to
-                            // `Arc<str>` copies the model name. Cheaper than
-                            // making the loop hold a `Strng` borrow across
-                            // the `exec.call` await, and the name is a few
-                            // dozen bytes.
-                            model: Strng::from(model),
-                            attempts: tried,
-                            diagnostic: last_diagnostic,
-                            upstream,
-                        });
-                    }
-                    Step::Abort { status } => {
-                        let diagnostic = AttemptDiagnostic::new(
-                            provider,
-                            model,
-                            tried,
-                            upstream.status.as_u16(),
-                            rule,
-                        );
-                        tracing::warn!(
-                            provider = %provider,
-                            upstream_model = model,
-                            attempt = tried,
-                            status = upstream.status.as_u16(),
-                            classifier_rule = rule,
-                            "upstream refusal classified as terminal"
-                        );
-                        crate::strategy::TargetLoads::global().release(&load_key);
-                        return Ok(AttemptOutcome::Abort(AbortReport {
-                            status,
-                            reason: abort_reason(status),
-                            tried,
-                            last_provider: Some(provider.clone()),
-                            diagnostic: Some(diagnostic),
-                        }));
-                    }
-                    Step::Failover { status } => {
-                        let diagnostic = AttemptDiagnostic::new(
-                            provider,
-                            model,
-                            tried,
-                            upstream.status.as_u16(),
-                            rule,
-                        );
-                        last_diagnostic = Some(diagnostic);
-                        let mut quota = quota_seen;
-                        let (cooldown, throttled) = charge_failure(
-                            resilience,
-                            provider,
-                            model,
-                            status,
-                            &body_text(&upstream),
-                            upstream.retry_after,
-                            &mut quota,
-                        );
-                        quota_seen |= quota;
-                        clear_stale_pin(pins, canonical.session.as_deref(), provider);
-                        // This target is done: the request moves to the next one.
-                        crate::strategy::TargetLoads::global().release(&load_key);
-                        tracing::warn!(
-                            provider = %provider,
-                            upstream_model = model,
-                            attempt = tried,
-                            status,
-                            classifier_rule = rule,
-                            cooldown_ms = cooldown.as_millis() as u64,
-                            "attempt failed over"
-                        );
-                        AttemptVerdict {
-                            status,
-                            provider: provider.clone(),
-                            cooldown,
-                            retry: throttled,
-                            error_body: upstream.error_body.clone(),
-                            retry_after: upstream.retry_after,
-                            quota,
-                        }
+                tokio::select! {
+                    biased;
+                    res = primary => res,
+                    res = speculative => {
+                        call_entry = Some(hedge);
+                        tracing::debug!(provider = %provider, model, "hedge won; using speculative response");
+                        res
                     }
                 }
-            }
-            Err(ExecError::Aborted) => {
-                // The client hung up. The provider did nothing wrong, so it is
-                // neither cooled nor given a breaker tick — charging a client
-                // disconnect to the provider would take a healthy endpoint out
-                // of rotation for every other client. And there is nobody to
-                // fail over to, so the request ends here.
-                tracing::debug!(provider = %provider, model, "client aborted the request");
-                crate::strategy::TargetLoads::global().release(&load_key);
-                return Ok(AttemptOutcome::Abort(AbortReport {
-                    status: StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
-                    reason: "client disconnected".to_owned(),
-                    tried,
-                    last_provider: Some(provider.clone()),
-                    diagnostic: None,
-                }));
-            }
-            Err(ExecError::Transport(msg)) => {
-                // No verdict from the provider at all: charge a cooldown so the
-                // next request does not walk into the same dead socket, and a
-                // breaker tick so enough dead sockets take the provider out.
-                let mut transport_quota = false;
-                let (cooldown, _) = charge_failure(
-                    resilience,
-                    provider,
+            } else {
+                exec.call(provider, &attempt).await
+            };
+            if cfg.intra_retry
+                && let Ok(ref resp) = call
+                && resp.status.as_u16() == RATE_LIMITED
+                && let Some(hint) = resp.retry_after
+                && hint <= cfg.intra_retry_max_hint
+                && canonical.deadline.is_none_or(|d| d.remaining().is_some_and(|l| l > hint))
+            {
+                tracing::debug!(
+                    provider = %provider,
                     model,
-                    502,
-                    "",
-                    None,
-                    &mut transport_quota,
+                    hint_ms = hint.as_millis() as u64,
+                    "429 with short retry hint; intra-retrying same target"
                 );
-                let diagnostic =
-                    AttemptDiagnostic::new(provider, model, tried, 502, "transport_error");
-                last_diagnostic = Some(diagnostic);
-                clear_stale_pin(pins, canonical.session.as_deref(), provider);
-                crate::strategy::TargetLoads::global().release(&load_key);
-                tracing::warn!(provider = %provider, upstream_model = model, attempt = tried, classifier_rule = "transport_error", error = %msg, "transport failure, failing over");
-                // A transport failure is never a spent allowance: no body, no
-                // billing statement, no quota.
-                AttemptVerdict {
-                    status: 502,
-                    provider: provider.clone(),
-                    cooldown,
-                    retry: false,
-                    error_body: Bytes::new(),
-                    retry_after: None,
-                    quota: transport_quota,
-                }
+                tokio::time::sleep(hint).await;
+                call = exec.call(provider, &attempt).await;
             }
+            // Field-downgrade recovery (OmniRoute `applyFieldDowngradeRecovery`):
+            // a 400 that names a request field the target does not accept is
+            // re-asked on the *same* target with the field removed, before the
+            // response is classified. Failing over with the poison intact just
+            // moves the same 400 down the chain — every sibling reads the same
+            // field and refuses it the same way, which is how one `reasoning`
+            // object became "all providers failed; last was nvidia".
+            //
+            // Chained like the reference's `strippedFields`: each round must
+            // strip a field not already stripped, capped at
+            // [`FIELD_DOWNGRADE_LIMIT`] rounds, so a body naming two bad fields
+            // is still answered without spending a chain slot. A hedge win
+            // retries the hedge's provider and model, not the primary's.
+            let mut stripped_top: BTreeSet<String> = BTreeSet::new();
+            let mut stripped_msg: BTreeSet<String> = BTreeSet::new();
+            let mut dispatched_body = canonical.body.clone();
+            for _ in 0..FIELD_DOWNGRADE_LIMIT {
+                let Ok(ref resp) = call else { break };
+                if resp.status != StatusCode::BAD_REQUEST {
+                    break;
+                }
+                let Some((top, msg)) = plan_field_downgrade(
+                    &body_text(resp),
+                    &dispatched_body,
+                    &stripped_top,
+                    &stripped_msg,
+                ) else {
+                    break;
+                };
+                let Some(body) = strip_request_fields(&dispatched_body, &top, &msg) else {
+                    break;
+                };
+                for field in &top {
+                    stripped_top.insert(field.clone());
+                }
+                for field in &msg {
+                    stripped_msg.insert(field.clone());
+                }
+                dispatched_body = body.clone();
+                let (target_provider, target_model) = match call_entry {
+                    Some(entry) => (&entry.provider, entry.model.as_ref()),
+                    None => (provider, model),
+                };
+                let mut retry = canonical
+                    .clone()
+                    .with_model(target_model)
+                    .with_deadline(canonical.deadline.map(|d| d.split_for(remaining_targets)));
+                retry.body = body;
+                tracing::info!(
+                    provider = %target_provider,
+                    model = target_model,
+                    stripped_top = ?top,
+                    stripped_msg = ?msg,
+                    "upstream 400 named unsupported field(s); retrying without them"
+                );
+                call = exec.call(target_provider, &retry).await;
+            }
+            let v = match call {
+                Ok(mut upstream) => {
+                    // A non-streaming attempt's body is drainable here and nowhere
+                    // earlier: the executor relays the success payload as a chunk
+                    // stream, and `error_body` only ever holds non-2xx. Draining a
+                    // streamed attempt would serialize the relay the client is
+                    // already reading, so the scan below reaches streaming bodies
+                    // as the empty string and can never fail them.
+                    let drained = if canonical.stream {
+                        String::new()
+                    } else {
+                        let body = drain_success_body(&mut upstream).await;
+                        // `drain_success_body` leaves the stream holding the whole
+                        // body again — the head it scanned, the tail past the cap,
+                        // and whatever the upstream had left — so the relay below
+                        // needs no re-wrap of its own. The head is what the scan
+                        // reads; the client keeps the original.
+                        String::from_utf8_lossy(&body).into_owned()
+                    };
+                    let scan = if drained.is_empty() {
+                        body_text(&upstream)
+                    } else {
+                        drained
+                    };
+                    let classification = classify_status_detailed(upstream.status.as_u16(), &scan);
+                    let mut step = classification.step;
+                    let mut rule = classification.rule;
+                    // Empty-completion classifier (docs/22, D5). Only fails over when
+                    // another target exists: a single-target chain relays its empty
+                    // answer as it always did, rather than turning it into a 502.
+                    if !canonical.stream
+                        && matches!(step, Step::Success)
+                        && empty_failovers == 0
+                        && index + 1 < fallback_chain.len()
+                        && is_empty_completion(&scan)
+                    {
+                        empty_failovers += 1;
+                        tracing::warn!(provider = %provider, model, "2xx completion is empty; failing over");
+                        step = Step::Failover { status: 502 };
+                        rule = "empty_completion";
+                    }
+                    // The first-byte gate: a streamed attempt is only committed
+                    // once its first byte crosses (or the window gives up on it).
+                    // The client's 200 + SSE headers are sent when this loop
+                    // returns, so until then a 200 whose stream dies byte-less is
+                    // still failover-able — and that is exactly the shape nvidia's
+                    // transport drops produce (a 2xx, then a decode error on the
+                    // first body read, swallowed to an early end at the exec
+                    // boundary). Without the gate the client gets a zero-frame
+                    // truncated stream and never learns another member existed.
+                    //
+                    // There is deliberately **no answer gate here**. A first byte
+                    // only proves bytes; what they *were* cannot be judged from this
+                    // loop, because by the time an answer-shaped verdict existed the
+                    // headers would already be committed and a 502 could only
+                    // truncate the body the client is mid-way through reading. That
+                    // verdict belongs where the body is actually assembled — the
+                    // relay in `ar-server` — which is what re-asks the chain when a
+                    // stream closes having delivered nothing (AR-8).
+                    if canonical.stream
+                        && matches!(step, Step::Success)
+                        && let StreamGate::Empty = gate_first_byte(
+                            &mut upstream,
+                            if cfg.first_byte_window.is_zero() {
+                                FIRST_BYTE_WINDOW
+                            } else {
+                                cfg.first_byte_window
+                            },
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            provider = %provider,
+                            model,
+                            "2xx stream produced no bytes; failing over"
+                        );
+                        step = Step::Failover { status: 502 };
+                        rule = "empty_stream";
+                    }
+                    match step {
+                        Step::Success => {
+                            // Success clears all error state for this key
+                            // (`connectionCooldown.ts`), so the next failure of an
+                            // otherwise-healthy provider starts from `base` again — and
+                            // closes the breaker, since a working call is proof the
+                            // provider is back.
+                            resilience.record_success(provider.as_str());
+                            // A successful dispatch is also proof the model itself
+                            // is answering, so the multi-credential strike count for
+                            // this `provider:model` is wiped. Without it a target
+                            // that throttles intermittently would bank strikes
+                            // across minutes and eventually lock while still
+                            // healthy.
+                            resilience.clear_multi_strikes(provider.as_str(), model);
+                            // A non-stream body is whole here, so the breaker is credited
+                            // now. A stream's verdict waits for its body to end (R5):
+                            // `settle_stream` takes it in the server, where the body is read.
+                            // The one exception is a half-open probe, which closes at first
+                            // byte so a long stream cannot hold the breaker shut for its length.
+                            if canonical.stream {
+                                resilience.credit_first_byte(provider.as_str());
+                            } else {
+                                resilience.record_provider_success(provider.as_str());
+                            }
+                            // The request is done with this target.
+                            crate::strategy::TargetLoads::global().release(&load_key);
+                            return Ok(AttemptOutcome::Succeeded {
+                                provider: provider.clone(),
+                                // One allocation, on the request path, at most
+                                // once per request: converting `&str` to
+                                // `Arc<str>` copies the model name. Cheaper than
+                                // making the loop hold a `Strng` borrow across
+                                // the `exec.call` await, and the name is a few
+                                // dozen bytes.
+                                model: Strng::from(model),
+                                attempts: tried,
+                                diagnostic: last_diagnostic,
+                                upstream,
+                            });
+                        }
+                        Step::Abort { status } => {
+                            let diagnostic = AttemptDiagnostic::new(
+                                provider,
+                                model,
+                                tried,
+                                upstream.status.as_u16(),
+                                rule,
+                            );
+                            tracing::warn!(
+                                provider = %provider,
+                                upstream_model = model,
+                                attempt = tried,
+                                status = upstream.status.as_u16(),
+                                classifier_rule = rule,
+                                "upstream refusal classified as terminal"
+                            );
+                            crate::strategy::TargetLoads::global().release(&load_key);
+                            return Ok(AttemptOutcome::Abort(AbortReport {
+                                status,
+                                reason: abort_reason(status),
+                                tried,
+                                last_provider: Some(provider.clone()),
+                                diagnostic: Some(diagnostic),
+                            }));
+                        }
+                        Step::Failover { status } => {
+                            let diagnostic = AttemptDiagnostic::new(
+                                provider,
+                                model,
+                                tried,
+                                upstream.status.as_u16(),
+                                rule,
+                            );
+                            last_diagnostic = Some(diagnostic);
+                            let mut quota = quota_seen;
+                            let (cooldown, throttled) = charge_failure(
+                                resilience,
+                                provider,
+                                model,
+                                status,
+                                &body_text(&upstream),
+                                upstream.retry_after,
+                                &mut quota,
+                            );
+                            quota_seen |= quota;
+                            clear_stale_pin(pins, canonical.session.as_deref(), provider);
+                            // This target is done: the request moves to the next one.
+                            crate::strategy::TargetLoads::global().release(&load_key);
+                            tracing::warn!(
+                                provider = %provider,
+                                upstream_model = model,
+                                attempt = tried,
+                                status,
+                                classifier_rule = rule,
+                                cooldown_ms = cooldown.as_millis() as u64,
+                                "attempt failed over"
+                            );
+                            AttemptVerdict {
+                                status,
+                                provider: provider.clone(),
+                                cooldown,
+                                retry: throttled,
+                                error_body: upstream.error_body.clone(),
+                                retry_after: upstream.retry_after,
+                                quota,
+                            }
+                        }
+                    }
+                }
+                Err(ExecError::Aborted) => {
+                    // The client hung up. The provider did nothing wrong, so it is
+                    // neither cooled nor given a breaker tick — charging a client
+                    // disconnect to the provider would take a healthy endpoint out
+                    // of rotation for every other client. And there is nobody to
+                    // fail over to, so the request ends here.
+                    tracing::debug!(provider = %provider, model, "client aborted the request");
+                    crate::strategy::TargetLoads::global().release(&load_key);
+                    return Ok(AttemptOutcome::Abort(AbortReport {
+                        status: StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
+                        reason: "client disconnected".to_owned(),
+                        tried,
+                        last_provider: Some(provider.clone()),
+                        diagnostic: None,
+                    }));
+                }
+                Err(ExecError::Transport(msg)) => {
+                    // No verdict from the provider at all: charge a cooldown so the
+                    // next request does not walk into the same dead socket, and a
+                    // breaker tick so enough dead sockets take the provider out.
+                    let mut transport_quota = false;
+                    let (cooldown, _) = charge_failure(
+                        resilience,
+                        provider,
+                        model,
+                        502,
+                        "",
+                        None,
+                        &mut transport_quota,
+                    );
+                    let diagnostic =
+                        AttemptDiagnostic::new(provider, model, tried, 502, "transport_error");
+                    last_diagnostic = Some(diagnostic);
+                    clear_stale_pin(pins, canonical.session.as_deref(), provider);
+                    crate::strategy::TargetLoads::global().release(&load_key);
+                    tracing::warn!(provider = %provider, upstream_model = model, attempt = tried, classifier_rule = "transport_error", error = %msg, "transport failure, failing over");
+                    // A transport failure is never a spent allowance: no body, no
+                    // billing statement, no quota.
+                    AttemptVerdict {
+                        status: 502,
+                        provider: provider.clone(),
+                        cooldown,
+                        retry: false,
+                        error_body: Bytes::new(),
+                        retry_after: None,
+                        quota: transport_quota,
+                    }
+                }
+            };
+            // The verdict above already charged this credential — the
+            // executor's per-key cooldown inside `post_chat`, the
+            // multi-credential strike inside `charge_failure` — so a
+            // credential-scoped refusal re-asks the same target while the
+            // pool still has a sibling the picker can reach, bounded by the
+            // usable pool seen before the first dispatch. Success, aborts
+            // and non-credential statuses returned or broke out above, so
+            // only a failover verdict reaches this check.
+            if is_credential_refusal(v.status)
+                && credential_retries + 1 < credential_budget
+                && exec.usable_credentials(provider) > 0
+                && canonical
+                    .deadline
+                    .is_none_or(|d| d.remaining().is_some())
+            {
+                credential_retries += 1;
+                tracing::debug!(
+                    provider = %provider,
+                    model,
+                    credential_retries,
+                    "credential refused; re-asking target on next credential"
+                );
+                continue;
+            }
+            break v;
         };
         if verdict.retry {
             earliest_throttled = Some(
@@ -2513,6 +2568,53 @@ mod tests {
         }
     }
 
+    /// A scripted executor that also answers `usable_credentials`: the
+    /// credential-pool half of the two-pronged fallback. `pool` names the
+    /// provider whose dispatches draw the pool down — one credential's
+    /// verdict spent per call, the way `post_chat`'s `note_key_result`
+    /// blocks a refused key. Every other provider answers 0, which is what
+    /// a single-credential row reports.
+    struct Pooled {
+        inner: Scripted,
+        pool: &'static str,
+        usable: AtomicUsize,
+    }
+
+    impl Pooled {
+        fn new(pool: &'static str, usable: usize, script: Vec<Verdict>) -> Self {
+            Self {
+                inner: Scripted::new(script),
+                pool,
+                usable: AtomicUsize::new(usable),
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.inner.seen()
+        }
+    }
+
+    impl Executor for Pooled {
+        fn call<'a>(
+            &'a self,
+            provider: &'a ProviderId,
+            canonical: &'a CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Upstream, ExecError>> + Send + 'a>> {
+            if provider.as_str() == self.pool {
+                self.usable.fetch_sub(1, Ordering::Relaxed);
+            }
+            self.inner.call(provider, canonical)
+        }
+
+        fn usable_credentials(&self, provider: &ProviderId) -> usize {
+            if provider.as_str() == self.pool {
+                self.usable.load(Ordering::Relaxed)
+            } else {
+                0
+            }
+        }
+    }
+
     const MALFORMED: Verdict = Verdict::Status(400, r#"{"error":"invalid message format"}"#);
     const GLOBAL_MALFORMED_JSON: Verdict =
         Verdict::Status(400, r#"{"error":{"code":"invalid_json"}}"#);
@@ -3266,7 +3368,7 @@ mod tests {
             &Resilience::new(),
         ));
         assert!(
-            matches!(got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "p2")
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "p2")
         );
         assert_eq!(exec.seen(), ["p1", "p2"]);
     }
@@ -4768,5 +4870,175 @@ mod tests {
             !r.is_cooling_for("nvidia", "step-5-preview"),
             "a target that answers between refusals must never be locked"
         );
+    }
+
+    /// The two-pronged fallback's first prong: a multi-key provider's
+    /// refusal is re-asked on the same target until a sibling credential
+    /// answers, before the chain spends its next slot on a different model.
+    #[test]
+    fn a_credential_refusal_retries_the_same_target_until_a_key_answers() {
+        let exec = Pooled::new(
+            "kilocode",
+            3,
+            vec![
+                Verdict::RateLimited(None),
+                Verdict::RateLimited(None),
+                Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ],
+        );
+        let r = Resilience::new();
+        r.mark_multi("kilocode", 3);
+        let got = block(attempt_loop(
+            &req(),
+            &chain(&["kilocode", "cline"]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "kilocode"),
+            "the third credential's answer must win on the first target: {got:?}"
+        );
+        assert_eq!(
+            exec.seen(),
+            vec!["kilocode", "kilocode", "kilocode"],
+            "every dispatch stayed on the pool target until a key answered"
+        );
+    }
+
+    /// When every usable credential has refused, the *next chain target*
+    /// is what serves — the model-level prong of the two-pronged fallback.
+    /// Each refused key also counts one multi-credential strike, so a pool
+    /// drained inside one request still charges the model.
+    #[test]
+    fn an_exhausted_credential_pool_fails_over_to_the_next_model() {
+        let exec = Pooled::new(
+            "kilocode",
+            2,
+            vec![
+                Verdict::RateLimited(None),
+                Verdict::RateLimited(None),
+                Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ],
+        );
+        let r = Resilience::new();
+        r.mark_multi("kilocode", 2);
+        let got = block(attempt_loop(
+            &req(),
+            &chain(&["kilocode", "cline"]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "cline"),
+            "the sibling model must serve once the pool is spent: {got:?}"
+        );
+        assert_eq!(exec.seen(), vec!["kilocode", "kilocode", "cline"]);
+        assert!(
+            r.is_cooling_for("kilocode", "m"),
+            "two refused credentials is the whole pool: the model must be charged"
+        );
+    }
+
+    /// A 5xx is the endpoint's fault, not one credential's: the pool is
+    /// not re-asked and the chain moves on immediately.
+    #[test]
+    fn an_endpoint_failure_does_not_spend_the_credential_pool() {
+        let exec = Pooled::new(
+            "kilocode",
+            3,
+            vec![
+                Verdict::Status(500, "upstream died"),
+                Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ],
+        );
+        let r = Resilience::new();
+        let got = block(attempt_loop(
+            &req(),
+            &chain(&["kilocode", "cline"]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "cline"),
+            "a 500 must fail straight over, not rotate keys: {got:?}"
+        );
+        assert_eq!(exec.seen(), vec!["kilocode", "cline"]);
+    }
+
+    /// Credential re-asks are the *same* target: they must not spend the
+    /// per-combo dispatch cap, or a deep key pool would starve the chain.
+    #[test]
+    fn credential_retries_do_not_spend_the_attempt_cap() {
+        let exec = Pooled::new(
+            "p1",
+            3,
+            vec![
+                Verdict::RateLimited(None),
+                Verdict::RateLimited(None),
+                Verdict::RateLimited(None),
+                Verdict::Status(500, "down"),
+                Verdict::Status(500, "down"),
+                Verdict::Status(500, "down"),
+            ],
+        );
+        let r = Resilience::new();
+        let got = block(attempt_loop(
+            &req(),
+            &chain(&["p1", "p2", "p3"]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Retry { tried: 3, .. })),
+            "three targets were tried, however many keys p1 burned: {got:?}"
+        );
+        assert_eq!(exec.seen(), vec!["p1", "p1", "p1", "p2", "p3"]);
+    }
+
+    /// A spent allowance is per-account too: 402 rotates credentials the
+    /// same way a 429 does, bounded by the pool the picker reported.
+    #[test]
+    fn a_spent_credential_allowance_retries_the_same_target() {
+        let exec = Pooled::new(
+            "pool",
+            2,
+            vec![
+                Verdict::Status(402, "payment required"),
+                Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ],
+        );
+        let r = Resilience::new();
+        let got = block(attempt_loop(&req(), &chain(&["pool", "cline"]), &exec, &r));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "pool"),
+            "the second credential's answer must win: {got:?}"
+        );
+        assert_eq!(exec.seen(), vec!["pool", "pool"]);
+    }
+
+    /// One usable credential is no pool at all: the target is dispatched
+    /// once and the chain moves on, exactly as before the rollback existed.
+    #[test]
+    fn a_single_usable_credential_is_not_re_asked() {
+        let exec = Pooled::new(
+            "solo",
+            1,
+            vec![
+                Verdict::RateLimited(None),
+                Verdict::OkBody(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ],
+        );
+        let r = Resilience::new();
+        let got = block(attempt_loop(
+            &req(),
+            &chain(&["solo", "cline"]),
+            &exec,
+            &r,
+        ));
+        assert!(
+            matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "cline"),
+            "with nothing to rotate to the next model must serve: {got:?}"
+        );
+        assert_eq!(exec.seen(), vec!["solo", "cline"]);
     }
 }
