@@ -1,5 +1,5 @@
 ---
-verified: "b7d969fb7e98ab475494217014656fd66f94b9fe"
+verified: "39cb6f2"
 covers: "crates/**"
 ---
 
@@ -152,6 +152,17 @@ would fail one provider at a time, at 3am. `aroute doctor` prints `pool/<id>` ro
 alongside `target/<id>` so an operator can see which half of the 7 is the 2.
 `MAX_ATTEMPTS` still caps the whole request, pool included — a pool widens *what
 is tried*, never *how long a request may spend being failed over*.
+
+Fallback is two-pronged, key level before model level (OmniRoute
+`executeTargetAttempt.ts`): a target that answers with a *credential-scoped*
+refusal — 401/402/403/429, the statuses the executor's per-key cooldowns already
+charge — is re-asked on the provider's next usable key while the pool seen at
+dispatch time still has one, bounded by `exec.usable_credentials`. Those
+re-asks do not spend `tried` or the attempt cap, and each refused credential
+still ticks the multi-strike counter, so the model lockout is unchanged. Every
+other status convicts the request or the endpoint and moves to the next target
+immediately. Only when the credential pool is exhausted does the chain advance
+to the next model — "every key, then the next model".
 Accept: a combo with `targets: [a, b]` and `pool: [c..g]` tries `a`, `b`, then
 `c` when both refuse; `pick` over a pool-only-cheaper bench still returns `a`.
 

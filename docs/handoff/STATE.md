@@ -468,17 +468,17 @@ several of them had gone stale (A1 said "v0.1.16 is the newest tag" when `v0.1.1
 tagged; B6 said "14 orphan pages" when the count is now 0). The old documents keep the
 **history** of their pass and point at the ledger; the ledger owns the **state**.
 
-<!-- genome:zone status sha=1665fb4310a9 -->
+<!-- genome:zone status sha=14e789dca2a2 -->
 | status | items |
 |---|---|
-| open | 36 |
-| in-progress | 3 |
-| done | 38 |
+| open | 20 |
+| in-progress | 4 |
+| done | 56 |
 
 - `UI-08` [open] **Rule the canonical credential store on the VPS** and delete the other
 - `SEC-02` [open] **Every token minted since 2026-10-19 20:07:58 is valid** — the exposure window opened when a parall
 - `SEC-04` [open] **`loopback_only` refuses exactly what a browser sends from a public URL** (the tunnel forwards `Ori
-- `DEC-01` [open] **Rule the start cap, the model deadline and the failover status**
+- `DEC-01` [in-progress] **Rule the start cap, the model deadline and the failover status**
 - `DEC-02` [open] **Rule whether a routable bind may be allowed while the bearer gate is armed**
 - `DEC-03` [open] **Rule what `Limit.model` scopes** — *when* a row applies, not *what it counts*
 - `DEC-04` [open] **Rule whether the panel may restart the proxy after a write**
