@@ -2398,6 +2398,7 @@ mod http_tests {
             judge_model: None,
             context_length: None,
             max_attempts: None,
+            max_ttft_ms: None,
         }])
         .expect("renders");
         let next = commands::splice_section(&doc, "combos", &section);

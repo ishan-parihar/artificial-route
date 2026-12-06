@@ -4368,6 +4368,7 @@ fn combo_add(cli: &Cli, args: &AddComboArgs) -> anyhow::Result<()> {
         context_length: args.context_length,
         judge_model: None,
         max_attempts: None,
+        max_ttft_ms: None,
     });
     // The candidate is checked too: this is where a target whose provider no
     // provider serves and a duplicate id are refused, on the document about to
@@ -5717,6 +5718,28 @@ fn findings(cfg: &Config, path: &str, store: &StoreProbe<'_>) -> Vec<Row> {
         ],
     });
 
+    // A combo key the parser does not know is dropped in silence — the wire
+    // structs carry no `deny_unknown_fields` — so `objective:` and a
+    // `max_ttft_ms:` that meant nothing sat in the live config reading as
+    // live policy for weeks. The check reads the *raw* YAML because the
+    // parsed `Config` has already forgotten the keys by this point.
+    match unknown_combo_keys(path) {
+        unknown if unknown.is_empty() => rows.push(vec![
+            "combos".to_owned(),
+            "ok".to_owned(),
+            "every combo key is one the router reads".to_owned(),
+        ]),
+        unknown => rows.push(vec![
+            "combos".to_owned(),
+            "fail".to_owned(),
+            format!(
+                "{} key(s) the router ignores: {}",
+                unknown.len(),
+                unknown.join(", ")
+            ),
+        ]),
+    }
+
     // The HTTP gate: armed when `aroute keys arm-gate` stored a master row.
     //
     // **Decrypted, not named.** The old check read the row's *name* and called
@@ -5954,6 +5977,99 @@ fn pool_rows(cfg: &Config) -> BTreeSet<&str> {
         .iter()
         .flat_map(|c| c.pool.iter().map(String::as_str))
         .collect()
+}
+
+/// The keys `ar_config::Combo` deserializes — the contract the doctor's
+/// `combos` row holds the file to. A key absent here parses to nothing.
+const COMBO_KEYS: &[&str] = &[
+    "id",
+    "strategy",
+    "targets",
+    "weights",
+    "pool",
+    "compression",
+    "judge_model",
+    "context_length",
+    "max_attempts",
+    "max_ttft_ms",
+    "steps",
+];
+
+/// The keys `ar_config::ComboStep` deserializes, plus the two a map-form
+/// `targets:` entry may carry (`TargetEntry::Weighted`).
+const COMBO_STEP_KEYS: &[&str] = &[
+    "target",
+    "weight",
+    "prompt",
+    "tags",
+    "allowed_connection_ids",
+    "fallback_only_on_quota_exhaustion",
+    "label",
+    "id",
+];
+const TARGET_ENTRY_KEYS: &[&str] = &["target", "weight"];
+
+/// `<combo>.<key>` for every key under `combos:` the router does not read.
+///
+/// Reads the file as generic YAML rather than the parsed `Config`: serde
+/// has already dropped the unknown keys by the time `findings` sees it,
+/// which is the whole defect being checked. A file that cannot be read or
+/// parsed reports nothing here — the `config` row above already fails that
+/// case, and a doctor check must not double-report it.
+fn unknown_combo_keys(path: &str) -> Vec<String> {
+    let mut unknown = Vec::new();
+    let Ok(doc) = std::fs::read_to_string(path) else {
+        return unknown;
+    };
+    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&doc) else {
+        return unknown;
+    };
+    let Some(combos) = yaml.get("combos").and_then(serde_yaml::Value::as_sequence) else {
+        return unknown;
+    };
+    let str_key = |v: &serde_yaml::Value| v.as_str().map(str::to_owned);
+    for combo in combos {
+        let Some(map) = combo.as_mapping() else {
+            continue;
+        };
+        let id = map
+            .get(serde_yaml::Value::from("id"))
+            .and_then(str_key)
+            .unwrap_or_else(|| "?".to_owned());
+        for key in map.keys().filter_map(serde_yaml::Value::as_str) {
+            if !COMBO_KEYS.contains(&key) {
+                unknown.push(format!("{id}.{key}"));
+            }
+        }
+        if let Some(targets) = map
+            .get(serde_yaml::Value::from("targets"))
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for entry in targets.iter().filter_map(serde_yaml::Value::as_mapping) {
+                for key in entry.keys().filter_map(serde_yaml::Value::as_str) {
+                    if !TARGET_ENTRY_KEYS.contains(&key) {
+                        unknown.push(format!("{id}.targets[].{key}"));
+                    }
+                }
+            }
+        }
+        if let Some(steps) = map
+            .get(serde_yaml::Value::from("steps"))
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for (i, step) in steps.iter().enumerate() {
+                let Some(step_map) = step.as_mapping() else {
+                    continue;
+                };
+                for key in step_map.keys().filter_map(serde_yaml::Value::as_str) {
+                    if !COMBO_STEP_KEYS.contains(&key) {
+                        unknown.push(format!("{id}.steps[{i}].{key}"));
+                    }
+                }
+            }
+        }
+    }
+    unknown
 }
 
 /// Whether one `provider/model` string routes, and what to say when it does not.
@@ -8515,6 +8631,7 @@ mod tests {
             context_length: None,
             judge_model: None,
             max_attempts: None,
+            max_ttft_ms: None,
         };
         let rows: Vec<Combo> = cfg
             .combos
@@ -8649,6 +8766,7 @@ mod tests {
             context_length: None,
             judge_model: None,
             max_attempts: None,
+            max_ttft_ms: None,
         });
         let row = crate::import::render_combo_block(next.combos.last().unwrap()).unwrap();
         let after_add = append_combo_row(yaml, &row);
@@ -8697,6 +8815,7 @@ mod tests {
             context_length: None,
             judge_model: None,
             max_attempts: None,
+            max_ttft_ms: None,
         };
         let rows: Vec<Combo> = cfg
             .combos
@@ -9869,6 +9988,7 @@ mod tests {
                 judge_model: None,
 
                 max_attempts: None,
+                max_ttft_ms: None,
                 context_length: None,
             }],
             &registry().clone(),
