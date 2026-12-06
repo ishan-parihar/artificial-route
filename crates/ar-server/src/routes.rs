@@ -4453,9 +4453,7 @@ fn decorate(
             // (docs/plans/2026-10-30-upstream-rejections-and-502-cloudflare-html.md).
             let status = match upstream_status {
                 x if x == StatusCode::BAD_REQUEST.as_u16() => StatusCode::BAD_REQUEST,
-                x if x == StatusCode::TOO_MANY_REQUESTS.as_u16() => {
-                    StatusCode::TOO_MANY_REQUESTS
-                }
+                x if x == StatusCode::TOO_MANY_REQUESTS.as_u16() => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             };
             // The last provider's own identifier, when it is one this build
