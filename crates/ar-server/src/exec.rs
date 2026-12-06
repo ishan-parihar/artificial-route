@@ -799,6 +799,27 @@ impl ProviderConfig {
         }
     }
 
+    /// How many credentials are usable right now — none inside a throttle or
+    /// auth lockout. `0` for a keyless row, which is also the answer that
+    /// keeps the attempt loop from re-asking a provider with nothing to
+    /// rotate to.
+    ///
+    /// Read-only beside [`Self::pick_key`]: it counts the same `blocked_until`
+    /// window the picker honours, so "a sibling exists" and "the picker can
+    /// reach it" can never disagree.
+    #[must_use]
+    pub fn usable_key_count(&self) -> usize {
+        let state = self
+            .key_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        state
+            .iter()
+            .filter(|slot| !slot.blocked_until.is_some_and(|t| t > now))
+            .count()
+    }
+
     /// Whether every credential is in an auth lockout right now (MW4).
     ///
     /// The refusal gate for a fully dead key set: when this holds, a dispatch
@@ -1335,6 +1356,19 @@ impl ArRouteExec for HttpExec {
                 retry_after: reply.retry_after,
             })
         })
+    }
+
+    fn usable_credentials(&self, provider: &ProviderId) -> usize {
+        // OAuth sessions rotate inside their own connection and never read
+        // `api_keys`, so they answer 0: the loop's per-credential re-ask is
+        // for API-key pools only. An unknown provider answers 0 too — there
+        // is no pool to rotate through.
+        if self.oauth.contains_key(provider) {
+            return 0;
+        }
+        self.by_id
+            .get(provider)
+            .map_or(0, ProviderConfig::usable_key_count)
     }
 }
 
@@ -1943,6 +1977,37 @@ mod tests {
 
         p.note_key_result(1, StatusCode::FORBIDDEN, None);
         assert_eq!(p.pick_key(), 0, "an auth refusal locks the credential out");
+    }
+
+    #[test]
+    fn usable_key_count_reports_only_unblocked_credentials() {
+        // The attempt loop's credential-rollback budget: it must count the
+        // same `blocked_until` window `pick_key` honours, or the loop would
+        // re-ask a pool the picker cannot reach — or stop early while a
+        // sibling still serves.
+        let p = ProviderConfig::with_keys(
+            ProviderId::new("two-keys"),
+            "https://x/v1",
+            vec!["first".to_owned(), "second".to_owned()],
+        );
+        assert_eq!(p.usable_key_count(), 2, "both credentials start usable");
+
+        p.note_key_result(0, StatusCode::TOO_MANY_REQUESTS, None);
+        assert_eq!(p.usable_key_count(), 1, "a throttled key leaves the pool");
+
+        p.note_key_result(1, StatusCode::FORBIDDEN, None);
+        assert_eq!(
+            p.usable_key_count(),
+            0,
+            "a fully locked pool reports nothing to rotate to"
+        );
+
+        p.note_key_result(0, StatusCode::OK, None);
+        assert_eq!(
+            p.usable_key_count(),
+            1,
+            "a success re-admits its credential to the count"
+        );
     }
 
     #[test]
