@@ -742,7 +742,7 @@ async fn e2e_stops_paying_round_trips_when_every_key_is_auth_locked() {
         2,
         "a fully auth-locked set must not pay another round trip"
     );
-    assert_eq!(status, 502, "the refusal surfaces as a gateway failure");
+    assert_eq!(status, 503, "the refusal surfaces as a gateway failure");
 }
 
 /// A decisions-style upstream: NOT a chat collection, only the one endpoint

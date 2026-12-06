@@ -163,6 +163,15 @@ still ticks the multi-strike counter, so the model lockout is unchanged. Every
 other status convicts the request or the endpoint and moves to the next target
 immediately. Only when the credential pool is exhausted does the chain advance
 to the next model — "every key, then the next model".
+
+What the client sees when the chain *does* give up is service-level, not the
+last upstream's status (B2 ruling, 2026-12-07): a last-status 400 stays 400
+(`upstream_request_rejected` — the one status that asks the client to change
+the request), a last-status 429 stays 429, and every other exhaustion
+collapses to 503 `upstream_unavailable`. Echoing the last upstream's own 4xx
+was measured hurting: a transient 422 reads as "your request is bad" and
+neither clients nor upstream proxies retry it. 503 is safe through the
+Cloudflare edge — only origin 502/504 get their bodies replaced.
 Accept: a combo with `targets: [a, b]` and `pool: [c..g]` tries `a`, `b`, then
 `c` when both refuse; `pick` over a pool-only-cheaper bench still returns `a`.
 
