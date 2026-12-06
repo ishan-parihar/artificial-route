@@ -2020,6 +2020,7 @@ fn combos(defs: &BTreeMap<Strng, ProviderDef>) -> Vec<Combo> {
                 // This importer folds a provider catalog rather than reading a
                 // combo file, so it has no per-combo window to carry — the
                 // reduction over the single target resolves one at serve time.
+                max_ttft_ms: None,
                 context_length: None,
             });
         }

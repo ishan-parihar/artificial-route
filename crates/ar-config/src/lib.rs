@@ -622,6 +622,19 @@ pub struct Combo {
     /// the target that answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<usize>,
+    /// Time-to-first-byte budget for this combo's *streamed* attempts, in
+    /// milliseconds.
+    ///
+    /// Maps onto `ar_route::AttemptResilience::first_byte_window`: a 2xx
+    /// stream that produces no byte within the window is failed over to the
+    /// next target. `0` and absent both mean the build default (10 s). It
+    /// bounds streams only — a non-streamed attempt is already bounded by
+    /// the request deadline and
+    /// `provider_settings.<id>.stream_start_timeout_secs`, and a combo
+    /// naming a value *below* the default accepts that slow heads (a
+    /// measured ~97 s TTFT bench entry) will fail over instead of serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ttft_ms: Option<u32>,
 }
 
 impl<'de> Deserialize<'de> for Combo {
@@ -652,6 +665,8 @@ impl<'de> Deserialize<'de> for Combo {
             #[serde(default)]
             max_attempts: Option<usize>,
             #[serde(default)]
+            max_ttft_ms: Option<u32>,
+            #[serde(default)]
             steps: Vec<ComboStep>,
         }
 
@@ -679,6 +694,7 @@ impl<'de> Deserialize<'de> for Combo {
             judge_model: wire.judge_model,
             context_length: wire.context_length,
             max_attempts: wire.max_attempts,
+            max_ttft_ms: wire.max_ttft_ms,
         })
     }
 }

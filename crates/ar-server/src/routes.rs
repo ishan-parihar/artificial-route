@@ -1094,7 +1094,15 @@ async fn handle_chat_inner(
     let deferred_lkgp = Arc::clone(&state.lkgp);
     let deferred_exec = Arc::clone(&state.exec);
     let deferred_max_attempts = plan.max_attempts.unwrap_or(0);
-    let deferred_resilience_cfg = state.config.resilience;
+    // A combo's `max_ttft_ms` overrides the first-byte window for its own
+    // attempts only: the resilience config is `Copy`, so the override is a
+    // local value and the policy every other combo routes under is
+    // untouched. `0` means "say nothing", same as an absent field.
+    let mut resilience_cfg = state.config.resilience;
+    if let Some(ms) = plan.max_ttft_ms.filter(|ms| *ms > 0) {
+        resilience_cfg.first_byte_window = Duration::from_millis(u64::from(ms));
+    }
+    let deferred_resilience_cfg = resilience_cfg;
     // The body's own deadline BUDGET, not the request's.
     //
     // `canonical.deadline` is an absolute instant set before the attempt loop
@@ -1127,7 +1135,7 @@ async fn handle_chat_inner(
         &state.resilience,
         Some(&state.lkgp),
         plan.max_attempts.unwrap_or(0),
-        Some(state.config.resilience),
+        Some(resilience_cfg),
     );
     let (commit, pending) = crate::deferred::race_window(
         commit_window,
@@ -3385,6 +3393,10 @@ pub(crate) struct RoutePlan {
     /// global [`ar_route::MAX_ATTEMPTS`], which is every combo written before
     /// the field existed.
     max_attempts: Option<usize>,
+    /// The resolved combo's streamed first-byte budget in milliseconds.
+    /// `None`/`0` leaves `AttemptResilience::first_byte_window` at its build
+    /// default for this request's attempts.
+    max_ttft_ms: Option<u32>,
 }
 
 /// Checks the credential when an [`crate::keys::AuthGate`] is configured, and
@@ -3533,6 +3545,7 @@ pub(crate) fn resolve(
             compression: state.config.default_compression(),
             judge: None,
             max_attempts: None,
+            max_ttft_ms: None,
         });
     }
 
@@ -3562,6 +3575,7 @@ pub(crate) fn resolve(
                     compression: combo.compression,
                     judge: judge(state, combo),
                     max_attempts: combo.max_attempts,
+                    max_ttft_ms: combo.max_ttft_ms,
                 })
             }
             None => Err(RouteReject::UnknownModel(unknown_model(
@@ -3581,6 +3595,7 @@ pub(crate) fn resolve(
             compression: None,
             judge: None,
             max_attempts: None,
+            max_ttft_ms: None,
         }),
     }
 }
@@ -5928,6 +5943,28 @@ mod tests {
             "an anonymous request must not inherit a session's pin: {:?}",
             plan.chain
         );
+    }
+
+    /// A combo's `max_ttft_ms` reaches the plan the request path reads, so the
+    /// first-byte override applies to this combo's attempts and no other's.
+    #[test]
+    fn a_combos_max_ttft_ms_reaches_the_plan() {
+        let mut config = one_provider_config();
+        config.combos[0].max_ttft_ms = Some(2500);
+        let state = Components::unconfigured(config).into_state();
+        let plan = resolve(
+            &state,
+            &CanonicalRequest {
+                model: Strng::from("m"),
+                body: Bytes::new(),
+                stream: true,
+                session: None,
+                tool_namespaces: ar_translate::ToolNamespaces::default(),
+                deadline: None,
+            },
+        )
+        .expect("the combo resolves");
+        assert_eq!(plan.max_ttft_ms, Some(2500));
     }
 
     #[test]

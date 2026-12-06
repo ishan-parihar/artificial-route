@@ -299,6 +299,7 @@ fn assemble(rows: Vec<Row>) -> anyhow::Result<Imported> {
                 // A LiteLLM export declares no per-combo window, so none is
                 // invented: the reduction over this combo's targets resolves one
                 // at serve time.
+                max_ttft_ms: None,
                 context_length: None,
             })
         })
@@ -800,6 +801,7 @@ model_list:
             judge_model: None,
 
             max_attempts: None,
+            max_ttft_ms: None,
             context_length: Some(200_000),
         };
         let yaml =
@@ -825,6 +827,7 @@ model_list:
             judge_model: Some("openai/gpt-4o".to_owned()),
             context_length: Some(128_000),
             max_attempts: None,
+            max_ttft_ms: None,
         };
         let yaml =
             render_yaml(&BTreeMap::new(), std::slice::from_ref(&combo), &[]).expect("renders");

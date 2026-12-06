@@ -359,6 +359,15 @@ pub struct RouteCombo {
     /// dispatch and fail, healthy or not. `None` means the global cap, which is
     /// every combo written before the field existed.
     pub max_attempts: Option<usize>,
+    /// The combo's streamed first-byte budget in milliseconds.
+    ///
+    /// `None` (and `Some(0)`) leaves the build's `FIRST_BYTE_WINDOW` in
+    /// charge. When set, the request path overrides
+    /// `AttemptResilience::first_byte_window` for this combo's attempts, so a
+    /// 2xx stream that produces no byte inside the window fails over. It
+    /// bounds streams only; non-streamed attempts keep the request deadline
+    /// and `stream_start_timeout_secs`.
+    pub max_ttft_ms: Option<u32>,
 }
 
 impl RouteCombo {
@@ -388,6 +397,7 @@ impl RouteCombo {
             judge_model: None,
             context_length: None,
             max_attempts: None,
+            max_ttft_ms: None,
         }
     }
 
@@ -1654,6 +1664,9 @@ pub(crate) fn route_combo(
     // Carried verbatim too (AR-3): the caller resolves the cap against the
     // chain length, because only the caller knows the chain.
     route.max_attempts = combo.max_attempts;
+    // And the first-byte budget: the request path turns it into the attempt
+    // loop's `first_byte_window` for this combo's dispatches.
+    route.max_ttft_ms = combo.max_ttft_ms;
     if let Some(compression) = &combo.compression {
         route.compression = Some(compression.step());
     }
@@ -4005,7 +4018,7 @@ mod combo_field_parity_tests {
     #[test]
     fn the_mapper_carries_every_shared_column() {
         use ar_config::Strategy;
-        let yaml = "keys:\n  a: k\nproviders:\n  - id: a\n    key: a\ncombos:\n  - id: c\n    strategy: priority\n    targets: [a/m]\n    context_length: 4096\n    max_attempts: 5\n";
+        let yaml = "keys:\n  a: k\nproviders:\n  - id: a\n    key: a\ncombos:\n  - id: c\n    strategy: priority\n    targets: [a/m]\n    context_length: 4096\n    max_attempts: 5\n    max_ttft_ms: 2500\n";
         let cfg =
             ar_config::Config::parse(yaml, |n| Ok(Some(format!("s-{n}")))).expect("config parses");
         let combo = &cfg.combos[0];
@@ -4017,6 +4030,7 @@ mod combo_field_parity_tests {
         );
         assert_eq!(route.context_length, Some(4096), "context_length carried");
         assert_eq!(route.max_attempts, Some(5), "max_attempts carried");
+        assert_eq!(route.max_ttft_ms, Some(2500), "max_ttft_ms carried");
         assert_eq!(route.id, combo.id, "id carried");
         assert_eq!(route.compression, None, "absent compression stays absent");
         let _ = Strategy::Priority;
