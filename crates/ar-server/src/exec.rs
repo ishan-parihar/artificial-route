@@ -823,8 +823,7 @@ impl ProviderConfig {
                 let backoff = match retry_after {
                     Some(after) => after.max(KEY_CAPACITY),
                     None => {
-                        let multiplier =
-                            1_u32 << slot.capacity_strikes.saturating_sub(1).min(5);
+                        let multiplier = 1_u32 << slot.capacity_strikes.saturating_sub(1).min(5);
                         (KEY_CAPACITY * multiplier).min(KEY_CAPACITY_CAP)
                     }
                 };

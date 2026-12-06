@@ -833,10 +833,7 @@ fn classify_fault(status: u16, body: &str) -> Fault {
 /// client's bad input rather than a sick provider.
 #[must_use]
 fn breaker_fault(status: u16) -> bool {
-    status == UNAUTHORIZED
-        || status == FORBIDDEN
-        || status == REQUEST_TIMEOUT
-        || status >= 500
+    status == UNAUTHORIZED || status == FORBIDDEN || status == REQUEST_TIMEOUT || status >= 500
 }
 
 /// Whether `status` is a refusal of *one credential* rather than of the
@@ -851,7 +848,10 @@ fn breaker_fault(status: u16) -> bool {
 /// would only re-spend it.
 #[must_use]
 fn is_credential_refusal(status: u16) -> bool {
-    matches!(status, UNAUTHORIZED | PAYMENT_REQUIRED | FORBIDDEN | RATE_LIMITED)
+    matches!(
+        status,
+        UNAUTHORIZED | PAYMENT_REQUIRED | FORBIDDEN | RATE_LIMITED
+    )
 }
 
 /// Whether `status` is a 5xx a *sibling credential* might survive — the
@@ -1185,7 +1185,16 @@ pub async fn attempt_loop_capped_with_pins<E: Executor + ?Sized>(
     pins: Option<&crate::lkgp::LkgpPins>,
     max_attempts: usize,
 ) -> Result<AttemptOutcome, RouteError> {
-    attempt_loop_full(canonical, fallback_chain, exec, resilience, pins, max_attempts, None).await
+    attempt_loop_full(
+        canonical,
+        fallback_chain,
+        exec,
+        resilience,
+        pins,
+        max_attempts,
+        None,
+    )
+    .await
 }
 
 /// [`attempt_loop_capped_with_pins`] with explicit resilience machinery.
@@ -1499,7 +1508,9 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                 && resp.status.as_u16() == RATE_LIMITED
                 && let Some(hint) = resp.retry_after
                 && hint <= cfg.intra_retry_max_hint
-                && canonical.deadline.is_none_or(|d| d.remaining().is_some_and(|l| l > hint))
+                && canonical
+                    .deadline
+                    .is_none_or(|d| d.remaining().is_some_and(|l| l > hint))
             {
                 tracing::debug!(
                     provider = %provider,
@@ -1821,9 +1832,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                 && (is_credential_refusal(v.status) || is_capacity_refusal(v.status))
                 && credential_retries + 1 < credential_budget
                 && exec.usable_credentials(provider) > 0
-                && canonical
-                    .deadline
-                    .is_none_or(|d| d.remaining().is_some())
+                && canonical.deadline.is_none_or(|d| d.remaining().is_some())
             {
                 credential_retries += 1;
                 tracing::debug!(
@@ -2157,8 +2166,7 @@ const KNOWN_OFFENDING_FIELDS: &[&str] = &[
 /// model-has-no-thinking-mode error strips them as a family — it indicts the
 /// control itself, not one spelling of it. The reference's
 /// `REASONING_REQUEST_FIELDS`.
-const REASONING_CONTROL_FIELDS: &[&str] =
-    &["reasoning_effort", "reasoning", "thinking", "think"];
+const REASONING_CONTROL_FIELDS: &[&str] = &["reasoning_effort", "reasoning", "thinking", "think"];
 
 /// Fields a strip may never remove: they *are* the request. The reference's
 /// `NON_STRIPPABLE_PARAMS`.
@@ -2168,8 +2176,7 @@ const NON_STRIPPABLE_PARAMS: &[&str] =
 /// Fields inside `messages[*]` a strip may never remove — they carry what a
 /// turn *says*, not how it is encoded. The reference's
 /// `NON_STRIPPABLE_MESSAGE_FIELDS`.
-const NON_STRIPPABLE_MESSAGE_FIELDS: &[&str] =
-    &["content", "role", "tool_calls", "tool_call_id"];
+const NON_STRIPPABLE_MESSAGE_FIELDS: &[&str] = &["content", "role", "tool_calls", "tool_call_id"];
 
 /// `"Unsupported parameter(s): thinking"` / `"Unsupported parameter:
 /// max_tokens"` / `"Unsupported parameter 'reasoning_budget'"`. The reference's
@@ -2185,8 +2192,7 @@ const DEPRECATED_PARAM_PATTERN: &str = r#"(?i)`(\w+)`\s+is\s+deprecated\b"#;
 /// Some upstreams reject thinking by naming the *model*, not the field —
 /// `"Qwen3-Coder" does not support thinking`. The reference's
 /// `UNSUPPORTED_THINKING_RE`.
-const UNSUPPORTED_THINKING_PATTERN: &str =
-    r#"(?i)does\s+not\s+support\s+(?:thinking|reasoning)\b"#;
+const UNSUPPORTED_THINKING_PATTERN: &str = r#"(?i)does\s+not\s+support\s+(?:thinking|reasoning)\b"#;
 
 /// Groq names a rejected per-message field as `'messages.3' : property
 /// 'reasoning_content' is unsupported`. Every quantifier is bounded and the
@@ -2209,12 +2215,14 @@ macro_rules! field_pattern {
 field_pattern!(unsupported_param_re, UNSUPPORTED_PARAM_PATTERN);
 field_pattern!(deprecated_param_re, DEPRECATED_PARAM_PATTERN);
 field_pattern!(unsupported_thinking_re, UNSUPPORTED_THINKING_PATTERN);
-field_pattern!(message_property_rejected_re, MESSAGE_PROPERTY_REJECTED_PATTERN);
+field_pattern!(
+    message_property_rejected_re,
+    MESSAGE_PROPERTY_REJECTED_PATTERN
+);
 
 /// The capture-group-1 text of the first match, when there is one.
 fn first_capture<'a>(re: &Regex, text: &'a str) -> Option<&'a str> {
-    let mut caps =
-        regex_automata::util::captures::Captures::all(re.group_info().clone());
+    let mut caps = regex_automata::util::captures::Captures::all(re.group_info().clone());
     re.captures(text, &mut caps);
     if !caps.is_match() {
         return None;
@@ -2294,7 +2302,9 @@ fn extra_forbidden_message_fields(err_text: &str) -> Vec<String> {
     };
     entries
         .iter()
-        .filter(|entry| entry.get("type").and_then(serde_json::Value::as_str) == Some("extra_forbidden"))
+        .filter(|entry| {
+            entry.get("type").and_then(serde_json::Value::as_str) == Some("extra_forbidden")
+        })
         .filter_map(|entry| entry.get("loc").and_then(serde_json::Value::as_array))
         .filter(|loc| loc.iter().any(|v| v.as_str() == Some("messages")))
         .filter_map(|loc| loc.last().and_then(serde_json::Value::as_str))
@@ -2383,9 +2393,9 @@ fn plan_field_downgrade(
             .get("messages")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|messages| {
-                messages.iter().any(|m| {
-                    m.as_object().is_some_and(|m| m.contains_key(name))
-                })
+                messages
+                    .iter()
+                    .any(|m| m.as_object().is_some_and(|m| m.contains_key(name)))
             })
     };
     let msg_fields: Vec<String> = detect_rejected_message_fields(err_text)
@@ -2406,11 +2416,7 @@ fn plan_field_downgrade(
 ///
 /// `None` when the body is not a JSON object — there is nothing to strip, and
 /// the 400 belongs to the classifier, not to this recovery.
-fn strip_request_fields(
-    body: &[u8],
-    top: &[String],
-    msg: &[String],
-) -> Option<Bytes> {
+fn strip_request_fields(body: &[u8], top: &[String], msg: &[String]) -> Option<Bytes> {
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let object = value.as_object_mut()?;
     for field in top {
@@ -2451,9 +2457,9 @@ mod tests {
 
     use super::attempt_loop_capped;
     use super::{
-        AttemptDiagnostic, AttemptResilience, Fault, MAX_ATTEMPTS, Step, Terminal,
-        attempt_loop, attempt_loop_with_pins, classify_400, classify_fault,
-        classify_status_detailed, error_status_in_body, is_degenerate_text,
+        AttemptDiagnostic, AttemptResilience, Fault, MAX_ATTEMPTS, Step, Terminal, attempt_loop,
+        attempt_loop_with_pins, classify_400, classify_fault, classify_status_detailed,
+        error_status_in_body, is_degenerate_text,
     };
     use crate::AttemptOutcome;
     use crate::contract::{CanonicalRequest, ExecError, Executor, ProviderId, Strng, Upstream};
@@ -3469,16 +3475,18 @@ mod tests {
     fn does_not_retry_a_400_that_names_no_strippable_field() {
         let exec = Scripted::new(vec![MALFORMED]);
         let mut request = req();
-        request.body = Bytes::from_static(
-            br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#,
-        );
+        request.body =
+            Bytes::from_static(br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#);
         let got = block(attempt_loop(
             &request,
             &chain(&["p1"]),
             &exec,
             &Resilience::new(),
         ));
-        assert!(matches!(got, Ok(AttemptOutcome::Failover { .. })), "{got:?}");
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Failover { .. })),
+            "{got:?}"
+        );
         assert_eq!(exec.bodies().len(), 1, "no downgrade retry was spent");
     }
 
@@ -3492,16 +3500,18 @@ mod tests {
             r#"{"error":{"message":"Unsupported parameter(s): 'reasoning'"}}"#,
         )]);
         let mut request = req();
-        request.body = Bytes::from_static(
-            br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#,
-        );
+        request.body =
+            Bytes::from_static(br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#);
         let got = block(attempt_loop(
             &request,
             &chain(&["p1"]),
             &exec,
             &Resilience::new(),
         ));
-        assert!(matches!(got, Ok(AttemptOutcome::Failover { status: 422, .. })), "{got:?}");
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Failover { status: 422, .. })),
+            "{got:?}"
+        );
         assert_eq!(exec.bodies().len(), 1, "a 422 earns no downgrade retry");
     }
 
@@ -3527,7 +3537,10 @@ mod tests {
             &exec,
             &Resilience::new(),
         ));
-        assert!(matches!(got, Ok(AttemptOutcome::Succeeded { .. })), "{got:?}");
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Succeeded { .. })),
+            "{got:?}"
+        );
         let retry: serde_json::Value =
             serde_json::from_str(&exec.bodies()[1]).expect("retry body is json");
         assert!(retry.get("reasoning_effort").is_none(), "{retry}");
@@ -3557,7 +3570,10 @@ mod tests {
             &exec,
             &Resilience::new(),
         ));
-        assert!(matches!(got, Ok(AttemptOutcome::Succeeded { .. })), "{got:?}");
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Succeeded { .. })),
+            "{got:?}"
+        );
         let retry: serde_json::Value =
             serde_json::from_str(&exec.bodies()[1]).expect("retry body is json");
         assert!(
@@ -3586,11 +3602,13 @@ mod tests {
             &exec,
             &Resilience::new(),
         ));
-        assert!(matches!(got, Ok(AttemptOutcome::Succeeded { .. })), "{got:?}");
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Succeeded { .. })),
+            "{got:?}"
+        );
         let bodies = exec.bodies();
         assert_eq!(bodies.len(), 3, "two strips, then the answer");
-        let last: serde_json::Value =
-            serde_json::from_str(&bodies[2]).expect("retry body is json");
+        let last: serde_json::Value = serde_json::from_str(&bodies[2]).expect("retry body is json");
         assert!(last.get("reasoning_effort").is_none(), "{last}");
         assert!(last.get("prompt_cache_key").is_none(), "{last}");
     }
@@ -4359,7 +4377,10 @@ mod tests {
         // on the request, not the endpoint — the breaker must not count it.
         let rounds = BreakerClass::Key.threshold() + 4;
         let r = Resilience::new();
-        let exec = Scripted::new(vec![Verdict::Status(422, "input rejected"); rounds as usize]);
+        let exec = Scripted::new(vec![
+            Verdict::Status(422, "input rejected");
+            rounds as usize
+        ]);
         for i in 0..rounds {
             let model = format!("m{i}");
             let _ = block(attempt_loop(
@@ -5077,12 +5098,7 @@ mod tests {
             ],
         );
         let r = Resilience::new();
-        let got = block(attempt_loop(
-            &req(),
-            &chain(&["p1", "p2", "p3"]),
-            &exec,
-            &r,
-        ));
+        let got = block(attempt_loop(&req(), &chain(&["p1", "p2", "p3"]), &exec, &r));
         assert!(
             matches!(&got, Ok(AttemptOutcome::Retry { tried: 3, .. })),
             "three targets were tried, however many keys p1 burned: {got:?}"
@@ -5124,12 +5140,7 @@ mod tests {
             ],
         );
         let r = Resilience::new();
-        let got = block(attempt_loop(
-            &req(),
-            &chain(&["solo", "cline"]),
-            &exec,
-            &r,
-        ));
+        let got = block(attempt_loop(&req(), &chain(&["solo", "cline"]), &exec, &r));
         assert!(
             matches!(&got, Ok(AttemptOutcome::Succeeded { provider, .. }) if provider.as_str() == "cline"),
             "with nothing to rotate to the next model must serve: {got:?}"

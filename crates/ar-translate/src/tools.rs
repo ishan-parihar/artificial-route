@@ -686,6 +686,9 @@ mod tests {
         let body = render(&crate::outbound::render_openai_wire_body(&chat));
 
         assert_eq!(body["reasoning_effort"], "medium", "{body}");
-        assert!(body.get("reasoning").is_none(), "the wire spelling only: {body}");
+        assert!(
+            body.get("reasoning").is_none(),
+            "the wire spelling only: {body}"
+        );
     }
 }

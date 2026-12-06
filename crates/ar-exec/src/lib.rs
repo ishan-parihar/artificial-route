@@ -835,10 +835,7 @@ fn fold_reasoning_envelope(body: &[u8]) -> Cow<'_, [u8]> {
     reasoning.remove("effort");
     reasoning.remove("summary");
     if !reasoning.is_empty() {
-        object.insert(
-            "reasoning".to_owned(),
-            serde_json::Value::Object(reasoning),
-        );
+        object.insert("reasoning".to_owned(), serde_json::Value::Object(reasoning));
     }
     Cow::Owned(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
 }
