@@ -60,6 +60,19 @@ servers:
     args: [mcp]
     enabled: true
 
+  # The local n8n instance, reached through the bearer shim every harness
+  # already carries identically. Registered 2026-12-07 after `harness-sync
+  # check` flagged it as unregistered drift on all six writable harnesses.
+  n8n:
+    transport: stdio
+    command: node
+    args: [/home/ishanp/.local/bin/mcp-bearer-shim.mjs]
+    env:
+      MCP_HTTP_URL: http://127.0.0.1:5678/mcp-server/http
+      MCP_SECRET_FILE: /home/ishanp/.config/harness/mcp.env
+      MCP_SECRET_KEY: N8N_MCP_KEY
+    enabled: true
+
   # A project-scoped remote (Supabase project ref) that only opencode carried.
   # It is in the registry so the harnesses agree on it; `only:` keeps it in the
   # harness that actually uses it — a server the others load is a connection
