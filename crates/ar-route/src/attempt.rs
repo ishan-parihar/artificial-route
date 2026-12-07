@@ -1619,27 +1619,29 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                         step = Step::Failover { status: 502 };
                         rule = "empty_completion";
                     }
-                    // The first-byte gate: a streamed attempt is only committed
-                    // once its first byte crosses (or the window gives up on it).
-                    // The client's 200 + SSE headers are sent when this loop
-                    // returns, so until then a 200 whose stream dies byte-less is
-                    // still failover-able — and that is exactly the shape nvidia's
-                    // transport drops produce (a 2xx, then a decode error on the
-                    // first body read, swallowed to an early end at the exec
-                    // boundary). Without the gate the client gets a zero-frame
-                    // truncated stream and never learns another member existed.
+                    // The first-frame gate: a streamed attempt is only committed
+                    // once its leading bytes are judged (or the window gives up on
+                    // it). The client's 200 + SSE headers are sent when this loop
+                    // returns, so until then a 200 whose stream dies byte-less — or
+                    // whose first frame is an error object wearing the 200 — is
+                    // still failover-able. That is exactly the shape nvidia's
+                    // transport drops and OpenRouter-backed error envelopes produce
+                    // (a 2xx, then a decode error or `{"error":…}` on the first body
+                    // read, swallowed to an early end at the exec boundary). Without
+                    // the gate the client gets a zero-frame truncated stream or the
+                    // upstream's error text verbatim, and never learns another
+                    // member existed.
                     //
-                    // There is deliberately **no answer gate here**. A first byte
-                    // only proves bytes; what they *were* cannot be judged from this
-                    // loop, because by the time an answer-shaped verdict existed the
-                    // headers would already be committed and a 502 could only
+                    // There is deliberately **no answer gate here** beyond the first
+                    // frame. What the *rest* of the body was cannot be judged from
+                    // this loop, because by the time an answer-shaped verdict existed
+                    // the headers would already be committed and a 502 could only
                     // truncate the body the client is mid-way through reading. That
                     // verdict belongs where the body is actually assembled — the
                     // relay in `ar-server` — which is what re-asks the chain when a
                     // stream closes having delivered nothing (AR-8).
-                    if canonical.stream
-                        && matches!(step, Step::Success)
-                        && let StreamGate::Empty = gate_first_byte(
+                    if canonical.stream && matches!(step, Step::Success) {
+                        match gate_first_frame(
                             &mut upstream,
                             if cfg.first_byte_window.is_zero() {
                                 FIRST_BYTE_WINDOW
@@ -1648,14 +1650,29 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                             },
                         )
                         .await
-                    {
-                        tracing::warn!(
-                            provider = %provider,
-                            model,
-                            "2xx stream produced no bytes; failing over"
-                        );
-                        step = Step::Failover { status: 502 };
-                        rule = "empty_stream";
+                        {
+                            StreamGate::Empty => {
+                                tracing::warn!(
+                                    provider = %provider,
+                                    model,
+                                    "2xx stream produced no bytes; failing over"
+                                );
+                                step = Step::Failover { status: 502 };
+                                rule = "empty_stream";
+                            }
+                            StreamGate::Error(status) => {
+                                tracing::warn!(
+                                    provider = %provider,
+                                    model,
+                                    upstream_status = status,
+                                    classifier_rule = "success_body_error_stream",
+                                    "2xx stream opened with an error body; failing over"
+                                );
+                                step = Step::Failover { status };
+                                rule = "success_body_error_stream";
+                            }
+                            StreamGate::Byte | StreamGate::Elapsed => {}
+                        }
                     }
                     match step {
                         Step::Success => {
@@ -2040,7 +2057,7 @@ const FIRST_BYTE_WINDOW: Duration = Duration::from_secs(10);
 /// error object or an empty completion lives.
 const MAX_SUCCESS_BUFFER: usize = 8 * 1024 * 1024;
 
-/// The first-byte gate's verdict for one streamed attempt.
+/// The first-frame gate's verdict for one streamed attempt.
 enum StreamGate {
     /// A byte crossed; it is re-wrapped in front of the stream.
     Byte,
@@ -2048,25 +2065,106 @@ enum StreamGate {
     Empty,
     /// The window elapsed with no verdict; the attempt commits blind.
     Elapsed,
+    /// The leading bytes are an error object wearing a 200 — the streamed
+    /// form of `success_body_error`. Fails over with the body's own status.
+    Error(u16),
 }
 
-/// Polls a streamed success for its first chunk within `window`.
+/// How much of a streamed 2xx the verdict scan may hold before committing.
 ///
-/// `Ok(Some)` re-wraps the chunk in front of the remaining stream, so the
-/// relay stays byte-identical; `Ok(None)` is the zero-byte end that fails
-/// over; the timeout drops the poll mid-flight, and `StreamExt::next` is
-/// cancel-safe, so the blind commit loses nothing the upstream already sent.
-async fn gate_first_byte(upstream: &mut Upstream, window: Duration) -> StreamGate {
+/// Sized to the classifier's own cap (`error_status_in_body` scans a 2048-byte
+/// prefix): an SSE error event or a JSON error envelope fits well inside it,
+/// and a healthy stream's first `data:` frame decides long before the cap.
+const STREAM_VERDICT_SCAN: usize = 4096;
+
+/// Polls a streamed success for its first frame within `window` and decides
+/// whether those bytes are an answer or an upstream error wearing a 200.
+///
+/// `gate_first_byte` proved bytes exist; this proves they are not the error
+/// object OpenRouter-backed providers emit for a failed stream request
+/// (`{"error":{…}}` as a JSON body or as the first SSE `data:` event). Without
+/// the scan those bytes commit and the relay ships the upstream's error text
+/// to the client verbatim — the 2026-12-07 incident.
+///
+/// The scan is incremental: chunks accumulate until a complete SSE event
+/// boundary (`\n\n`), the scan cap, stream end, or the window. A buffer that
+/// is undecidable at the cap commits blind — the same posture `Elapsed`
+/// takes — because a parser's opinion is not proof of failure. Whatever was
+/// buffered is re-wrapped in front of the remaining stream, so the relay
+/// stays byte-identical.
+async fn gate_first_frame(upstream: &mut Upstream, window: Duration) -> StreamGate {
     use futures::StreamExt as _;
-    match tokio::time::timeout(window, upstream.stream.next()).await {
-        Ok(Some(first)) => {
-            let rest = std::mem::replace(&mut upstream.stream, Box::pin(futures::stream::empty()));
-            upstream.stream = Box::pin(futures::stream::iter([first]).chain(rest));
-            StreamGate::Byte
+    let deadline = tokio::time::Instant::now() + window;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return if buf.is_empty() {
+                StreamGate::Elapsed
+            } else {
+                commit_stream_gate(upstream, buf)
+            };
         }
-        Ok(None) => StreamGate::Empty,
-        Err(_elapsed) => StreamGate::Elapsed,
+        match tokio::time::timeout(remaining, upstream.stream.next()).await {
+            Ok(Some(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(status) = error_status_in_body(&text) {
+                    // The buffered bytes are the failure, not an answer —
+                    // dropping them costs the client nothing it could use.
+                    return StreamGate::Error(status);
+                }
+                if stream_verdict_decided(&text) || buf.len() >= STREAM_VERDICT_SCAN {
+                    return commit_stream_gate(upstream, buf);
+                }
+            }
+            Ok(None) => {
+                return if buf.is_empty() {
+                    StreamGate::Empty
+                } else {
+                    let text = String::from_utf8_lossy(&buf);
+                    match error_status_in_body(&text) {
+                        Some(status) => StreamGate::Error(status),
+                        None => commit_stream_gate(upstream, buf),
+                    }
+                };
+            }
+            Err(_elapsed) => {
+                return if buf.is_empty() {
+                    StreamGate::Elapsed
+                } else {
+                    commit_stream_gate(upstream, buf)
+                };
+            }
+        }
     }
+}
+
+/// Whether the buffered prefix already carries a verdict. Only *answer*
+/// evidence decides: a `data:` payload with content, or a whole non-SSE JSON
+/// document. Role frames, metadata frames and partial frames stay undecided —
+/// the gate keeps polling, so an error event arriving as the *second* frame
+/// is still caught before commit rather than relayed.
+fn stream_verdict_decided(text: &str) -> bool {
+    // A non-SSE body (some upstreams answer a stream request with plain JSON)
+    // is decisive once it parses whole.
+    if !text.contains("data:") && serde_json::from_str::<serde_json::Value>(text.trim()).is_ok() {
+        return true;
+    }
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data.trim()).ok())
+        .any(|frame| has_content(&frame))
+}
+
+/// Re-wraps the bytes the verdict scan consumed in front of the remaining
+/// stream, so the relay sees the upstream's bytes unchanged.
+fn commit_stream_gate(upstream: &mut Upstream, buf: Vec<u8>) -> StreamGate {
+    use futures::StreamExt as _;
+    let head = bytes::Bytes::from(buf);
+    let rest = std::mem::replace(&mut upstream.stream, Box::pin(futures::stream::empty()));
+    upstream.stream = Box::pin(futures::stream::once(async move { head }).chain(rest));
+    StreamGate::Byte
 }
 
 async fn drain_success_body(upstream: &mut Upstream) -> Bytes {
@@ -3049,6 +3147,113 @@ mod tests {
         assert_eq!(
             joined,
             Bytes::from_static(b"data: first\n\ndata: second\n\n")
+        );
+    }
+
+    #[test]
+    fn fails_over_when_a_2xx_stream_opens_with_an_sse_error_frame() {
+        // ROUTE-16 / D24: the 2026-12-07 incident shape — a provider answers a
+        // stream request with 200 and its first SSE event is the upstream's
+        // error object. Before the first-frame verdict those bytes committed
+        // and the relay shipped the refusal to the client verbatim.
+        let exec = Scripted::new(vec![
+            Verdict::OkChunks(&[
+                "data: {\"error\":{\"message\":\"This model is unavailable for free\",\"code\":404}}\n\n",
+            ]),
+            Verdict::OkBody("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+        ]);
+        let r = Resilience::new();
+        let got = block_rt(attempt_loop(
+            &req_stream(),
+            &chain(&["p1", "p2"]),
+            &exec,
+            &r,
+        ));
+        let Ok(AttemptOutcome::Succeeded {
+            provider, attempts, ..
+        }) = got
+        else {
+            panic!("expected the sibling to serve, got {got:?}");
+        };
+        assert_eq!((provider.as_str(), attempts), ("p2", 2));
+        assert_eq!(
+            exec.seen(),
+            vec!["p1".to_owned(), "p2".to_owned()],
+            "the error frame must fail the first target over, not commit it"
+        );
+    }
+
+    #[test]
+    fn fails_over_when_a_2xx_stream_is_a_bare_json_error_body() {
+        // The same refusal without SSE framing: some upstreams answer
+        // `stream: true` with a plain JSON error envelope.
+        let exec = Scripted::new(vec![
+            Verdict::OkChunks(&[r#"{"error":{"message":"queue full","code":503}}"#]),
+            Verdict::OkBody("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+        ]);
+        let got = block_rt(attempt_loop(
+            &req_stream(),
+            &chain(&["p1", "p2"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        let Ok(AttemptOutcome::Succeeded { provider, .. }) = got else {
+            panic!("expected the sibling to serve, got {got:?}");
+        };
+        assert_eq!(provider.as_str(), "p2");
+    }
+
+    #[test]
+    fn fails_over_when_the_error_frame_follows_a_role_only_frame() {
+        // A role frame is not an answer, so the gate keeps polling past it:
+        // the error event behind it is still judged before commit.
+        let exec = Scripted::new(vec![
+            Verdict::OkChunks(&[
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                "data: {\"error\":{\"message\":\"upstream died\",\"code\":500}}\n\n",
+            ]),
+            Verdict::OkBody("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+        ]);
+        let got = block_rt(attempt_loop(
+            &req_stream(),
+            &chain(&["p1", "p2"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        let Ok(AttemptOutcome::Succeeded { provider, .. }) = got else {
+            panic!("expected the sibling to serve, got {got:?}");
+        };
+        assert_eq!(provider.as_str(), "p2");
+    }
+
+    #[test]
+    fn commits_a_stream_whose_error_arrives_after_content() {
+        // Once an answer frame has crossed, a later error event is mid-stream
+        // news the relay must pass through — the gate's verdict is spent.
+        let exec = Scripted::new(vec![Verdict::OkChunks(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"late failure\",\"code\":500}}\n\n",
+        ])]);
+        let got = block_rt(attempt_loop(
+            &req_stream(),
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        let Ok(AttemptOutcome::Succeeded {
+            provider, upstream, ..
+        }) = got
+        else {
+            panic!("expected success, got {got:?}");
+        };
+        assert_eq!(provider.as_str(), "p1");
+        let collected = block_rt(async {
+            use futures::StreamExt as _;
+            upstream.stream.collect::<Vec<Bytes>>().await
+        });
+        assert!(
+            collected.concat().windows(5).any(|w| w == b"error"),
+            "the post-content error frame must still reach the client"
         );
     }
 

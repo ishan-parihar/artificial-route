@@ -1197,7 +1197,27 @@ async fn handle_chat_inner(
                 // a re-spend of the prompt, and the cut itself was already
                 // charged to the breaker by `settle_stream` on drop.
                 let mut delivered = 0u64;
+                // ROUTE-17: upstream error frames — and the end sentinels that
+                // would close the reply on them — are not delivered chunks.
+                // Held back while nothing real has crossed, they let the
+                // delivered == 0 re-ask below fire instead of the client
+                // reading the upstream's refusal (or an empty `[DONE]`) as the
+                // stream's content. If a counted chunk does arrive the held
+                // prefix flushes in order; if the stream ends silent the held
+                // bytes are the dead stream's own tidy end.
+                let mut held: Vec<u8> = Vec::new();
                 while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+                    if delivered == 0
+                        && (chunk_is_error_only(&chunk) || chunk_is_done_only(&chunk))
+                    {
+                        held.extend_from_slice(&chunk);
+                        continue;
+                    }
+                    if !held.is_empty() {
+                        yield Ok::<bytes::Bytes, std::convert::Infallible>(Bytes::from(
+                            std::mem::take(&mut held),
+                        ));
+                    }
                     delivered += 1;
                     yield Ok::<bytes::Bytes, std::convert::Infallible>(chunk);
                 }
@@ -1224,11 +1244,23 @@ async fn handle_chat_inner(
                     )
                     .await;
                     if let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = reask {
+                        // The dead stream's held error/end bytes drop here: its
+                        // `[DONE]` ahead of the sibling's frames would close the
+                        // reply before the healed answer arrived (the StreamTail
+                        // rule). A re-ask that produced nothing falls through to
+                        // the release below.
                         let mut stream = upstream.stream;
                         while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
                             yield Ok::<bytes::Bytes, std::convert::Infallible>(chunk);
                         }
+                    } else if !held.is_empty() {
+                        yield Ok::<bytes::Bytes, std::convert::Infallible>(Bytes::from(held));
                     }
+                } else if !held.is_empty() {
+                    // No re-ask configured (or nothing was withheld): the held
+                    // bytes are the stream's own end — release them so the
+                    // client sees the tidy close it would have seen unhealed.
+                    yield Ok::<bytes::Bytes, std::convert::Infallible>(Bytes::from(held));
                 }
             }
         };
@@ -1359,11 +1391,12 @@ async fn handle_chat_inner(
 
     let continuation = continuation_for(
         state,
-        &plan.chain,
+        &plan,
         outcome.provider(),
         dialect,
         canonical.stream,
         &canonical.body,
+        &canonical.model,
     );
     decorate(
         outcome,
@@ -2593,6 +2626,19 @@ pub(crate) struct Continuation {
     pub(crate) exec: Arc<dyn ArExec>,
     pub(crate) body: Bytes,
     pub(crate) targets: Vec<ContinuationTarget>,
+    /// ROUTE-18 / D26: what a whole-answer heal needs to run a real sweep —
+    /// the remaining chain as the attempt loop sees it, plus the resilience
+    /// state, pins, caps and deadline budget the deferred re-ask already
+    /// carries. Without these the heal sites could only `post_chat` each
+    /// target bare: no credential rotation, no cooldowns, no breaker
+    /// accounting, no first-frame gate.
+    pub(crate) chain: Vec<ChainTarget>,
+    pub(crate) resilience: Arc<Resilience>,
+    pub(crate) lkgp: Arc<ar_route::LkgpPins>,
+    pub(crate) max_attempts: usize,
+    pub(crate) resilience_cfg: ar_route::AttemptResilience,
+    pub(crate) deadline_budget: Duration,
+    pub(crate) requested_model: Strng,
 }
 
 /// The assistant text a streamed OpenAI chat reply had already sent, read from its
@@ -2737,6 +2783,71 @@ fn frame_carries_text(frame: &serde_json::Value) -> bool {
         || frame.pointer("/choices/0/delta/tool_calls").is_some()
 }
 
+/// Whether a relayed chunk is *only* upstream error frames — the streamed form
+/// of a refusal (`{"error":{…}}` as an SSE `data:` event, or a bare JSON body
+/// with no SSE framing at all).
+///
+/// ROUTE-17 / D25. Error frames are upstream noise the router must judge before
+/// the client sees them: relayed verbatim they read as "interrupted streaming"
+/// — the 2026-12-07 incident, where a `200` + `{"error":…}` body reached the
+/// client because nothing between the exec boundary and the socket looked at
+/// the bytes. A chunk carrying any non-error frame — content, metadata, a
+/// half-written line — is not error-only, so withholding errs toward relaying:
+/// a parser's opinion is not proof of failure.
+fn chunk_is_error_only(chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    let mut saw_error = false;
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if frame.get("error").is_some() && !frame_carries_text(&frame) {
+            saw_error = true;
+        } else {
+            return false;
+        }
+    }
+    if saw_error {
+        return true;
+    }
+    // A bare JSON body — some upstreams answer `stream: true` with a plain
+    // error envelope and no SSE framing.
+    if !text.contains("data:")
+        && let Ok(frame) = serde_json::from_str::<serde_json::Value>(text.trim())
+    {
+        return frame.get("error").is_some() && !frame_carries_text(&frame);
+    }
+    false
+}
+
+/// Whether a relayed chunk carries nothing but stream-end sentinels —
+/// `data: [DONE]` lines and the blank/`event:` framing around them.
+///
+/// The deferred re-ask counts *delivered* chunks to decide a stream said
+/// nothing; a sentinel is not an answer, so it must not count.
+fn chunk_is_done_only(chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    let mut saw_done = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        match line.strip_prefix("data:") {
+            Some(data) if data.trim() == "[DONE]" => saw_done = true,
+            _ => return false,
+        }
+    }
+    saw_done
+}
+
 /// Whether a relayed frame is one the stream ends on. The one reading of
 /// "this stream is over" that both [`SentText`] and [`StreamTail`] agree on.
 fn closes_stream(frame: &serde_json::Value) -> bool {
@@ -2866,6 +2977,103 @@ fn resume_body(body: &[u8], prefill: &str, model: &str) -> Option<Bytes> {
     serde_json::to_vec(&request).ok().map(Bytes::from)
 }
 
+/// A whole-answer heal stream: re-asks the original body through a bounded
+/// attempt sweep over the remaining chain, then relays the winner's frames
+/// under the same judging the main relay uses.
+///
+/// ROUTE-18 / D26. The heal sites this replaces called `exec.post_chat` per
+/// target directly — no credential rotation beyond whatever `pick_key`
+/// happened to skip, no breaker accounting, no first-frame gate, and a sibling
+/// that opened with an error body had its frames relayed before anyone judged
+/// them. `attempt_loop_full` is the machinery the deferred re-ask already
+/// uses, so a heal now fails over, cools and rotates exactly like a first
+/// dispatch.
+///
+/// The returned flag mirrors [`resumed`]'s `ends_cut`: `true` means no sibling
+/// produced a clean answer and the caller should mark the stream cut. A
+/// sibling that relayed partial bytes before cutting cannot be spliced onto,
+/// so it ends the heal rather than starting another sweep.
+fn heal_reask(plan: &Continuation) -> (ChunkStream, CutFlag) {
+    let ends_cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let out = Arc::clone(&ends_cut);
+    let chain = plan.chain.clone();
+    let body = plan.body.clone();
+    let model = plan.requested_model.clone();
+    let exec = Arc::clone(&plan.exec);
+    let resilience = Arc::clone(&plan.resilience);
+    let lkgp = Arc::clone(&plan.lkgp);
+    let max_attempts = plan.max_attempts;
+    let resilience_cfg = plan.resilience_cfg;
+    let budget = plan.deadline_budget;
+    let relayed: ChunkStream = Box::pin(async_stream::stream! {
+        // A sibling that answers with nothing has just charged its provider's
+        // breaker and cooled its keys inside the sweep, so the next sweep
+        // reaches a different member. Bounded by the chain length: each round
+        // must spend at least one target's failure for the next to differ.
+        let mut rounds = 0usize;
+        let bound = chain.len().max(1);
+        loop {
+            rounds += 1;
+            let mut canonical =
+                CanonicalRequest::new(&model, body.clone()).with_stream(true);
+            canonical.deadline = Some(ar_route::Deadline::from_now(budget));
+            let outcome = deadline_timeout(
+                canonical.deadline,
+                budget,
+                ar_route::attempt_loop_full(
+                    &canonical,
+                    &chain,
+                    exec.as_ref(),
+                    resilience.as_ref(),
+                    Some(lkgp.as_ref()),
+                    max_attempts,
+                    Some(resilience_cfg),
+                ),
+            )
+            .await;
+            let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = outcome else {
+                out.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            };
+            let mut sibling = upstream.stream;
+            let mut tail = StreamTail::default();
+            let mut sent = SentText::default();
+            let mut held_error: Vec<u8> = Vec::new();
+            while let Some(chunk) = sibling.next().await {
+                sent.feed(&chunk);
+                if sent.text.is_empty() && chunk_is_error_only(&chunk) {
+                    held_error.extend_from_slice(&chunk);
+                    continue;
+                }
+                held_error.clear();
+                if let Some(piece) = tail.feed(&chunk) {
+                    yield piece;
+                }
+            }
+            let sibling_cut = upstream.cut.load(std::sync::atomic::Ordering::SeqCst)
+                || !sent.finished
+                || sent.delivered_no_answer();
+            if !sibling_cut {
+                // A sibling answered, so its own end is the one that closes
+                // the reply.
+                if let Some(piece) = tail.release() {
+                    yield piece;
+                }
+                return;
+            }
+            if !sent.text.is_empty() || rounds >= bound {
+                // Partial bytes already crossed — splicing another answer
+                // behind them would corrupt the reply — or the chain is spent.
+                out.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+            // The sibling said nothing at all: nothing was yielded but withheld
+            // error frames, which drop with it. Sweep again.
+        }
+    });
+    (relayed, ends_cut)
+}
+
 /// Splices a sibling target onto a cut OpenAI chat stream, so the client reads one
 /// unbroken reply. Returns the stream to relay and the cut flag that decides how it ends.
 ///
@@ -2879,73 +3087,60 @@ fn resumed(stream: ChunkStream, cut: CutFlag, plan: Continuation) -> (ChunkStrea
     let relayed: ChunkStream = Box::pin(async_stream::stream! {
         let mut sent = SentText::default();
         let mut tail = StreamTail::default();
+        // ROUTE-17: upstream error frames held back until the stream proves it
+        // is an answer. Relayed verbatim they read as interrupted streaming;
+        // withheld, a stream that is *only* errors counts as delivered-nothing
+        // and the heal below re-asks the chain instead.
+        let mut held_error: Vec<u8> = Vec::new();
         let mut first = stream;
         while let Some(chunk) = first.next().await {
             sent.feed(&chunk);
+            if sent.text.is_empty() && chunk_is_error_only(&chunk) {
+                held_error.extend_from_slice(&chunk);
+                continue;
+            }
+            // Real bytes arrived after withheld errors: the upstream recovered
+            // or the error was spurious — either way the held frames are noise
+            // and drop rather than leapfrog the answer they preceded.
+            held_error.clear();
             if let Some(piece) = tail.feed(&chunk) {
                 yield piece;
             }
         }
-        // Case 0: a clean end with no answer in it.
+        let was_cut = cut.load(std::sync::atomic::Ordering::SeqCst) || !sent.finished;
+        // Whole-answer heal: the stream either closed cleanly having delivered
+        // no usable answer (Case 0, AR-8 — 5687 characters of
+        // `reasoning_content` and zero of `content` reached a client as a
+        // readable 200), or it was cut before a single token crossed (Case 1).
+        // Both re-ask the original body, so both run through `heal_reask` — a
+        // bounded attempt sweep with credential rotation, cooldowns, breaker
+        // accounting and the first-frame gate (ROUTE-18) — instead of the bare
+        // per-target `post_chat` calls this replaces, which had none of it.
         //
-        // AR-8. The stream was never cut and it did finish, so `was_cut` is
-        // false and nothing above or below fires — but what it finished with is
-        // 5687 characters of `reasoning_content` and zero of content, and the
-        // client got a 200 it can read nothing from. This is the case the
-        // answer gate in `ar_route` cannot reach either: it times out while the
-        // target is still thinking and commits, exactly as it should.
-        //
-        // Re-ask rather than continue: there is no prefill to hand a sibling,
-        // so the original body is dispatched as it was.
-        //
-        // The failed stream's end is still sitting in `tail`, unrelayed. That is
-        // the point: a client stops at the first end frame it reads, so relaying
-        // this one would put the sibling's answer past the end of what the
-        // client is willing to read, and the heal would not be visible.
-        if !cut.load(std::sync::atomic::Ordering::SeqCst) && sent.delivered_no_answer() {
-            tracing::warn!("2xx stream finished with no usable answer; re-asking the chain");
-            for target in &plan.targets {
-                let canonical =
-                    CanonicalRequest::new(&target.model, plan.body.clone()).with_stream(true);
-                let Ok(upstream) = plan.exec.post_chat(&target.provider, &canonical).await else {
-                    continue;
-                };
-                if !upstream.status.is_success() {
-                    continue;
-                }
-                let mut sibling = upstream.stream;
-                let mut sibling_tail = StreamTail::default();
-                let mut healed_sent = SentText::default();
-                while let Some(chunk) = sibling.next().await {
-                    healed_sent.feed(&chunk);
-                    if let Some(piece) = sibling_tail.feed(&chunk) {
-                        yield piece;
-                    }
-                }
-                let sibling_cut = upstream.cut.load(std::sync::atomic::Ordering::SeqCst)
-                    || !healed_sent.finished
-                    || healed_sent.delivered_no_answer();
-                if !sibling_cut {
-                    // A sibling answered, so its own end is the one that closes
-                    // the reply, and the failed stream's end drops with it.
-                    if let Some(piece) = sibling_tail.release() {
-                        yield piece;
-                    }
-                    out.store(false, std::sync::atomic::Ordering::SeqCst);
-                    return;
-                }
-                // A sibling that also said nothing is not a better answer, and
-                // one that arrived cut cannot be spliced onto prose that never
-                // existed. Try the next target. Whatever it did relay is already
-                // in the client's buffer, so the failed stream's end is still the
-                // one that would close the reply.
+        // The failed stream's end is still sitting in `tail`, unrelayed. That
+        // is the point: a client stops at the first end frame it reads, so
+        // relaying this one would put the sibling's answer past the end of
+        // what the client is willing to read, and the heal would not be
+        // visible.
+        if (!cut.load(std::sync::atomic::Ordering::SeqCst) && sent.delivered_no_answer())
+            || (was_cut && sent.text.is_empty())
+        {
+            if !cut.load(std::sync::atomic::Ordering::SeqCst) && sent.delivered_no_answer() {
+                tracing::warn!("2xx stream finished with no usable answer; re-asking the chain");
+            }
+            let (mut heal, heal_cut) = heal_reask(&plan);
+            while let Some(piece) = heal.next().await {
+                yield piece;
             }
             // No sibling answered. Do not release the original stream's end: a
             // reader that sees its `[DONE]` calls this empty 200 a success. The
             // caller instead sees `ends_cut` and turns the body into a stream
             // error, which gives the caller a retryable failure rather than a
             // successful-looking completion with no answer.
-            out.store(true, std::sync::atomic::Ordering::SeqCst);
+            out.store(
+                heal_cut.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             return;
         }
         // Not a heal, so this stream's end is its own: the bytes the client reads
@@ -2954,43 +3149,7 @@ fn resumed(stream: ChunkStream, cut: CutFlag, plan: Continuation) -> (ChunkStrea
         if let Some(piece) = tail.release() {
             yield piece;
         }
-        let was_cut = cut.load(std::sync::atomic::Ordering::SeqCst) || !sent.finished;
         if !was_cut {
-            return;
-        }
-
-        // Case 1: Zero-token cut.
-        // The upstream returned HTTP 200, but terminated without sending any content
-        // tokens. The client's buffer is completely clean, so we can transparently
-        // dispatch sibling targets with the original request body.
-        if sent.text.is_empty() {
-            for target in &plan.targets {
-                let canonical = CanonicalRequest::new(&target.model, plan.body.clone()).with_stream(true);
-                let Ok(upstream) = plan.exec.post_chat(&target.provider, &canonical).await else {
-                    continue;
-                };
-                if !upstream.status.is_success() {
-                    continue;
-                }
-                let mut sibling = upstream.stream;
-                let mut healed_sent = SentText::default();
-                while let Some(chunk) = sibling.next().await {
-                    healed_sent.feed(&chunk);
-                    yield chunk;
-                }
-                let sibling_cut = upstream.cut.load(std::sync::atomic::Ordering::SeqCst) || !healed_sent.finished;
-                if !sibling_cut {
-                    // Sibling stream finished cleanly!
-                    out.store(false, std::sync::atomic::Ordering::SeqCst);
-                    return;
-                }
-                // If the sibling sent partial text before cutting, we cannot transparently try another sibling.
-                if !healed_sent.text.is_empty() {
-                    out.store(true, std::sync::atomic::Ordering::SeqCst);
-                    return;
-                }
-            }
-            out.store(true, std::sync::atomic::Ordering::SeqCst);
             return;
         }
 
@@ -3018,8 +3177,14 @@ fn resumed(stream: ChunkStream, cut: CutFlag, plan: Continuation) -> (ChunkStrea
         };
         let mut second = upstream.stream;
         let mut second_sent = SentText::default();
+        let mut held_error: Vec<u8> = Vec::new();
         while let Some(chunk) = second.next().await {
             second_sent.feed(&chunk);
+            if second_sent.text.is_empty() && chunk_is_error_only(&chunk) {
+                held_error.extend_from_slice(&chunk);
+                continue;
+            }
+            held_error.clear();
             yield chunk;
         }
         if upstream.cut.load(std::sync::atomic::Ordering::SeqCst) || !second_sent.finished {
@@ -3108,11 +3273,12 @@ fn reframed_body(
 /// takes over. See [`Continuation`] for the conditions.
 fn continuation_for(
     state: &AppState,
-    chain: &[ChainTarget],
+    plan: &RoutePlan,
     served: Option<&ProviderId>,
     dialect: Dialect,
     stream: bool,
     body: &Bytes,
+    requested_model: &Strng,
 ) -> Option<Continuation> {
     if !stream || !matches!(dialect, Dialect::OpenAi) {
         return None;
@@ -3128,11 +3294,14 @@ fn continuation_for(
     if !openai(served) {
         return None;
     }
-    let targets: Vec<ContinuationTarget> = chain
+    let remaining = plan
+        .chain
         .iter()
         .skip_while(|t| &t.provider != served)
         .skip(1)
-        .filter(|t| openai(&t.provider))
+        .filter(|t| openai(&t.provider));
+    let targets: Vec<ContinuationTarget> = remaining
+        .clone()
         .map(|t| {
             let continue_on_cut = state
                 .config
@@ -3149,10 +3318,24 @@ fn continuation_for(
     if targets.is_empty() {
         return None;
     }
+    // The same per-combo first-byte override the deferred path applies
+    // (`max_ttft_ms`), so a heal sweep judges its siblings under the policy
+    // the combo declared rather than the router default.
+    let mut resilience_cfg = state.config.resilience;
+    if let Some(ms) = plan.max_ttft_ms.filter(|ms| *ms > 0) {
+        resilience_cfg.first_byte_window = Duration::from_millis(u64::from(ms));
+    }
     Some(Continuation {
         exec: Arc::clone(&state.exec),
         body: body.clone(),
         targets,
+        chain: remaining.cloned().collect(),
+        resilience: Arc::clone(&state.resilience),
+        lkgp: Arc::clone(&state.lkgp),
+        max_attempts: plan.max_attempts.unwrap_or(0),
+        resilience_cfg,
+        deadline_budget: state.config.stream_deadline(requested_model.as_ref()),
+        requested_model: requested_model.clone(),
     })
 }
 
@@ -5397,7 +5580,10 @@ mod tests {
         model, models_head, not_found, note_failure, outcome_label, require_json, resolve,
         unknown_model,
     };
-    use super::{Continuation, ContinuationTarget, SentText, StreamTail, resume_body, resumed};
+    use super::{
+        Continuation, ContinuationTarget, SentText, StreamTail, chunk_is_done_only,
+        chunk_is_error_only, resume_body, resumed,
+    };
     use crate::app::{AppState, Components};
     use crate::config::{ComboTarget, ServerConfig};
     use crate::models::ModelCard;
@@ -9840,6 +10026,16 @@ mod tests {
                 model: Strng::from("m2"),
                 continue_on_cut: true,
             }],
+            chain: vec![ar_route::ChainTarget::new(
+                ProviderId::new("p2"),
+                Strng::from("m2"),
+            )],
+            resilience: Arc::new(ar_route::Resilience::new()),
+            lkgp: Arc::new(ar_route::LkgpPins::new()),
+            max_attempts: 0,
+            resilience_cfg: ar_route::AttemptResilience::default(),
+            deadline_budget: Duration::from_secs(30),
+            requested_model: Strng::from("combo"),
         };
         let cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(true));
         (Box::pin(futures::stream::iter(frames)), cut, plan, exec)
@@ -10058,6 +10254,125 @@ mod tests {
         assert!(ends_cut.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    /// ROUTE-17 / D25: the classifier behind the relay's error-frame
+    /// withholding. Only chunks that are *nothing but* error frames qualify —
+    /// anything else errs toward relaying, because a parser's opinion is not
+    /// proof of failure.
+    #[test]
+    fn chunk_is_error_only_should_judge_frames() {
+        assert!(
+            chunk_is_error_only(
+                b"data: {\"error\":{\"message\":\"unavailable\",\"code\":404}}\n\n"
+            ),
+            "an SSE error event is error-only"
+        );
+        assert!(
+            chunk_is_error_only(b"data: {\"error\":{\"code\":500}}\n\ndata: [DONE]\n\n"),
+            "error frames plus the sentinel are still error-only"
+        );
+        assert!(
+            chunk_is_error_only(br#"{"error":{"message":"nope","code":503}}"#),
+            "a bare JSON error body is error-only"
+        );
+        assert!(
+            !chunk_is_error_only(&openai_frame("hi")),
+            "a content frame is an answer, never withheld"
+        );
+        assert!(
+            !chunk_is_error_only(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"),
+            "a role frame is metadata, not an error"
+        );
+        assert!(
+            !chunk_is_error_only(b"data: [DONE]\n\n"),
+            "the sentinel alone is not an error"
+        );
+        assert!(
+            !chunk_is_error_only(b"data: {\"err"),
+            "a half-written frame cannot be judged — relay it"
+        );
+    }
+
+    /// The deferred re-ask's delivered-count must not be fooled by a stream
+    /// whose only bytes are the end sentinel.
+    #[test]
+    fn chunk_is_done_only_should_judge_sentinels() {
+        assert!(chunk_is_done_only(b"data: [DONE]\n\n"));
+        assert!(chunk_is_done_only(b"\ndata: [DONE]\n\n\n"));
+        assert!(!chunk_is_done_only(&openai_frame("hi")));
+        assert!(
+            !chunk_is_done_only(b"data: {\"error\":{\"code\":500}}\n\n"),
+            "an error frame is not a sentinel"
+        );
+        assert!(!chunk_is_done_only(b""), "empty is not a sentinel");
+    }
+
+    /// The incident shape end-to-end: the first target's stream opens with an
+    /// upstream error frame wearing a 200. The frame must never reach the
+    /// client — the relay withholds it, counts the stream as having delivered
+    /// nothing, and the heal re-asks the chain.
+    #[tokio::test]
+    async fn resumed_should_withhold_an_upstream_error_frame_and_re_ask() {
+        use futures::StreamExt;
+        let second = Upstream::success(Box::pin(futures::stream::iter(vec![
+            openai_frame("A real answer."),
+            Bytes::from("data: [DONE]\n\n"),
+        ])));
+        let (first, cut, plan, _exec) = cut_after(
+            vec![
+                Bytes::from(
+                    "data: {\"error\":{\"message\":\"This model is unavailable for free\",\"code\":404}}\n\n",
+                ),
+                Bytes::from("data: [DONE]\n\n"),
+            ],
+            Some(second),
+        );
+        // A clean end, not a cut: the error stream finished on its own `[DONE]`.
+        cut.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (out, ends_cut) = resumed(first, cut, plan);
+        let joined: String = out
+            .map(|c: Bytes| String::from_utf8_lossy(&c).into_owned())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert!(
+            joined.contains("A real answer."),
+            "the sibling's answer reaches the client: {joined}"
+        );
+        assert!(
+            !joined.contains("unavailable"),
+            "the upstream's error text must never cross the relay: {joined}"
+        );
+        assert!(!ends_cut.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Once real text has crossed, a later error frame is mid-stream news —
+    /// withholding it would hide the upstream's own account of what happened,
+    /// so it relays like every other post-answer byte.
+    #[tokio::test]
+    async fn resumed_should_pass_a_mid_stream_error_frame_through() {
+        use futures::StreamExt;
+        let (first, cut, plan, _exec) = cut_after(
+            vec![
+                openai_frame("partial "),
+                Bytes::from("data: {\"error\":{\"message\":\"late failure\",\"code\":500}}\n\n"),
+                Bytes::from("data: [DONE]\n\n"),
+            ],
+            None,
+        );
+        cut.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (out, _ends_cut) = resumed(first, cut, plan);
+        let joined: String = out
+            .map(|c: Bytes| String::from_utf8_lossy(&c).into_owned())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert!(joined.contains("partial"), "the answer prefix relays");
+        assert!(
+            joined.contains("late failure"),
+            "and so does the upstream's mid-stream error: {joined}"
+        );
+    }
+
     #[test]
     fn stream_tail_should_withhold_the_end_until_it_is_judged() {
         let mut tail = StreamTail::default();
@@ -10158,6 +10473,16 @@ mod tests {
                 model: Strng::from("m2"),
                 continue_on_cut: true,
             }],
+            chain: vec![ar_route::ChainTarget::new(
+                ProviderId::new("p2"),
+                Strng::from("m2"),
+            )],
+            resilience: Arc::new(ar_route::Resilience::new()),
+            lkgp: Arc::new(ar_route::LkgpPins::new()),
+            max_attempts: 0,
+            resilience_cfg: ar_route::AttemptResilience::default(),
+            deadline_budget: Duration::from_secs(30),
+            requested_model: Strng::from("combo"),
         };
         // Not cut: the upstream reported a normal end of stream.
         let cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
