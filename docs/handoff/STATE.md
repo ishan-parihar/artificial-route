@@ -468,12 +468,12 @@ several of them had gone stale (A1 said "v0.1.16 is the newest tag" when `v0.1.1
 tagged; B6 said "14 orphan pages" when the count is now 0). The old documents keep the
 **history** of their pass and point at the ledger; the ledger owns the **state**.
 
-<!-- genome:zone status sha=9f79d1ad9843 -->
+<!-- genome:zone status sha=ead3f6121e00 -->
 | status | items |
 |---|---|
 | open | 22 |
 | in-progress | 4 |
-| done | 64 |
+| done | 65 |
 
 - `UI-08` [open] **Rule the canonical credential store on the VPS** and delete the other
 - `SEC-02` [open] **Every token minted since 2026-10-19 20:07:58 is valid** — the exposure window opened when a parall

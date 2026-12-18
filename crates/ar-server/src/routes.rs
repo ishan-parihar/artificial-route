@@ -180,6 +180,15 @@ pub const PROVIDER_HEADER: &str = "x-ar-provider";
 /// round trip to a health endpoint. The reference stamps its `APP_CONFIG`
 /// version on every response the same way.
 pub const VERSION_HEADER: &str = "x-ar-version";
+/// Machine-readable failure class for agent harnesses.
+///
+/// `throttled` — every chain leg is cooling; honour `Retry-After`, do not
+/// fail over. `quota_exhausted` — a spent allowance; no retry interval
+/// helps. `upstream_error` — providers refused or dropped the request;
+/// fail over client-side once. `aborted` — the router stopped the attempt
+/// itself (deadline, guard). Successes omit the header: an absent class
+/// reads as "served", which is the only non-error answer a client needs.
+pub const ERROR_CLASS_HEADER: &str = "x-ar-error-class";
 
 /// The version [`VERSION_HEADER`] reports: this crate's, because the header is
 /// this crate's product. Workspace members move together, and a split
@@ -4616,6 +4625,14 @@ fn decorate(
             if !quota {
                 builder = builder.header(header::RETRY_AFTER, secs.to_string());
             }
+            builder = builder.header(
+                ERROR_CLASS_HEADER,
+                if quota {
+                    "quota_exhausted"
+                } else {
+                    "throttled"
+                },
+            );
             // Per-target cooldown rows: `Retry-After` advertises the soonest
             // window, but an agent deciding *which* leg to wait on — or
             // whether to fail over client-side — needs each chain member's own
@@ -4728,12 +4745,14 @@ fn decorate(
                 );
             }
             builder
+                .header(ERROR_CLASS_HEADER, "upstream_error")
                 .header(header::CONTENT_TYPE, "application/json")
                 .extension(FailNote(format!("{message} ({code})")))
                 .status(status)
                 .body(json_body(ErrorSpec::of(status, code, &message)))
         }
         AttemptOutcome::Abort(report) => builder
+            .header(ERROR_CLASS_HEADER, "aborted")
             .header(header::CONTENT_TYPE, "application/json")
             .extension(FailNote(report.reason.to_string()))
             .status(report.status)
