@@ -108,8 +108,8 @@ pub use pipeline::{
     build_pipeline_config, execute_pipeline, parse_reflect_json,
 };
 pub use resilience::{
-    BreakerClass, BreakerState, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, ProviderResilience,
-    Resilience, ScopeCooling,
+    BreakerClass, BreakerState, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, LockReason,
+    ProviderResilience, Resilience, ScopeCooling,
 };
 pub use simulate::{ChainTarget, RoutePlan, simulate_route};
 pub use strategy::{

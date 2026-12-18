@@ -5342,6 +5342,101 @@ pub async fn metrics(
         .into_response()
 }
 
+/// `GET /v1/status` — the live resilience tables and combo shapes as JSON.
+///
+/// The same read the panel's `/ui/api/resilience` serves, exposed on the data
+/// plane so an operator — or a lane-health script — can answer "why is the
+/// chain throttled" without shelling into the host: which providers are
+/// breaker-open, which `provider:model` pairs are locked out, which
+/// credentials are cooling, and how much longer each has left. `/metrics`
+/// counts what happened; this names what is being skipped *right now*, which
+/// is the question a `chain_throttled` response cannot answer on its own.
+///
+/// Gate-protected like `/metrics`: the rows name providers, models and
+/// credentials, which a public listener must not hand to an anonymous reader.
+pub async fn status(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(reason) = authorize(&state, &headers, uri.path()) {
+        return *reason;
+    }
+    let ids: Vec<&str> = state
+        .config
+        .providers
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    let snapshot = state.resilience.snapshot(&ids);
+    let providers: Vec<serde_json::Value> = snapshot
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "provider": p.provider,
+                "breaker": match p.breaker {
+                    BreakerState::Closed => "closed",
+                    BreakerState::Open => "open",
+                    BreakerState::HalfOpen => "half_open",
+                },
+                "breaker_failures": p.breaker_failures,
+                "breaker_threshold": p.breaker_threshold,
+                "breaker_reset_secs": p.breaker_reset_secs,
+                "retired": p.retired,
+                "retired_models": p.retired_models,
+                "coolings": p.coolings.iter().map(|c| serde_json::json!({
+                    "model": c.model,
+                    "remaining_secs": c.remaining.as_secs(),
+                    "failures": c.failures,
+                })).collect::<Vec<_>>(),
+                "locks": p.locks.iter().map(|c| serde_json::json!({
+                    "model": c.model,
+                    "remaining_secs": c.remaining.as_secs(),
+                    "failures": c.failures,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    // The combo table rides along because "is the lane healthy" is a question
+    // about chains, not providers: a status answer that named only providers
+    // would still leave the operator matching `large-stack` to `nvidia`
+    // themselves. Targets and pool are the dispatch order the router will
+    // actually try.
+    let combos: Vec<serde_json::Value> = state
+        .config
+        .combos
+        .iter()
+        .map(|c| {
+            let target = |t: &crate::config::ComboTarget| {
+                serde_json::json!({
+                    "provider": t.provider.as_str(),
+                    "model": t.model,
+                })
+            };
+            serde_json::json!({
+                "id": c.id,
+                "strategy": c.strategy.as_str(),
+                "targets": c.targets.iter().map(target).collect::<Vec<_>>(),
+                "pool": c.pool.iter().map(target).collect::<Vec<_>>(),
+                "max_attempts": c.max_attempts,
+                "max_ttft_ms": c.max_ttft_ms,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "providers": providers,
+        "combos": combos,
+        "open_breakers": snapshot.iter().filter(|p| p.breaker != BreakerState::Closed).count(),
+        "cooling": snapshot.iter().map(|p| p.coolings.len() + p.locks.len()).sum::<usize>(),
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 /// One `/v1/models` card, in the OpenAI catalog shape.
 ///
 /// `created` is the registry snapshot's build stamp, not a per-model date: the
@@ -5577,7 +5672,7 @@ mod tests {
         TOKENS_IN_HEADER, TOKENS_OUT_HEADER, TOKENS_PER_SECOND_HEADER, USAGE_FRAME_CAP,
         UsageScanner, UsageTee, VERSION_HEADER, accept_forces_stream, build_chain, card_json,
         completion_seen, declares_stream, decorate, epoch_now, error, error_because, kind_for,
-        model, models_head, not_found, note_failure, outcome_label, require_json, resolve,
+        model, models_head, not_found, note_failure, outcome_label, require_json, resolve, status,
         unknown_model,
     };
     use super::{
@@ -6834,6 +6929,60 @@ mod tests {
             .await
             .expect("body reads");
         assert!(body.is_empty(), "HEAD returned {} bytes", body.len());
+    }
+
+    // --- GET /v1/status -----------------------------------------------
+
+    #[tokio::test]
+    async fn status_reports_providers_and_combos_as_json() {
+        let resp = status(
+            State(routed()),
+            axum::extract::OriginalUri("/v1/status".parse().expect("uri")),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body reads"),
+        )
+        .expect("status body is JSON");
+        // The fixture's one provider and one combo must both be named: the
+        // endpoint exists so "why is the chain throttled" is answerable
+        // without the panel.
+        assert_eq!(body["providers"][0]["provider"], "p");
+        assert_eq!(body["providers"][0]["breaker"], "closed");
+        assert_eq!(body["combos"][0]["id"], "m");
+        assert_eq!(body["combos"][0]["targets"][0]["provider"], "p");
+        assert_eq!(body["cooling"], 0);
+    }
+
+    #[tokio::test]
+    async fn status_names_a_locked_model_and_its_remaining_window() {
+        let state = routed();
+        state.resilience.lock_model(
+            "p",
+            "m",
+            ar_route::LockReason::Throttled,
+            std::time::Duration::from_secs(90),
+        );
+        let resp = status(
+            State(state),
+            axum::extract::OriginalUri("/v1/status".parse().expect("uri")),
+            HeaderMap::new(),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body reads"),
+        )
+        .expect("status body is JSON");
+        let locks = &body["providers"][0]["locks"];
+        assert_eq!(locks[0]["model"], "m");
+        assert!(locks[0]["remaining_secs"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(locks[0]["failures"], 1);
     }
 
     // --- GET /v1/models/{model} ---------------------------------------

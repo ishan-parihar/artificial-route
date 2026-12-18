@@ -193,6 +193,47 @@ fn idle_body_timeout_from_env() -> Duration {
     }
 }
 
+/// Environment variable capping the *total* life of an upstream body once its
+/// headers have landed, in seconds.
+///
+/// [`IDLE_BODY_TIMEOUT_VAR`] bounds the silence between two chunks; it cannot
+/// see a stream that keeps producing bytes forever. A reasoning model caught
+/// in a non-terminating generation does exactly that — chunks arrive steadily,
+/// the idle ceiling never fires, and the request holds its slot until the
+/// client gives up (observed live: inkling-2-small streaming ~1 MB over 420s
+/// with no end). This ceiling bounds elapsed time instead, so a runaway
+/// generation is cut the same way a stalled one is.
+///
+/// `None` — the default — means unbounded, which is every behaviour that
+/// predates the variable: a healthy long stream is never cut by a number the
+/// operator did not choose. Like the idle ceiling it is one global number
+/// rather than the per-model table `AR_STREAM_TIMEOUT_SECS` carries: the cap
+/// guards a *connection*, and which target the router picked is decided after
+/// the chain failed over.
+pub const STREAM_MAX_DURATION_VAR: &str = "AR_STREAM_MAX_DURATION_SECS";
+
+/// Reads [`STREAM_MAX_DURATION_VAR`]: `Some(seconds)` when set to a positive
+/// number, `None` when unset, zero, or unparseable.
+///
+/// A bad value disables the cap with a warning rather than refusing the
+/// config — the same policy `idle_body_timeout_from_env` applies, because one
+/// typo must not take down a server that was routing fine, and "no cap" is
+/// the documented pre-change behaviour.
+fn stream_max_duration_from_env() -> Option<Duration> {
+    let raw = std::env::var(STREAM_MAX_DURATION_VAR)
+        .ok()
+        .filter(|v| !v.is_empty())?;
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
+        _ => {
+            eprintln!(
+                "ar: {STREAM_MAX_DURATION_VAR} ignored — no total stream cap ({raw:?})"
+            );
+            None
+        }
+    }
+}
+
 /// OmniRoute's `DEFAULT_FETCH_START_TIMEOUT_CAP_MS`: a streaming request may not
 /// take longer than this to produce its first byte, even when the provider
 /// configures a longer budget. Providers that buffer whole generations behind a
@@ -349,6 +390,10 @@ pub struct ArExec {
     /// at construction from [`IDLE_BODY_TIMEOUT_VAR`] so the env is not parsed
     /// per request; see [`IDLE_BODY_TIMEOUT`].
     idle_body_timeout: Duration,
+    /// The total-life ceiling for a streamed body, when the operator set
+    /// [`STREAM_MAX_DURATION_VAR`]. `None` leaves a healthy stream unbounded,
+    /// which is the pre-change behaviour.
+    stream_max_duration: Option<Duration>,
 }
 
 impl ArExec {
@@ -370,6 +415,7 @@ impl ArExec {
         Ok(Self {
             client,
             idle_body_timeout: idle_body_timeout_from_env(),
+            stream_max_duration: stream_max_duration_from_env(),
         })
     }
 
@@ -520,6 +566,7 @@ impl ArExec {
             response: start,
             abort: abort.clone(),
             idle_body_timeout: self.idle_body_timeout,
+            stream_max_duration: self.stream_max_duration,
         })
     }
 
@@ -1066,6 +1113,11 @@ pub struct ChatStream {
     /// stream so `into_bytes`/`into_sse` cut at the operator's bound, not a
     /// crate constant the operator cannot reach.
     idle_body_timeout: Duration,
+    /// The total-life ceiling for this body, when one is configured. Bounds
+    /// elapsed time rather than silence, which is the only bound a
+    /// non-terminating generation cannot evade — see
+    /// [`STREAM_MAX_DURATION_VAR`].
+    stream_max_duration: Option<Duration>,
 }
 
 impl ChatStream {
@@ -1123,21 +1175,44 @@ impl ChatStream {
             response,
             abort,
             idle_body_timeout,
+            stream_max_duration,
             ..
         } = self;
         stream! {
             let mut body = response.bytes_stream();
+            let max_deadline = stream_max_duration.map(|d| std::time::Instant::now() + d);
             loop {
+                // The per-poll wait is the *tighter* of the two ceilings: the
+                // idle bound catches a silent socket, the total bound catches
+                // a generation that never ends but never pauses either.
+                let (wait, total_hit) = match max_deadline {
+                    Some(d) => {
+                        let left = d.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            yield Err(ExecError::Transport(format!(
+                                "upstream body exceeded {}s total",
+                                stream_max_duration.map_or(0, |m| m.as_secs())
+                            )));
+                            break;
+                        }
+                        (idle_body_timeout.min(left), left <= idle_body_timeout)
+                    }
+                    None => (idle_body_timeout, false),
+                };
                 // `biased` so an already-aborted caller is observed before
                 // another blocking read is attempted.
                 let read = tokio::select! {
                     biased;
                     () = abort.cancelled() => Err(ExecError::Aborted),
                     next = tokio::time::timeout(
-                        idle_body_timeout,
+                        wait,
                         tokio_stream::StreamExt::next(&mut body),
                     ) => match next {
                         Ok(item) => Ok(item),
+                        Err(_) if total_hit => Err(ExecError::Transport(format!(
+                            "upstream body exceeded {}s total",
+                            stream_max_duration.map_or(0, |m| m.as_secs())
+                        ))),
                         Err(_) => Err(ExecError::Transport(format!(
                             "upstream body idle for {}s",
                             idle_body_timeout.as_secs()
@@ -1196,13 +1271,31 @@ impl ChatStream {
             response,
             abort,
             idle_body_timeout,
+            stream_max_duration,
             ..
         } = self;
         stream! {
             let mut decoder = SseDecoder::new(DEFAULT_FRAME_CAP);
             let mut body = response.bytes_stream();
+            let max_deadline = stream_max_duration.map(|d| std::time::Instant::now() + d);
 
             loop {
+                // Same two-ceiling rule as `into_bytes`: idle catches a silent
+                // socket, total catches a generation that never ends.
+                let (wait, total_hit) = match max_deadline {
+                    Some(d) => {
+                        let left = d.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            yield Err(ExecError::Transport(format!(
+                                "upstream body exceeded {}s total",
+                                stream_max_duration.map_or(0, |m| m.as_secs())
+                            )));
+                            break;
+                        }
+                        (idle_body_timeout.min(left), left <= idle_body_timeout)
+                    }
+                    None => (idle_body_timeout, false),
+                };
                 // `biased` so an already-aborted caller is observed before
                 // another blocking read is attempted. `Err` distinguishes an
                 // abort from upstream EOF, which is also `None`.
@@ -1210,10 +1303,14 @@ impl ChatStream {
                     biased;
                     () = abort.cancelled() => Err(ExecError::Aborted),
                     next = tokio::time::timeout(
-                        idle_body_timeout,
+                        wait,
                         tokio_stream::StreamExt::next(&mut body),
                     ) => match next {
                         Ok(item) => Ok(item),
+                        Err(_) if total_hit => Err(ExecError::Transport(format!(
+                            "upstream body exceeded {}s total",
+                            stream_max_duration.map_or(0, |m| m.as_secs())
+                        ))),
                         Err(_) => Err(ExecError::Transport(format!(
                             "upstream body idle for {}s",
                             idle_body_timeout.as_secs()
@@ -1567,6 +1664,36 @@ mod tests {
             IDLE_BODY_TIMEOUT
         );
         assert_eq!(idle_body_timeout_from_env(), IDLE_BODY_TIMEOUT);
+    }
+
+    /// Same serialisation rule as [`with_idle_env`], for the total cap's own
+    /// variable — the two tests must not race on the shared [`ENV_LOCK`].
+    fn with_max_env<T>(value: &str, read: impl FnOnce() -> T) -> T {
+        let _held = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the guard above holds this module's only claim on the
+        // environment, and the variable is cleared before it is released.
+        unsafe { std::env::set_var(STREAM_MAX_DURATION_VAR, value) };
+        let out = read();
+        // SAFETY: as above — still holding the guard.
+        unsafe { std::env::remove_var(STREAM_MAX_DURATION_VAR) };
+        out
+    }
+
+    #[test]
+    fn reads_stream_max_duration_from_env_when_set() {
+        let cap = with_max_env("900", stream_max_duration_from_env);
+        assert_eq!(cap, Some(Duration::from_secs(900)));
+    }
+
+    #[test]
+    fn stream_max_duration_is_none_when_env_is_garbage_zero_or_unset() {
+        assert_eq!(with_max_env("0", stream_max_duration_from_env), None);
+        assert_eq!(
+            with_max_env("not-a-number", stream_max_duration_from_env),
+            None
+        );
+        assert_eq!(with_max_env("", stream_max_duration_from_env), None);
+        assert_eq!(stream_max_duration_from_env(), None);
     }
 
     #[test]

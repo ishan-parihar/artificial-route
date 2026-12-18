@@ -709,6 +709,20 @@ pub fn app(state: AppState) -> Router {
             "/v1/completions",
             axum::routing::post(routes::chat_completions),
         )
+        // The decisions dialect's own paths. A `{state, questions}` body is
+        // already served by the chat handler — the decision providers are
+        // ordinary chat targets behind combos like `decision-pool` — so these
+        // aliases give callers a first-class route name instead of posting
+        // decision bodies to `/v1/chat/completions` and relying on the combo
+        // table to sort it out. Same handler, so the paths cannot drift.
+        .route(
+            "/v1/decisions",
+            axum::routing::post(routes::chat_completions),
+        )
+        .route(
+            "/v1/systemone",
+            axum::routing::post(routes::chat_completions),
+        )
         .merge(media)
         // `.head()` is spelled out: axum answers an unregistered method with
         // 405, so a `.get()`-only route turns an SDK's HEAD availability probe
@@ -722,6 +736,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/models/{*model}", axum::routing::get(routes::model))
         .route("/healthz", axum::routing::get(routes::healthz))
         .route("/metrics", axum::routing::get(routes::metrics))
+        .route("/v1/status", axum::routing::get(routes::status))
         .fallback(routes::not_found)
         // 504, not 408: a stalled upstream is a gateway failure, and the
         // client's own request was fine.
