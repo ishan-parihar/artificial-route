@@ -11520,6 +11520,8 @@ mod tests {
                         priced: true,
                     },
                     created_at: 1_700_000_000,
+                    duration_ms: 0,
+                    ttft_ms: 0,
                 })
                 .expect("seed row");
         }

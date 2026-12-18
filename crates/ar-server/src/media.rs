@@ -910,6 +910,8 @@ mod tests {
                 usage: ar_tokens::NormalizedUsage::new(1, 0),
                 cost: ar_tokens::Cost::UNPRICED,
                 created_at: 1_700_000_000,
+                duration_ms: 0,
+                ttft_ms: 0,
             })
             .expect("seed the spend");
         let router = crate::app::app(state);

@@ -1419,6 +1419,7 @@ async fn handle_chat_inner(
             cache_control,
             meta,
         },
+        &plan.chain,
     )
     .with_guard(guard_verdict)
 }
@@ -1683,6 +1684,10 @@ fn read_and_record(
                 usage,
                 epoch_now(),
                 pricing,
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                // A buffered reply arrives whole: there is no first-byte
+                // moment separate from the full wait, so ttft stays 0.
+                0,
             )
     {
         // The response headers already carry the computed figure, and a
@@ -2077,6 +2082,10 @@ struct UsageTee {
     /// the request's cost. `observe` reports `dispatched.elapsed()` so the
     /// duration histogram holds the request's full wait, not a zero.
     dispatched: Instant,
+    /// `dispatched.elapsed()` at the first chunk the upstream sent — the
+    /// stream's time-to-first-byte, which the ledger records as `ttft_ms`.
+    /// `None` until a chunk arrives; a stream that ends empty never had one.
+    first_byte: Option<std::time::Duration>,
 }
 
 impl Stream for UsageTee {
@@ -2086,6 +2095,9 @@ impl Stream for UsageTee {
         let this = self.get_mut();
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(chunk)) => {
+                if this.first_byte.is_none() {
+                    this.first_byte = Some(this.dispatched.elapsed());
+                }
                 this.scanner.feed(&chunk);
                 Poll::Ready(Some(chunk))
             }
@@ -2202,6 +2214,10 @@ impl UsageTee {
                 &usage,
                 epoch_now(),
                 &self.state.config.prices,
+                u64::try_from(self.dispatched.elapsed().as_millis()).unwrap_or(u64::MAX),
+                self.first_byte
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0),
             )
         {
             // Same contract as the non-streaming arm: a ledger write failure is
@@ -2258,6 +2274,7 @@ fn account_stream(
         combo: combo.to_owned(),
         attempts,
         dispatched,
+        first_byte: None,
     });
 }
 
@@ -2384,6 +2401,7 @@ async fn pipeline_response(
             cache_control: CacheControl::default(),
             meta,
         },
+        &plan.chain,
     )
 }
 
@@ -2537,6 +2555,7 @@ async fn fusion_response(
             cache_control: CacheControl::default(),
             meta,
         },
+        &plan.chain,
     )
 }
 
@@ -3963,7 +3982,12 @@ fn order(
     // loop that spends it.
     let skip = |c: &Candidate| {
         let provider = c.provider.as_str();
-        state.resilience.is_cooling_for(provider, &c.model)
+        // A model lock inside its half-open probe window passes the filter on
+        // the read-only twin — the attempt loop's `spend_model_probe` is what
+        // actually charges the probe, and it re-verifies admissibility
+        // atomically at dispatch.
+        (state.resilience.is_cooling_for(provider, &c.model)
+            && !state.resilience.model_lock_probe_open(provider, &c.model))
             || state.resilience.breaker_state(provider) != BreakerState::Closed
     };
 
@@ -4410,6 +4434,7 @@ fn decorate(
     dialect: Dialect,
     strategy: Strategy,
     stages: Stages,
+    chain: &[ChainTarget],
 ) -> Response {
     let decision = format!(
         "strategy={strategy};outcome={};provider={};model={};last_model={};attempts={}",
@@ -4591,6 +4616,46 @@ fn decorate(
             if !quota {
                 builder = builder.header(header::RETRY_AFTER, secs.to_string());
             }
+            // Per-target cooldown rows: `Retry-After` advertises the soonest
+            // window, but an agent deciding *which* leg to wait on — or
+            // whether to fail over client-side — needs each chain member's own
+            // remaining time. The data is the same read `/v1/status` serves;
+            // here it rides the response that provoked the question. Quota
+            // arms stay bare: a spent allowance has no retry interval to
+            // report per target.
+            let cooldowns: Vec<serde_json::Value> = if quota {
+                Vec::new()
+            } else {
+                chain
+                    .iter()
+                    .filter_map(|t| {
+                        let remaining = resilience
+                            .model_cooling(t.provider.as_str(), t.model.as_ref())
+                            .or_else(|| resilience.cooling(t.provider.as_str()))
+                            .or_else(|| resilience.breaker_remaining(t.provider.as_str()))?;
+                        Some(serde_json::json!({
+                            "target": format!("{}/{}", t.provider.as_str(), t.model.as_ref()),
+                            "retry_after_secs": remaining.as_secs().max(1),
+                        }))
+                    })
+                    .collect()
+            };
+            let spec = if quota {
+                ErrorSpec::of(
+                    status,
+                    "insufficient_quota",
+                    "every provider in the chain has exhausted its quota; \
+                         no retry within the advertised window can help",
+                )
+                .because("chain_quota_exhausted")
+            } else {
+                ErrorSpec::of(
+                    status,
+                    "rate_limited",
+                    "every provider in the chain is throttled",
+                )
+                .because("chain_throttled")
+            };
             builder
                 .header("ratelimit-reset", secs.to_string())
                 .extension(FailNote(if quota {
@@ -4599,22 +4664,11 @@ fn decorate(
                     "every provider in the chain is throttled".to_owned()
                 }))
                 .status(status)
-                .body(json_body(if quota {
-                    ErrorSpec::of(
-                        status,
-                        "insufficient_quota",
-                        "every provider in the chain has exhausted its quota; \
-                             no retry within the advertised window can help",
-                    )
-                    .because("chain_quota_exhausted")
+                .body(if cooldowns.is_empty() {
+                    json_body(spec)
                 } else {
-                    ErrorSpec::of(
-                        status,
-                        "rate_limited",
-                        "every provider in the chain is throttled",
-                    )
-                    .because("chain_throttled")
-                }))
+                    json_body_with(spec, cooldowns)
+                })
         }
         AttemptOutcome::Failover {
             status,
@@ -5050,6 +5104,35 @@ fn json_body(spec: ErrorSpec<'_>) -> Body {
     Body::from(serde_json::to_vec(&payload).unwrap_or_else(|_| {
         br#"{"error":{"code":"internal","message":"serialization failed"}}"#.to_vec()
     }))
+}
+
+/// [`json_body`] plus one structured field merged into `error`.
+///
+/// Reserved for the response that carries state the fixed envelope has no
+/// field for: `chain_throttled`'s per-target `cooldowns` rows, which let a
+/// client see *which* legs are cooling and for how much longer instead of
+/// only the aggregate `Retry-After`. Every other error stays on
+/// [`json_body`]; a second permanent constructor would be two wire shapes.
+fn json_body_with(spec: ErrorSpec<'_>, cooldowns: Vec<serde_json::Value>) -> Body {
+    let mut value = serde_json::to_value(ErrorEnvelope {
+        error: ErrorBody {
+            kind: spec.kind,
+            code: spec.code,
+            reason: spec.reason,
+            message: spec.message,
+            path: spec.path,
+        },
+    })
+    .unwrap_or_else(|_| {
+        serde_json::json!({"error": {"code": "internal", "message": "serialization failed"}})
+    });
+    if let Some(err) = value.get_mut("error").and_then(serde_json::Value::as_object_mut) {
+        err.insert("cooldowns".to_owned(), serde_json::Value::Array(cooldowns));
+    }
+    Body::from(
+        serde_json::to_vec(&value)
+            .unwrap_or_else(|_| br#"{"error":{"code":"internal","message":"serialization failed"}}"#.to_vec()),
+    )
 }
 
 /// The kind (`error.type`) an [`ErrorSpec`] gets for a status.
@@ -6310,6 +6393,7 @@ mod tests {
                 cache_control: CacheControl::default(),
                 meta,
             },
+            &[],
         );
         resp.headers().clone()
     }
@@ -6417,6 +6501,7 @@ mod tests {
                 cache_control: CacheControl::default(),
                 meta: ar_tokens::ResponseMeta::default(),
             },
+            &[],
         );
         assert!(header_of(resp.headers(), DECISION_HEADER).contains("model=gpt-5.4"));
         let diagnostic: serde_json::Value =
@@ -6466,6 +6551,7 @@ mod tests {
                 cache_control: CacheControl::default(),
                 meta: ar_tokens::ResponseMeta::default(),
             },
+            &[],
         );
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let diagnostic: serde_json::Value =
@@ -6517,6 +6603,7 @@ mod tests {
                 cache_control: CacheControl::default(),
                 meta: ar_tokens::ResponseMeta::default(),
             },
+            &[],
         );
         let decision = header_of(resp.headers(), DECISION_HEADER);
         assert!(
@@ -6573,6 +6660,7 @@ mod tests {
             Dialect::OpenAi,
             Strategy::Priority,
             stages(),
+            &[],
         );
         assert_eq!(throttle.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(throttle.headers()["retry-after"], "30");
@@ -6590,6 +6678,7 @@ mod tests {
             Dialect::OpenAi,
             Strategy::Priority,
             stages(),
+            &[],
         );
         assert_eq!(exhausted.status(), StatusCode::PAYMENT_REQUIRED);
         assert!(
@@ -6616,6 +6705,82 @@ mod tests {
                 .headers()
                 .get(DECISION_HEADER)
                 .map(axum::http::HeaderValue::as_bytes)
+        );
+    }
+
+    /// `chain_throttled` names each cooled leg and its remaining window.
+    ///
+    /// `Retry-After` advertises only the soonest window; the per-target rows
+    /// are what let a client tell "wait 30s for leg A" from "leg B is out for
+    /// another hour" — the distinction the 2026-12-18 agent loops could not
+    /// make. Only legs with live cooldown state appear: a healthy sibling
+    /// reports nothing rather than a zero.
+    #[tokio::test]
+    async fn chain_throttled_names_each_cooled_leg_and_its_window() {
+        let resilience = Arc::new(ar_route::Resilience::new());
+        resilience.lock_model(
+            "kilocode",
+            "meta/muse-ember-1.1:free",
+            ar_route::LockReason::Throttled,
+            Duration::from_secs(120),
+        );
+        let chain = vec![
+            ar_route::ChainTarget::new(
+                ProviderId::new("kilocode"),
+                Strng::from("meta/muse-ember-1.1:free"),
+            ),
+            ar_route::ChainTarget::new(
+                ProviderId::new("nvidia"),
+                Strng::from("stepfun-ai/step-5-preview"),
+            ),
+        ];
+        let resp = decorate(
+            AttemptOutcome::Retry {
+                after: Duration::from_secs(30),
+                provider: ProviderId::new("kilocode"),
+                tried: 0,
+                diagnostic: None,
+                quota: false,
+            },
+            resilience,
+            false,
+            Dialect::OpenAi,
+            Strategy::Priority,
+            Stages {
+                failures: FailureSink::none(),
+                continuation: None,
+                compression: "default;engines=-".to_owned(),
+                cache_state: ar_cache::CacheState::Miss,
+                cache_key: None,
+                planned_target: None,
+                cache: None,
+                model: Strng::from("large-stack"),
+                cache_control: CacheControl::default(),
+                meta: ar_tokens::ResponseMeta::default(),
+            },
+            &chain,
+        );
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("error is JSON");
+        assert_eq!(json["error"]["reason"], "chain_throttled");
+        let rows = json["error"]["cooldowns"]
+            .as_array()
+            .expect("cooldowns is an array");
+        assert_eq!(
+            rows.len(),
+            1,
+            "only the locked leg reports a window: {rows:?}"
+        );
+        assert_eq!(rows[0]["target"], "kilocode/meta/muse-ember-1.1:free");
+        let secs = rows[0]["retry_after_secs"]
+            .as_u64()
+            .expect("retry_after_secs is a number");
+        assert!(
+            (100..=120).contains(&secs),
+            "the window is the lock's remainder, not a fresh guess: {secs}"
         );
     }
 
@@ -6738,6 +6903,8 @@ mod tests {
                 &serde_json::json!({ "prompt_tokens": 1_000_000 }),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         let mut report = ledger.report(1).expect("report");
@@ -6773,6 +6940,8 @@ mod tests {
                 &serde_json::json!({ "prompt_tokens": 1_000_000, "completion_tokens": 1_000_000 }),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record")
     }
@@ -8561,6 +8730,7 @@ mod tests {
             combo: "combo-under-test".to_owned(),
             attempts: 2,
             dispatched: Instant::now(),
+            first_byte: None,
         };
         // Drain to the terminal poll, which is when `record` runs.
         block_on_stream(&mut tee);
@@ -9480,6 +9650,8 @@ mod tests {
                 usage: ar_tokens::NormalizedUsage::new(tokens, 0),
                 cost: ar_tokens::Cost::UNPRICED,
                 created_at: 1_700_000_000,
+                duration_ms: 0,
+                ttft_ms: 0,
             })
             .expect("seed the spend");
     }
@@ -9512,6 +9684,8 @@ mod tests {
                 usage: ar_tokens::NormalizedUsage::new(100, 0),
                 cost: ar_tokens::Cost::UNPRICED,
                 created_at: 1_700_000_000,
+                duration_ms: 0,
+                ttft_ms: 0,
             })
             .expect("seed the spend");
         let router = crate::app::app(
@@ -9571,6 +9745,8 @@ mod tests {
                 usage: ar_tokens::NormalizedUsage::new(100, 0),
                 cost: ar_tokens::Cost::UNPRICED,
                 created_at: 1_700_000_000,
+                duration_ms: 0,
+                ttft_ms: 0,
             })
             .expect("seed the spend");
         let router = crate::app::app(
@@ -9774,6 +9950,8 @@ mod tests {
                     usage: ar_tokens::NormalizedUsage::new(100, 0),
                     cost: ar_tokens::Cost::UNPRICED,
                     created_at: 1_700_000_000,
+                    duration_ms: 0,
+                    ttft_ms: 0,
                 })
                 .expect("seed the spend");
         }
@@ -9853,6 +10031,8 @@ mod tests {
                 usage: ar_tokens::NormalizedUsage::new(100, 0),
                 cost: ar_tokens::Cost::UNPRICED,
                 created_at: epoch_now() - 2 * 86_400,
+                duration_ms: 0,
+                ttft_ms: 0,
             })
             .expect("seed the spend");
         let router = crate::app::app(state);
@@ -9893,6 +10073,8 @@ mod tests {
                 usage: ar_tokens::NormalizedUsage::new(100, 0),
                 cost: ar_tokens::Cost::UNPRICED,
                 created_at: epoch_now() - 60,
+                duration_ms: 0,
+                ttft_ms: 0,
             })
             .expect("seed the spend");
         let router = crate::app::app(state);

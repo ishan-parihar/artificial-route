@@ -1363,7 +1363,16 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         // the combo the client asked for: the same provider serves several
         // models, and cooling the combo id would cool a model nothing ever
         // asked for while the dead one stays in the pool.
-        if resilience.is_cooling_for(provider.as_str(), model) {
+        // Half-open probe: a model lock inside its probe window admits one
+        // dispatch. `spend_model_probe` is the atomic check-and-charge — the
+        // routing filter's `model_lock_probe_open` is its read-only twin, so
+        // a target the filter passed can still lose the probe to a concurrent
+        // caller, in which case it skips exactly as before. A probe that
+        // fails re-locks through the ordinary path and escalates; one that
+        // succeeds clears the lock early (`clear_model_lock` below).
+        let cooling = resilience.is_cooling_for(provider.as_str(), model);
+        let probe = cooling && resilience.spend_model_probe(provider.as_str(), model);
+        if cooling && !probe {
             tracing::debug!(provider = %provider, model, "skipping cooling target");
             if let Some(remaining) = resilience
                 .model_cooling(provider.as_str(), model)
@@ -1689,6 +1698,13 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                             // across minutes and eventually lock while still
                             // healthy.
                             resilience.clear_multi_strikes(provider.as_str(), model);
+                            // A successful half-open probe is proof the model
+                            // recovered: clear the lock now rather than making
+                            // every later request spend another probe slot
+                            // until `until` arrives.
+                            if probe {
+                                resilience.clear_model_lock(provider.as_str(), model);
+                            }
                             // A non-stream body is whole here, so the breaker is credited
                             // now. A stream's verdict waits for its body to end (R5):
                             // `settle_stream` takes it in the server, where the body is read.

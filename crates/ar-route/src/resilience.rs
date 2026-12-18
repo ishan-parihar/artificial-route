@@ -67,6 +67,23 @@ pub const QUOTA_COOLDOWN_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// `maxBackoffMultiplier` default.
 pub const BREAKER_BACKOFF_STEPS: u32 = 4;
 
+/// How close to a model lock's expiry a half-open probe may be admitted,
+/// capped. The lead is `min(applied / 2, this)` — a 300s lock probes during
+/// its last 120s (up to 40% recovery-time savings when upstream heals early),
+/// while a 20s lock probes during its last 10s. Proportional rather than
+/// fixed so short locks are not probed before they have mostly run.
+const MODEL_LOCK_PROBE_LEAD: Duration = Duration::from_secs(120);
+
+/// Minimum spacing between half-open probes admitted on one model lock.
+///
+/// The probe budget is one per interval, mirroring the breaker's single-probe
+/// budget: a burst of concurrent callers must not all re-test a still-dead
+/// model at once. An interval rather than "once per lock" because a probe
+/// that fails re-locks the model — the *next* lock gets its own window — and
+/// a probe abandoned mid-flight (client disconnect) must not silence the
+/// lock for the rest of its window.
+const MODEL_LOCK_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// One key's error state.
 #[derive(Clone, Copy, Debug)]
 struct Cooldown {
@@ -88,6 +105,11 @@ struct ModelLock {
     /// The cooldown that failure applied, so the escalation window can be
     /// measured past it.
     applied: Duration,
+    /// When the last half-open probe was admitted, if one was. Mirrors the
+    /// breaker's `probe_spent_at`: the probe budget is one per
+    /// [`MODEL_LOCK_PROBE_INTERVAL`], and a probe with no verdict does not
+    /// permanently close the window — the next interval re-arms it.
+    probe_at: Option<Instant>,
 }
 
 impl ModelLock {
@@ -113,6 +135,28 @@ impl ModelLock {
     /// escalating. Only these are swept.
     fn spent(&self, now: Instant, window: Duration) -> bool {
         !self.cooling(now) && !self.escalates(now, window)
+    }
+
+    /// Whether this lock is inside its half-open probe window *and* the
+    /// probe budget is unspent.
+    ///
+    /// The window is the last `min(applied / 2, MODEL_LOCK_PROBE_LEAD)` of
+    /// the lock: early enough to matter on the 300s locks a throttle earns,
+    /// late enough that a lock which is still genuinely running is not
+    /// re-tested. The budget is one probe per `MODEL_LOCK_PROBE_INTERVAL`,
+    /// so a burst of concurrent callers cannot all spend it — the first
+    /// through the gate wins and the rest skip exactly as before.
+    fn probe_admissible(&self, now: Instant, lead: Duration, interval: Duration) -> bool {
+        if !self.cooling(now) {
+            return false;
+        }
+        let remaining = self.until.saturating_duration_since(now);
+        let lead = (self.applied / 2).min(lead);
+        if remaining > lead {
+            return false;
+        }
+        self.probe_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= interval)
     }
 }
 
@@ -255,6 +299,12 @@ pub struct Resilience {
     /// Test-only override of [`LOCKOUT_ESCALATION_WINDOW`], same reason. The
     /// lockout *base* needs no knob: it arrives per call.
     lock_window: Duration,
+    /// Half-open probe lead for model locks — `min(applied / 2, this)`.
+    /// A field rather than a bare constant so tests can shrink it; production
+    /// always carries [`MODEL_LOCK_PROBE_LEAD`].
+    probe_lead: Duration,
+    /// Minimum spacing between probes on one model lock.
+    probe_interval: Duration,
     /// Providers holding more than one credential, marked once at boot. The
     /// cooldowns this table charges are endpoint- and model-scoped; a
     /// one-credential fault on a marked provider belongs to the executor's
@@ -325,6 +375,8 @@ impl Resilience {
             breakers: Mutex::new(HashMap::new()),
             reset_override: None,
             lock_window: LOCKOUT_ESCALATION_WINDOW,
+            probe_lead: MODEL_LOCK_PROBE_LEAD,
+            probe_interval: MODEL_LOCK_PROBE_INTERVAL,
             multi: Mutex::new(HashSet::new()),
             strikes: Mutex::new(HashMap::new()),
             key_counts: Mutex::new(HashMap::new()),
@@ -630,6 +682,7 @@ impl Resilience {
                 failures,
                 last_failure: now,
                 applied: cooldown,
+                probe_at: None,
             },
         );
         cooldown
@@ -706,6 +759,7 @@ impl Resilience {
                 failures,
                 last_failure: now,
                 applied,
+                probe_at: None,
             },
         );
         applied
@@ -800,6 +854,110 @@ impl Resilience {
         self.pool_members(provider).iter().any(|member| {
             member.as_ref() != provider && self.model_cooling(member, model).is_some()
         })
+    }
+
+    /// Shared half-open admissibility for `provider:model`, evaluated under
+    /// one `scopes` lock so the check-and-spend is atomic.
+    ///
+    /// Returns the lock's key when a probe may be admitted: the model's own
+    /// lock must be cooling inside its probe window with budget unspent, the
+    /// provider key must not be cooling, the model must not be retired, and
+    /// no pool member may hold a *non-probeable* lock on the same model —
+    /// a member still inside its window means the shared allowance is
+    /// genuinely spoken for and this alias's probe would only re-confirm it.
+    fn probe_lock(
+        &self,
+        scopes: &Scopes,
+        provider: &str,
+        model: &str,
+        members: &[Strng],
+        now: Instant,
+    ) -> Option<Strng> {
+        let key = model_key(provider, model);
+        let lock = scopes.locks.get(&key)?;
+        if !lock.probe_admissible(now, self.probe_lead, self.probe_interval) {
+            return None;
+        }
+        let member_blocked = members
+            .iter()
+            .filter(|m| m.as_ref() != provider)
+            .any(|m| {
+                let Some(l) = scopes.locks.get(&model_key(m.as_ref(), model)) else {
+                    return false;
+                };
+                l.cooling(now)
+                    && !l.probe_admissible(now, self.probe_lead, self.probe_interval)
+            });
+        (!member_blocked && !scopes.retired_models.contains(&key)).then_some(key)
+    }
+
+    /// Whether `provider:model`'s lock is inside its half-open probe window.
+    ///
+    /// The read-only twin of [`Resilience::spend_model_probe`], for the same
+    /// reason [`Resilience::breaker_state`] exists beside `is_usable`: the
+    /// routing filter runs once per candidate on every request and must not
+    /// spend the probe budget — the attempt loop's dispatch gate is the one
+    /// that charges it.
+    #[must_use]
+    pub fn model_lock_probe_open(&self, provider: &str, model: &str) -> bool {
+        if self.is_cooling(provider) || self.is_retired_model(provider, model) {
+            return false;
+        }
+        let members = self.pool_members(provider);
+        let Ok(mut scopes) = self.scopes.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        scopes.locks.retain(|_, l| !l.spent(now, self.lock_window));
+        self.probe_lock(&scopes, provider, model, &members, now)
+            .is_some()
+    }
+
+    /// Admits one half-open probe for `provider:model`, atomically.
+    ///
+    /// Returns `true` when the caller may dispatch despite
+    /// [`Resilience::is_cooling_for`] answering `true`: the model's lock is
+    /// inside its probe window, the budget is unspent, and no other
+    /// `is_cooling_for` arm (cooling key, retired model, blocked pool member)
+    /// independently forbids the dispatch. The probe is charged here —
+    /// `probe_at` is stamped before the caller dispatches — so a burst of
+    /// concurrent requests admits exactly one.
+    ///
+    /// A probe that succeeds should be followed by
+    /// [`Resilience::clear_model_lock`]; a probe that fails re-locks through
+    /// the ordinary `lock_model` path and escalates like any other failure.
+    #[must_use]
+    pub fn spend_model_probe(&self, provider: &str, model: &str) -> bool {
+        if self.is_cooling(provider) || self.is_retired_model(provider, model) {
+            return false;
+        }
+        let members = self.pool_members(provider);
+        let Ok(mut scopes) = self.scopes.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        scopes.locks.retain(|_, l| !l.spent(now, self.lock_window));
+        let Some(key) = self.probe_lock(&scopes, provider, model, &members, now) else {
+            return false;
+        };
+        if let Some(lock) = scopes.locks.get_mut(&key) {
+            lock.probe_at = Some(now);
+        }
+        true
+    }
+
+    /// Clears `provider:model`'s lockout outright.
+    ///
+    /// Called when a half-open probe succeeds: the model answered, so the
+    /// lockout's reason is gone and waiting out the remainder of the window
+    /// would only delay recovery the probe just proved. The failure streak
+    /// goes with the entry — a recovered model's next failure starts the
+    /// escalation curve over, which is the same accounting a provider
+    /// breaker's close performs.
+    pub fn clear_model_lock(&self, provider: &str, model: &str) {
+        if let Ok(mut scopes) = self.scopes.lock() {
+            scopes.locks.remove(&model_key(provider, model));
+        }
     }
 
     /// Retires `provider:model` outright.
@@ -1090,6 +1248,15 @@ impl Resilience {
     #[cfg(test)]
     fn with_test_breaker_reset(mut self, reset: Duration) -> Self {
         self.reset_override = Some(reset);
+        self
+    }
+
+    /// Test-only: shrink the half-open probe window and interval so probe
+    /// admission is observable without a two-minute sleep.
+    #[cfg(test)]
+    fn with_test_probe_timing(mut self, lead: Duration, interval: Duration) -> Self {
+        self.probe_lead = lead;
+        self.probe_interval = interval;
         self
     }
 
@@ -1617,6 +1784,64 @@ mod tests {
             );
         }
         assert_eq!(last, QUOTA_COOLDOWN_CAP);
+    }
+
+    #[test]
+    fn a_model_lock_admits_one_half_open_probe_inside_its_window() {
+        // A 2s lock with probe lead 800ms probes during its last ~800ms
+        // (`min(applied / 2, lead)` = `min(1s, 800ms)`).
+        let r = Resilience::new()
+            .with_test_probe_timing(Duration::from_millis(800), Duration::from_millis(80));
+        r.lock_model("p", "m", LockReason::Throttled, Duration::from_secs(2));
+        assert!(r.is_cooling_for("p", "m"));
+        assert!(
+            !r.model_lock_probe_open("p", "m"),
+            "the lock just started; the probe window has not opened"
+        );
+        std::thread::sleep(Duration::from_millis(1400));
+        assert!(
+            r.model_lock_probe_open("p", "m"),
+            "inside the window the read-only view reports the probe open"
+        );
+        assert!(r.spend_model_probe("p", "m"), "the first probe is admitted");
+        assert!(
+            !r.spend_model_probe("p", "m"),
+            "the probe budget is one per interval, not one per request"
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            r.spend_model_probe("p", "m"),
+            "the interval re-arms the probe while the lock still runs"
+        );
+        r.clear_model_lock("p", "m");
+        assert!(
+            !r.is_cooling_for("p", "m"),
+            "a successful probe clears the lock rather than waiting out `until`"
+        );
+    }
+
+    #[test]
+    fn a_half_open_probe_respects_the_other_cooling_arms() {
+        // A cooling provider key and a retired model both independently forbid
+        // dispatch; neither may be probed around.
+        let r = Resilience::new()
+            .with_test_probe_timing(Duration::from_millis(800), Duration::from_millis(80));
+        r.lock_model("p", "m", LockReason::Throttled, Duration::from_secs(2));
+        r.record_failure("p", Some(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(1400));
+        assert!(
+            !r.spend_model_probe("p", "m"),
+            "a cooling key is not probeable through the model lock"
+        );
+
+        let r2 = Resilience::new()
+            .with_test_probe_timing(Duration::from_millis(800), Duration::from_millis(80));
+        r2.lock_model("p", "dead", LockReason::Terminal, Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !r2.spend_model_probe("p", "dead"),
+            "a retired model is never probed — nothing recovers it but a restart"
+        );
     }
 
     #[test]

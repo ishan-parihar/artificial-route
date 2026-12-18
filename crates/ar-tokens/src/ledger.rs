@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS usage (
     cost_micros       INTEGER NOT NULL,
     priced            INTEGER NOT NULL,
     created_at        INTEGER NOT NULL,
-    combo             TEXT    NOT NULL DEFAULT ''
+    combo             TEXT    NOT NULL DEFAULT '',
+    duration_ms       INTEGER NOT NULL DEFAULT 0,
+    ttft_ms           INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS usage_by_key ON usage (key_id, id);
 CREATE TRIGGER IF NOT EXISTS usage_no_update BEFORE UPDATE ON usage
@@ -121,6 +123,16 @@ const MIGRATE_FAILURE_CLASSIFIER_RULE: &str =
 /// value they always had, before the column existed.
 const MIGRATE_USAGE_COMBO: &str = "ALTER TABLE usage ADD COLUMN combo TEXT NOT NULL DEFAULT '';";
 
+/// `usage.duration_ms` / `usage.ttft_ms`, added for the capacity-trend
+/// questions the token columns cannot answer: how long a served request took
+/// end to end, and how long until its first streamed byte. Both are 0 when
+/// unmeasured — a buffered reply has no separate first-byte moment, and a row
+/// written before the columns existed never had either figure.
+const MIGRATE_USAGE_DURATION_MS: &str =
+    "ALTER TABLE usage ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;";
+const MIGRATE_USAGE_TTFT_MS: &str =
+    "ALTER TABLE usage ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0;";
+
 /// The covering index a per-target budget reads through.
 ///
 /// `usage_by_key` is `(key_id, id)`, so the key-wide `SUM` has to visit every
@@ -138,8 +150,8 @@ const INDEX_USAGE_BY_TARGET: &str = "CREATE INDEX IF NOT EXISTS usage_by_target 
 const INSERT_USAGE: &str = "
 INSERT INTO usage
     (key_id, provider, model, prompt_tokens, completion_tokens, total_tokens,
-     cost_micros, priced, created_at, combo)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+     cost_micros, priced, created_at, combo, duration_ms, ttft_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
 ";
 
 const UPSERT_CAP: &str = "
@@ -176,6 +188,11 @@ pub struct Entry<'a> {
     pub cost: Cost,
     /// Unix seconds.
     pub created_at: i64,
+    /// Wall-clock milliseconds the request took end to end. 0 when unmeasured.
+    pub duration_ms: u64,
+    /// Milliseconds until the first streamed byte. 0 when unmeasured — a
+    /// buffered reply has no separate first-byte moment to report.
+    pub ttft_ms: u64,
 }
 
 /// Who a request was, and what it was asked for.
@@ -680,6 +697,12 @@ impl Ledger {
         if !has_column(&conn, "usage", "combo")? {
             conn.execute_batch(MIGRATE_USAGE_COMBO)?;
         }
+        if !has_column(&conn, "usage", "duration_ms")? {
+            conn.execute_batch(MIGRATE_USAGE_DURATION_MS)?;
+        }
+        if !has_column(&conn, "usage", "ttft_ms")? {
+            conn.execute_batch(MIGRATE_USAGE_TTFT_MS)?;
+        }
         if !has_column(&conn, "key_caps", "refuse_unpriced")? {
             conn.execute_batch(MIGRATE_REFUSE_UNPRICED)?;
         }
@@ -726,6 +749,8 @@ impl Ledger {
         upstream_usage: &serde_json::Value,
         created_at: i64,
         prices: &PricingTable,
+        duration_ms: u64,
+        ttft_ms: u64,
     ) -> Result<ResponseMeta, TokenError> {
         let meta = ResponseMeta::from_upstream(prices, who.provider, who.model, upstream_usage);
         self.record(&Entry {
@@ -736,6 +761,8 @@ impl Ledger {
             usage: meta.usage(),
             cost: meta.cost(),
             created_at,
+            duration_ms,
+            ttft_ms,
         })?;
         Ok(meta)
     }
@@ -763,6 +790,8 @@ impl Ledger {
                     i64::from(entry.cost.priced),
                     entry.created_at,
                     entry.combo,
+                    to_i64(entry.duration_ms),
+                    to_i64(entry.ttft_ms),
                 ])?;
             }
         }
@@ -1271,6 +1300,8 @@ mod tests {
                 priced: true,
             },
             created_at: 1_700_000_000,
+            duration_ms: 0,
+            ttft_ms: 0,
         }
     }
 
@@ -1810,6 +1841,40 @@ mod tests {
     }
 
     #[test]
+    fn migrates_a_usage_table_written_before_the_timing_columns_existed() {
+        // Same contract as the cap-table migration: a ledger file from before
+        // `duration_ms`/`ttft_ms` keeps its rows, gains the columns at 0, and
+        // every later `INSERT` naming them succeeds.
+        let path = std::env::temp_dir().join("ar-tokens-migrate-timing.sqlite");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE usage (id INTEGER PRIMARY KEY AUTOINCREMENT, key_id TEXT NOT NULL,
+                 provider TEXT NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL,
+                 completion_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
+                 cost_micros INTEGER NOT NULL, priced INTEGER NOT NULL, created_at INTEGER NOT NULL);",
+            )
+            .expect("seed");
+        }
+        let ledger = Ledger::open(&path).expect("reopen");
+        let mut timed = entry("k1", "p", "m", 10);
+        timed.duration_ms = 1_234;
+        timed.ttft_ms = 56;
+        ledger.record(&timed).expect("record");
+        let conn = Connection::open(&path).expect("raw reopen");
+        let (duration, ttft): (i64, i64) = conn
+            .query_row(
+                "SELECT duration_ms, ttft_ms FROM usage WHERE key_id = 'k1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!((duration, ttft), (1_234, 56));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn the_breakdown_splits_a_keys_spend_across_its_targets() {
         // The property the per-target arm rests on: the sum over the targets
         // equals the key's whole spend, and each target carries its own share.
@@ -1924,6 +1989,8 @@ mod tests {
                 &upstream_usage(),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         assert_eq!(ledger.spend("k1").expect("spend").tokens, 2_000_000);
@@ -1946,6 +2013,8 @@ mod tests {
                 &upstream_usage(),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         let analytics = ledger.analytics_range(30, 10).expect("analytics");
@@ -1971,6 +2040,8 @@ mod tests {
                     &upstream_usage(),
                     1_700_000_000,
                     &priced_table(),
+                    0,
+                    0,
                 )
                 .expect("record");
         }
@@ -2005,6 +2076,8 @@ mod tests {
                 &upstream_usage(),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         let analytics = ledger.analytics_range(30, 10).expect("analytics");
@@ -2029,6 +2102,8 @@ mod tests {
                 &usage,
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         assert_eq!(meta.tokens_in(), 15);
@@ -2051,6 +2126,8 @@ mod tests {
                 &upstream_usage(),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         assert_eq!(
@@ -2075,6 +2152,8 @@ mod tests {
                 &json!({}),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         assert_eq!(meta.usage(), NormalizedUsage::new(0, 0));
@@ -2095,6 +2174,8 @@ mod tests {
                 &upstream_usage(),
                 1_700_000_000,
                 &flat_rate_table(),
+                0,
+                0,
             )
             .expect("record");
         assert_eq!(
@@ -2120,6 +2201,8 @@ mod tests {
                 &upstream_usage(),
                 1_700_000_000,
                 &priced_table(),
+                0,
+                0,
             )
             .expect("record");
         assert_eq!(meta.cost(), Cost::UNPRICED);
@@ -2140,6 +2223,8 @@ mod tests {
                     &upstream_usage(),
                     1_700_000_000,
                     &priced_table(),
+                    0,
+                    0,
                 )
                 .expect("record");
         }
