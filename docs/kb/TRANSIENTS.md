@@ -23,3 +23,5 @@ drifts from it is a row that lies.
 | `docs/plans/2026-10-30-upstream-rejections-and-502-cloudflare-html.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/plans/2026-11-06-codex-namespace-tools.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/plans/2026-11-08-unified-router-ops-cli.md` | open | — | — | 2026-12-04T21:44 |
+| `docs/plans/2026-12-07-fallback-resilience-gaps.md` | open | — | — | 2026-12-18T02:58 |
+| `docs/plans/2026-12-07-stream-error-passthrough.md` | open | — | — | 2026-12-18T02:58 |

@@ -135,3 +135,31 @@ change settled in, and rises with thinking-heavy usage.
   protocol level: SSE has no in-band heartbeat, and inventing a keepalive for
   the *upstream* leg would need provider cooperation. The keepalive the relay
   sends to the *client* (docs/22) already covers the client-side symptom.
+
+## The total-duration ceiling (2026-12-18, v0.1.43)
+
+The idle ceiling bounds the *gap* between chunks; nothing bounded the *sum*.
+On 2026-12-18 `nvidia/thinkingmachines/inkling-2-small` streamed ~420 s and
+~1 MB of deltas on a hard prompt without ever sending `[DONE]` — every chunk
+arrived inside the idle window, so no clock fired and the agent hung until a
+client-side timeout killed it. That is the same non-termination pathology
+behind the identical-tool-call loop the executive seat ran that morning.
+
+**AR_STREAM_MAX_DURATION_SECS** (new, `ar-exec`): one global number, seconds,
+read once at `ArExec` construction alongside the idle ceiling and threaded
+through `ChatStream` into `into_bytes`/`into_sse`. Each poll now waits at
+most `min(idle_body_timeout, time_left)`; when the total deadline lands the
+stream yields `ExecError::Transport("upstream body exceeded {n}s total")`
+distinct from the idle arm's `"upstream body idle for {n}s"`, so logs and
+clients can tell a dribbling model from a dead socket. Unset, zero, or
+non-numeric → disabled with a stderr warning (same policy as
+`IDLE_BODY_TIMEOUT_VAR`).
+
+Live value on both hosts: `AR_STREAM_MAX_DURATION_SECS=600` in
+`~/.config/ar/ar.env`, paired with the existing `AR_STREAM_TIMEOUT_SECS`
+per-combo deadlines (large-stack/fast-quality/kimi = 600) — the total cap
+sits at the widest lane deadline so it only fires on genuine runaway
+generation, never on a legitimate long stream. A cut stream on a
+`continue_on_cut` provider (nvidia is configured) can be resumed on the
+chain's next target via trailing-assistant prefill rather than delivering a
+truncated reply.
