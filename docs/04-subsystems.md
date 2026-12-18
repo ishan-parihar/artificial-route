@@ -1,5 +1,5 @@
 ---
-verified: "2629c02"
+verified: "2d86a06"
 covers: "crates/**"
 ---
 
@@ -174,6 +174,12 @@ neither clients nor upstream proxies retry it. 503 is safe through the
 Cloudflare edge — only origin 502/504 get their bodies replaced.
 Accept: a combo with `targets: [a, b]` and `pool: [c..g]` tries `a`, `b`, then
 `c` when both refuse; `pick` over a pool-only-cheaper bench still returns `a`.
+A bench entry already present in the chain is skipped — deduplicated on the
+`(provider, model)` pair, the unit dispatch, cooldowns and lockouts are keyed
+on. Deduplicating on provider alone silently deleted every bench on
+single-provider configs (ROUTE-20: a locked nvidia head produced
+`chain_throttled` with `attempts=0` while a healthy same-provider bench sat
+unused).
 
 A provider's dispatch address is the wire's own path rule — `/chat/completions`
 for every dialect but Gemini's member-method — *unless* it declares `endpoint:`
