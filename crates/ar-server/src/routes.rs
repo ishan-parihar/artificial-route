@@ -3865,8 +3865,13 @@ fn judge(state: &AppState, combo: &RouteCombo) -> Option<ProviderId> {
 /// difference between the 2 targets and the 7 candidates the live `free-stack`
 /// combo declares.
 ///
-/// A pool provider already in the chain is skipped: the loop must not spend two
-/// of its three attempt slots on one endpoint.
+/// A pool entry already in the chain is skipped — deduplicated on the
+/// `(provider, model)` pair, which is the unit dispatch, cooldowns and
+/// lockouts are all keyed on. Deduplicating on the provider alone was a
+/// silent floor-deleter on single-provider configs: with every target on
+/// `nvidia`, a `pool:` bench naming a second nvidia model never entered the
+/// chain, so a locked head produced `chain_throttled` with `attempts=0`
+/// while the bench model was healthy (observed live 2026-12-18).
 fn chain(
     state: &AppState,
     combo: &RouteCombo,
@@ -3881,7 +3886,9 @@ fn chain(
         model,
     );
     for target in state.config.pool(combo) {
-        if !chain.iter().any(|t| t.provider == target.provider) {
+        if !chain.iter().any(|t| {
+            t.provider == target.provider && &*t.model == target.model.as_str()
+        }) {
             chain.push(ChainTarget::new(
                 target.provider.clone(),
                 Strng::from(target.model.as_str()),

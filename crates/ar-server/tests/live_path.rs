@@ -542,6 +542,101 @@ async fn sends_each_pool_targets_own_model_when_it_differs_from_the_providers_de
     );
 }
 
+/// A mock upstream that refuses the first call and echoes every later one,
+/// recording each request's `model` field.
+async fn refuse_once_then_ok() -> (String, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
+    let counter = Arc::clone(&seen);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        route_post(move |body: Body| {
+            let counter = Arc::clone(&counter);
+            async move {
+                let n = counter.calls.fetch_add(1, Ordering::Relaxed);
+                let bytes = axum::body::to_bytes(body, 256 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let got: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                counter
+                    .bodies
+                    .lock()
+                    .expect("body recorder lock")
+                    .push(got.clone());
+                if n == 0 {
+                    return Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"error":{"message":"refused"}}"#))
+                        .unwrap_or_else(|_| Response::new(Body::empty()));
+                }
+                let echo = serde_json::json!({
+                    "model": got["model"],
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "ok"},
+                    }],
+                })
+                .to_string();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(futures::stream::iter([
+                        Ok::<Bytes, std::io::Error>(Bytes::from(format!("data: {echo}\n\n"))),
+                        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                    ])))
+                    .unwrap_or_else(|_| Response::new(Body::empty()))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock upstream");
+    let addr: SocketAddr = listener.local_addr().expect("mock addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/v1"), seen)
+}
+
+#[tokio::test]
+async fn reaches_a_pool_entry_on_the_same_provider_when_its_model_differs() {
+    // The defect this pins: `chain()` deduplicated `pool:` entries on the
+    // *provider*, so on a single-provider combo a bench naming a second model
+    // on that provider never entered the chain — a locked head produced
+    // `chain_throttled` with `attempts=0` while the bench model was healthy
+    // (live, 2026-12-18: nvidia kimi locked, nvidia step-5 bench skipped).
+    // Cooldowns and lockouts are keyed on `(provider, model)`, so the dedup
+    // must be too.
+    let (up, up_seen) = refuse_once_then_ok().await;
+    let mut config = ServerConfig::single(
+        20128,
+        Strategy::Priority,
+        vec![ProviderConfig::new(ProviderId::new("a"), &up, "sk-a").with_model("default-a")],
+    );
+    config.combos = vec![RouteCombo::new(
+        "pooled",
+        Strategy::Priority,
+        vec![ComboTarget::new(ProviderId::new("a"), "head-model")],
+    )];
+    config.combos[0]
+        .pool
+        .push(ComboTarget::new(ProviderId::new("a"), "bench-model"));
+    let router = boot(config);
+
+    let body = r#"{"model":"pooled","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let (status, _, text) = call(&router, post("/v1/chat/completions", body, &[])).await;
+
+    assert_eq!(status, 200, "the same-provider bench never served: {text}");
+    assert_eq!(calls(&up_seen), 2, "the bench entry was not dispatched");
+    let bodies = up_seen.bodies.lock().expect("body recorder lock");
+    assert_eq!(bodies[0]["model"], "head-model");
+    assert_eq!(
+        bodies[1]["model"], "bench-model",
+        "the bench leg was asked for the wrong model"
+    );
+}
+
 #[tokio::test]
 async fn routes_a_model_to_its_own_combo() {
     // Two combos over two providers: `fast` must reach `a` and `careful` must
