@@ -1,5 +1,5 @@
 ---
-verified: "2d86a06"
+verified: "168a35d"
 covers: "crates/**"
 ---
 
@@ -180,6 +180,19 @@ on. Deduplicating on provider alone silently deleted every bench on
 single-provider configs (ROUTE-20: a locked nvidia head produced
 `chain_throttled` with `attempts=0` while a healthy same-provider bench sat
 unused).
+
+Recovery from a `provider:model` lock is half-open, not passive: inside the
+last `min(applied/2, 120s)` of the lock's window one probe per 60s is
+admissible (`spend_model_probe`, atomic at dispatch — the routing filter's
+`model_lock_probe_open` is its read-only twin and spends nothing). A probe
+that succeeds calls `clear_model_lock` so later requests stop paying probe
+slots; one that fails re-locks through the ordinary path and escalates.
+When the chain still gives up, the `chain_throttled` body embeds
+`cooldowns[]` — `{target, retry_after_secs}` per leg with live cooldown
+state — so the client sees which leg is cooling, not just that something is.
+The usage ledger carries `duration_ms`/`ttft_ms` beside the token columns
+(migration-guarded like `combo`): streams record real TTFT from the first
+chunk, buffered replies record duration only.
 
 A provider's dispatch address is the wire's own path rule — `/chat/completions`
 for every dialect but Gemini's member-method — *unless* it declares `endpoint:`
