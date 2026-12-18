@@ -1,5 +1,5 @@
 ---
-verified: "168a35d"
+verified: "e147d1f"
 covers: "crates/**"
 ---
 
@@ -190,6 +190,11 @@ slots; one that fails re-locks through the ordinary path and escalates.
 When the chain still gives up, the `chain_throttled` body embeds
 `cooldowns[]` — `{target, retry_after_secs}` per leg with live cooldown
 state — so the client sees which leg is cooling, not just that something is.
+Every terminal chain outcome also carries its failure class twice:
+`x-ar-error-class` as a header and `error.class` inside the standard
+OpenAI error envelope, so a client that only parses the body — every
+SDK's error path — branches on the same `throttled`/`quota_exhausted`/
+`upstream_error`/`aborted` vocabulary a header-aware caller reads.
 The usage ledger carries `duration_ms`/`ttft_ms` beside the token columns
 (migration-guarded like `combo`): streams record real TTFT from the first
 chunk, buffered replies record duration only.

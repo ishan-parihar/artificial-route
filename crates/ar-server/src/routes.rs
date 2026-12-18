@@ -4665,6 +4665,7 @@ fn decorate(
                          no retry within the advertised window can help",
                 )
                 .because("chain_quota_exhausted")
+                .classified("quota_exhausted")
             } else {
                 ErrorSpec::of(
                     status,
@@ -4672,6 +4673,7 @@ fn decorate(
                     "every provider in the chain is throttled",
                 )
                 .because("chain_throttled")
+                .classified("throttled")
             };
             builder
                 .header("ratelimit-reset", secs.to_string())
@@ -4749,18 +4751,19 @@ fn decorate(
                 .header(header::CONTENT_TYPE, "application/json")
                 .extension(FailNote(format!("{message} ({code})")))
                 .status(status)
-                .body(json_body(ErrorSpec::of(status, code, &message)))
+                .body(json_body(
+                    ErrorSpec::of(status, code, &message).classified("upstream_error"),
+                ))
         }
         AttemptOutcome::Abort(report) => builder
             .header(ERROR_CLASS_HEADER, "aborted")
             .header(header::CONTENT_TYPE, "application/json")
             .extension(FailNote(report.reason.to_string()))
             .status(report.status)
-            .body(json_body(ErrorSpec::of(
-                report.status,
-                "aborted",
-                &report.reason,
-            ))),
+            .body(json_body(
+                ErrorSpec::of(report.status, "aborted", &report.reason)
+                    .classified("aborted"),
+            )),
     };
 
     resp.unwrap_or_else(|_| {
@@ -5118,6 +5121,7 @@ fn json_body(spec: ErrorSpec<'_>) -> Body {
             reason: spec.reason,
             message: spec.message,
             path: spec.path,
+            class: spec.class,
         },
     };
     Body::from(serde_json::to_vec(&payload).unwrap_or_else(|_| {
@@ -5140,6 +5144,7 @@ fn json_body_with(spec: ErrorSpec<'_>, cooldowns: Vec<serde_json::Value>) -> Bod
             reason: spec.reason,
             message: spec.message,
             path: spec.path,
+            class: spec.class,
         },
     })
     .unwrap_or_else(|_| {
@@ -5199,6 +5204,11 @@ struct ErrorSpec<'a> {
     message: &'a str,
     /// The path the request asked for, present only on the unknown-route 404.
     path: Option<&'a str>,
+    /// The `x-ar-error-class` value, mirrored into the body so a client that
+    /// only parses the OpenAI error envelope still learns the terminal class.
+    /// `None` on errors that never reached chain dispatch — a rejected
+    /// request has no chain outcome to classify.
+    class: Option<&'a str>,
 }
 
 impl<'a> ErrorSpec<'a> {
@@ -5210,7 +5220,17 @@ impl<'a> ErrorSpec<'a> {
             reason: None,
             message,
             path: None,
+            class: None,
         }
+    }
+
+    /// Mirrors the `x-ar-error-class` header into `error.class`, for the
+    /// terminal chain outcomes [`decorate`] stamps. A client library that
+    /// reads only the body — every OpenAI SDK's error path — sees the same
+    /// class a header-aware caller does.
+    fn classified(mut self, class: &'a str) -> Self {
+        self.class = Some(class);
+        self
     }
 
     /// Adds a `reason`, which is the whole point of having one: a client
@@ -5248,6 +5268,9 @@ struct ErrorBody<'a> {
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<&'a str>,
+    /// The terminal chain class, mirrored from `x-ar-error-class`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    class: Option<&'a str>,
 }
 
 /// Builds a bare error response stamped with a null decision.
