@@ -226,9 +226,7 @@ fn stream_max_duration_from_env() -> Option<Duration> {
     match raw.trim().parse::<u64>() {
         Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
         _ => {
-            eprintln!(
-                "ar: {STREAM_MAX_DURATION_VAR} ignored — no total stream cap ({raw:?})"
-            );
+            eprintln!("ar: {STREAM_MAX_DURATION_VAR} ignored — no total stream cap ({raw:?})");
             None
         }
     }

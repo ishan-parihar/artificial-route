@@ -429,6 +429,11 @@ impl OAuthKind {
     fn alias(self) -> Option<&'static str> {
         match self {
             Self::GrokCli => Some("gc"),
+            // `clinepass` is the same gateway and the same account as `cline` —
+            // the `cline-pass/*` model family rides the one OAuth session, so
+            // it resolves to this kind rather than growing a second executor
+            // for an identical refresh endpoint (measured 2026-12-19).
+            Self::Cline => Some("clinepass"),
             _ => None,
         }
     }
@@ -503,17 +508,18 @@ impl OAuthKind {
     /// session that still has more than the lead left keeps the token it has —
     /// which is the whole point of the row being 5min rather than an hour.
     ///
-    /// [`Self::GeminiCli`] is the exception and gets
-    /// [`NON_ROTATING_REFRESH_LEAD_SECS`]: Google's refresh tokens are permanent,
-    /// so an early refresh buys no safety and only adds upstream chatter.
-    ///
-    /// A session may override this per connection with
+    /// [`Self::GeminiCli`] and [`Self::Cline`] are the exceptions and get
+    /// [`NON_ROTATING_REFRESH_LEAD_SECS`]: Google's refresh tokens are
+    /// permanent, and Cline's are too — measured 2026-12-19, the
+    /// `/api/v1/auth/refresh` answer carries the same `refreshToken` it was
+    /// sent, so an early refresh spends nothing a sibling could lose. A
+    /// session may override this per connection with
     /// [`Session::with_refresh_lead_secs`], which is how an operator tunes one
     /// account without changing what every other codex session does.
     #[must_use]
     pub fn refresh_lead_secs(self) -> u64 {
         match self {
-            Self::GeminiCli => NON_ROTATING_REFRESH_LEAD_SECS,
+            Self::GeminiCli | Self::Cline => NON_ROTATING_REFRESH_LEAD_SECS,
             _ => REFRESH_LEAD_SECS,
         }
     }
@@ -2019,14 +2025,29 @@ impl HttpRefresher {
         form: &[(&str, &str)],
         current: &OAuthToken,
     ) -> Result<OAuthToken, RefreshFault> {
-        let response = match self
-            .client
-            .post(url)
-            .form(form)
-            .timeout(self.timeout)
-            .send()
-            .await
-        {
+        let request = self.client.post(url).timeout(self.timeout);
+        let request = if kind == OAuthKind::Cline {
+            // Cline's token endpoint is a JSON API, not the RFC 6749 form the
+            // shared refresher speaks. Measured 2026-12-19 against
+            // `api.cline.bot/api/v1/auth/refresh`: the request is
+            // `{"refreshToken": "…", "grantType": "refresh_token"}` and the
+            // answer wraps its fields in `data` — parsed by
+            // [`parse_cline_token`]. `client_id`/`scope` have no place in this
+            // body's shape, so a session that declares them sends neither.
+            let Some(refresh) = current.refresh() else {
+                return Err(RefreshFault::Unrecoverable {
+                    status: 400,
+                    reason: "no_refresh_token",
+                });
+            };
+            request.json(&serde_json::json!({
+                "refreshToken": refresh.expose(),
+                "grantType": "refresh_token",
+            }))
+        } else {
+            request.form(form)
+        };
+        let response = match request.send().await {
             Ok(r) => r,
             // A transport failure is the definition of transient: no verdict
             // was produced, so nothing about the account was learned.
@@ -2039,6 +2060,10 @@ impl HttpRefresher {
         let body = String::from_utf8_lossy(&raw[..raw.len().min(REFRESH_BODY_SCAN)]).into_owned();
         if !success {
             return Err(classify_refresh(kind, status, &body));
+        }
+
+        if kind == OAuthKind::Cline {
+            return parse_cline_token(&body, current);
         }
 
         let parsed: serde_json::Value = serde_json::from_str(&body)
@@ -2120,6 +2145,100 @@ fn expiry_at(parsed: &serde_json::Value, now: u64) -> u64 {
             || now.saturating_add(EXPIRES_IN_FALLBACK_SECS),
             |secs| now.saturating_add(secs),
         )
+}
+
+/// The §5.1 parse for Cline's token endpoint — a JSON API, not the RFC 6749
+/// form the shared refresher speaks.
+///
+/// Measured 2026-12-19 against `api.cline.bot/api/v1/auth/refresh`: the request
+/// is `{"refreshToken": "…", "grantType": "refresh_token"}` and the answer wraps
+/// its fields in `data` — `{"success": true, "data": {"accessToken": "<jwt>",
+/// "tokenType": "Bearer", "expiresAt": "2026-12-19T17:02:14Z", "refreshToken":
+/// "…", "userInfo": {…}}}`. Two translations the shared parse cannot do:
+///
+/// * the access token goes on the wire as `Bearer workos:<jwt>` — the
+///   `workos:` prefix is part of the credential, not decoration (a bare JWT is
+///   refused with "Unauthorized"), so it is applied here, once, and every
+///   downstream consumer — dispatch bearer, rotation persist, token-hash dedup —
+///   sees the same wire-ready string.
+/// * `expiresAt` is ISO-8601 inside `data`, not `expires_in` seconds, so
+///   [`expiry_at`] cannot read it.
+fn parse_cline_token(body: &str, current: &OAuthToken) -> Result<OAuthToken, RefreshFault> {
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| RefreshFault::Transient("unreadable-refresh-response"))?;
+    let data = parsed.get("data");
+    let Some(access) = data
+        .and_then(|d| d.get("accessToken"))
+        .and_then(serde_json::Value::as_str)
+        .map(|jwt| Secret::new(&format!("workos:{jwt}")))
+    else {
+        return Err(RefreshFault::Transient(
+            "refresh-response-has-no-access-token",
+        ));
+    };
+    // §5.1: `refreshToken` is optional and its absence means "keep using the
+    // one you have" — Cline answers with the same token it was sent (the
+    // refresh token is static, verified 2026-12-19), so preferring the
+    // response value and falling back to `current` covers both.
+    let refresh = data
+        .and_then(|d| d.get("refreshToken"))
+        .and_then(serde_json::Value::as_str)
+        .map(Secret::new)
+        .or_else(|| current.refresh().cloned());
+    let expiry = data
+        .and_then(|d| d.get("expiresAt"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_iso8601_utc)
+        .unwrap_or_else(|| unix_now().saturating_add(EXPIRES_IN_FALLBACK_SECS));
+    let mut token = OAuthToken::new(access).with_expiry(expiry);
+    if let Some(refresh) = refresh {
+        token = token.with_refresh(refresh);
+    }
+    Ok(token)
+}
+
+/// Unix seconds from an ISO-8601 UTC timestamp of the shape Cline's refresh
+/// endpoint emits — `2026-12-19T17:02:14Z`, optionally with fractional seconds
+/// and a `+00:00` offset tail. `None` for anything else; the caller falls back
+/// to [`EXPIRES_IN_FALLBACK_SECS`] rather than guessing.
+fn parse_iso8601_utc(raw: &str) -> Option<u64> {
+    let b = raw.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let field = |lo: usize, hi: usize| -> Option<i64> {
+        b.get(lo..hi)?.iter().try_fold(0i64, |acc, &c| {
+            c.is_ascii_digit().then_some(acc * 10 + i64::from(c - b'0'))
+        })
+    };
+    let (year, month, day) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    let (hour, minute, second) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);
+    let mut rest = &raw[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &frac[digits..];
+    }
+    if !matches!(rest, "" | "Z" | "+00:00") {
+        return None;
+    }
+    // days_from_civil — Howard Hinnant's algorithm, proleptic Gregorian.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9).rem_euclid(12);
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + hour * 3600 + minute * 60 + second).ok()
 }
 
 /// `reqwest`'s own reason, narrowed to the two the taxonomy distinguishes.
@@ -3241,7 +3360,8 @@ mod tests {
         RefreshFault, Refresher, RotationPool, RotationSink, Session, TERMINAL_REFRESH_STATUS,
         TerminalReport, Unconnected, authorize_url, classify_refresh, code_challenge_for,
         exchange_code, expiry_at, initiate_device, new_authorize_request, parse_callback_url,
-        poll_device, terminal_check_constraint, token_hash, unix_now,
+        parse_cline_token, parse_iso8601_utc, poll_device, terminal_check_constraint, token_hash,
+        unix_now,
     };
     use crate::oauth::Connection;
 
@@ -4108,7 +4228,11 @@ mod tests {
         );
         // One second *inside* the window, then the boundary itself:
         // `is_expiring` is `<=`, so `expires_at == now + lead` is already stale.
-        let inside = 1_000_000 - REFRESH_LEAD_SECS - 1;
+        // The lead is the session's own — a kind like cline refreshes earlier
+        // than the shared default, and the window must be read from the same
+        // place the grant path reads it.
+        let lead = session().refresh_lead_secs();
+        let inside = 1_000_000 - lead - 1;
         assert!(conn.grant_at(Origin::Client, inside).await.is_ok());
         assert_eq!(refresher.calls(), 0, "still inside the window");
         assert!(conn.grant_at(Origin::Client, 1_000_000).await.is_ok());
@@ -5870,6 +5994,121 @@ mod tests {
         // above it would 401 in production.
         let parsed = serde_json::json!({"access_token": "at"});
         assert_eq!(expiry_at(&parsed, 1_000), 1_000 + EXPIRES_IN_FALLBACK_SECS);
+    }
+
+    #[test]
+    fn parses_the_iso8601_expiry_cline_emits() {
+        // Written from literals, not from the implementation's own output:
+        // leap day, epoch, and the fractional-seconds shape all pinned.
+        assert_eq!(parse_iso8601_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601_utc("2000-02-29T12:00:00Z"), Some(951_825_600));
+        assert_eq!(
+            parse_iso8601_utc("2026-12-19T20:49:32Z"),
+            Some(1_797_713_372)
+        );
+        assert_eq!(
+            parse_iso8601_utc("2024-02-29T23:59:59Z"),
+            Some(1_709_251_199)
+        );
+        // Fractional seconds and an explicit +00:00 tail are the same instant.
+        assert_eq!(
+            parse_iso8601_utc("2026-12-19T20:49:32.500Z"),
+            Some(1_797_713_372)
+        );
+        assert_eq!(
+            parse_iso8601_utc("2026-12-19T20:49:32+00:00"),
+            Some(1_797_713_372)
+        );
+        // Anything else is `None` — the caller falls back rather than guesses.
+        assert_eq!(parse_iso8601_utc("not-a-date"), None);
+        assert_eq!(parse_iso8601_utc("2026-12-19 20:49:32Z"), None);
+        assert_eq!(parse_iso8601_utc("2026-12-19T20:49:32+05:30"), None);
+    }
+
+    #[test]
+    fn prefixes_the_workos_scheme_on_the_cline_access_token() {
+        // The prefix is part of the credential: a bare JWT is refused
+        // "Unauthorized" by api.cline.bot, so the stored token must carry it.
+        let current = expired_token().with_refresh(Secret::new("rt-cline-1"));
+        let token = parse_cline_token(
+            r#"{"success":true,"data":{"accessToken":"jwt-abc","tokenType":"Bearer","expiresAt":"2026-12-19T20:49:32Z","refreshToken":"rt-cline-1"}}"#,
+            &current,
+        )
+        .expect("the envelope parses");
+        assert_eq!(token.access().expose(), "workos:jwt-abc");
+        assert_eq!(token.expires_at, Some(1_797_713_372));
+        assert_eq!(
+            token.refresh().map(|s| s.expose()),
+            Some("rt-cline-1"),
+            "the response's refresh token wins over the stored one"
+        );
+    }
+
+    #[test]
+    fn keeps_the_current_refresh_when_cline_omits_it() {
+        // §5.1: absence means "keep using the one you have" — and Cline's token
+        // is static anyway, so either source lands on the same value.
+        let current = expired_token().with_refresh(Secret::new("rt-cline-1"));
+        let token = parse_cline_token(
+            r#"{"success":true,"data":{"accessToken":"jwt-abc","expiresAt":"2026-12-19T20:49:32Z"}}"#,
+            &current,
+        )
+        .expect("the envelope parses");
+        assert_eq!(
+            token.refresh().map(|s| s.expose()),
+            Some("rt-cline-1"),
+            "no refreshToken in data keeps the session's own"
+        );
+    }
+
+    #[test]
+    fn falls_back_when_the_cline_expiry_is_unreadable() {
+        let before = unix_now();
+        let current = expired_token().with_refresh(Secret::new("rt-cline-1"));
+        let token = parse_cline_token(
+            r#"{"success":true,"data":{"accessToken":"jwt-abc","expiresAt":"soon"}}"#,
+            &current,
+        )
+        .expect("the envelope parses");
+        assert!(
+            token.expires_at >= Some(before + EXPIRES_IN_FALLBACK_SECS)
+                && token.expires_at <= Some(unix_now() + EXPIRES_IN_FALLBACK_SECS + 5),
+            "an unreadable expiresAt gets the shared fallback, not a stale token"
+        );
+    }
+
+    #[tokio::test]
+    async fn posts_the_json_refresh_fields_for_a_cline_session() {
+        // Read off the wire, like the Grok identity test: the endpoint is a
+        // JSON API, so the body must be JSON camelCase — a urlencoded form is
+        // the RFC 6749 shape every other kind speaks and fails here.
+        let (base, seen) = token_endpoint((
+            StatusCode::OK,
+            r#"{"success":true,"data":{"accessToken":"jwt-new","tokenType":"Bearer","expiresAt":"2026-12-19T20:49:32Z","refreshToken":"rt-cline-1"}}"#,
+        ))
+        .await;
+        let session = Session::new("cline", OAuthKind::Cline).with_token_url(format!("{base}/refresh"));
+        let refresher = HttpRefresher::new(reqwest::Client::new());
+
+        let token = refresher
+            .refresh(
+                &session,
+                &expired_token().with_refresh(Secret::new("rt-cline-1")),
+            )
+            .await
+            .expect("the mock grants the refresh");
+
+        let raw = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let sent: serde_json::Value =
+            serde_json::from_str(&raw).expect("the cline body is JSON");
+        assert_eq!(sent["refreshToken"], "rt-cline-1");
+        assert_eq!(sent["grantType"], "refresh_token");
+        assert!(
+            sent.get("grant_type").is_none() && sent.get("client_id").is_none(),
+            "no RFC 6749 fields ride the cline body"
+        );
+        assert_eq!(token.access().expose(), "workos:jwt-new");
+        assert_eq!(token.expires_at, Some(1_797_713_372));
     }
 
     #[tokio::test]
