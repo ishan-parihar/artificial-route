@@ -121,7 +121,14 @@ impl OAuthAuth {
         if !self.refresh.trim().is_empty() {
             token = token.with_refresh(ar_config::Secret::new(&self.refresh));
         }
-        if let Some(at) = self.expires_at {
+        // A config-declared `expires_at` wins; failing that, a JWT-shaped seed
+        // carries its own `exp`, which is what lets an env-seeded session
+        // refresh proactively instead of spending one doomed dispatch per
+        // restart on the upstream's 401.
+        let expiry = self
+            .expires_at
+            .or_else(|| ar_exec::oauth::jwt_exp_unix(&self.access));
+        if let Some(at) = expiry {
             token = token.with_expiry(at);
         }
         token
@@ -981,11 +988,17 @@ async fn unwrap_response(
         return single(body);
     }
     match ar_exec::unwrap_cline(&body) {
-        // A `success: false` envelope is a failure wearing a 200: hand the
-        // router a non-2xx verdict with the gateway's own payload, which
-        // is what the loop scans for its stop rows and charges for its
-        // cooldowns. The status override below converts it back.
-        Some(Err(failure_status)) => Upstream::failure(failure_status, body, retry_after),
+        // A `success: false` envelope is a failure wearing a 200 — or, when the
+        // *upstream* failed, wearing the gateway's own 500: hand the router a
+        // non-2xx verdict with the gateway's own payload, which is what the
+        // loop scans for its stop rows and charges for its cooldowns. The
+        // status override below converts it back. Cline flattens the upstream's
+        // Retry-After into the body rather than a header, so the envelope's own
+        // hint is honoured when no header carried one.
+        Some(Err(failure_status)) => {
+            let hinted = retry_after.or_else(|| ar_exec::cline_retry_after(&body));
+            Upstream::failure(failure_status, body, hinted)
+        }
         Some(Ok(inner)) => single(inner),
         // Not an envelope: the gateway answered bare, so relay the exact
         // bytes rather than a re-encode of them.
@@ -1272,7 +1285,19 @@ impl ArRouteExec for HttpExec {
                     cfg.release_key(key);
                 }
                 let (status, body, _) = stream.into_failure().await;
-                return Ok(Upstream::failure(status, body, retry_after));
+                // Cline's upstream failures arrive as HTTP 500 wearing the
+                // `{success:false}` envelope, so the non-2xx arm never reaches
+                // `unwrap_response` — the embedded upstream status (a 429
+                // throttle, a 402 spent allowance) and its `retry_after_seconds`
+                // hint have to be read here, where the body is already drained.
+                let (status, hinted) = if cfg.oauth_executor() == Some(OAuthKind::Cline) {
+                    let resolved = ar_exec::cline_failure_status(&body);
+                    let hint = retry_after.or_else(|| ar_exec::cline_retry_after(&body));
+                    (resolved.unwrap_or(status), hint)
+                } else {
+                    (status, retry_after)
+                };
+                return Ok(Upstream::failure(status, body, hinted));
             }
 
             // A gateway's private envelope comes off before the router ever

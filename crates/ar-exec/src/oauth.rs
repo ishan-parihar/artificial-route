@@ -2241,6 +2241,30 @@ fn parse_iso8601_utc(raw: &str) -> Option<u64> {
     u64::try_from(days * 86400 + hour * 3600 + minute * 60 + second).ok()
 }
 
+/// The `exp` claim of a JWT-shaped access token, in unix seconds.
+///
+/// An env-seeded session (`oauth:` + `refresh_key`, no `expires_at` in the
+/// config) arrives with no declared expiry, and [`OAuthToken::is_expiring_within`]
+/// reads `None` as "never expires" — so the first refresh waits for the
+/// upstream's 401, which is one doomed dispatch per restart. A JWT carries its
+/// own expiry, so a seed that is a JWT can say when it dies. `None` for opaque
+/// tokens, malformed JWTs, and JWTs without `exp`; the caller keeps the
+/// no-expiry behaviour rather than guessing.
+#[must_use]
+pub fn jwt_exp_unix(token: &str) -> Option<u64> {
+    // `workos:<jwt>` and friends prefix the credential with a scheme; the JWT
+    // is always the last colon-separated segment.
+    let jwt = token.rsplit(':').next()?;
+    let mut parts = jwt.split('.');
+    let (_header, payload, _signature) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("exp")?.as_u64()
+}
+
 /// `reqwest`'s own reason, narrowed to the two the taxonomy distinguishes.
 ///
 /// Its message is unbounded, and this crate does not echo provider text into
@@ -3363,7 +3387,9 @@ mod tests {
         parse_cline_token, parse_iso8601_utc, poll_device, terminal_check_constraint, token_hash,
         unix_now,
     };
-    use crate::oauth::Connection;
+    use crate::oauth::{Connection, jwt_exp_unix};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     /// Plays the browser's part in a loopback callback: one GET at the
     /// listener's own redirect URI, answered by the listener itself.
@@ -6075,6 +6101,22 @@ mod tests {
                 && token.expires_at <= Some(unix_now() + EXPIRES_IN_FALLBACK_SECS + 5),
             "an unreadable expiresAt gets the shared fallback, not a stale token"
         );
+    }
+
+    #[test]
+    fn reads_the_exp_claim_off_a_jwt_shaped_seed() {
+        // `workos:` prefix + three dot segments + base64url payload carrying
+        // `exp`. The header and signature are opaque to the reader.
+        let payload = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":1797713372}"#);
+        let jwt = format!("workos:e30.{payload}.c2ln");
+        assert_eq!(jwt_exp_unix(&jwt), Some(1_797_713_372));
+        // Opaque tokens, truncated JWTs, and JWTs without `exp` all answer
+        // `None` — the caller keeps the no-expiry behaviour rather than guesses.
+        assert_eq!(jwt_exp_unix("sk-opaque-token"), None);
+        assert_eq!(jwt_exp_unix("a.b"), None);
+        assert_eq!(jwt_exp_unix("a.b.c.d"), None);
+        let no_exp = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1"}"#);
+        assert_eq!(jwt_exp_unix(&format!("x.{no_exp}.y")), None);
     }
 
     #[tokio::test]

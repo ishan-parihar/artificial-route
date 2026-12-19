@@ -468,12 +468,12 @@ several of them had gone stale (A1 said "v0.1.16 is the newest tag" when `v0.1.1
 tagged; B6 said "14 orphan pages" when the count is now 0). The old documents keep the
 **history** of their pass and point at the ledger; the ledger owns the **state**.
 
-<!-- genome:zone status sha=ead3f6121e00 -->
+<!-- genome:zone status sha=1f85396b0f88 -->
 | status | items |
 |---|---|
 | open | 22 |
 | in-progress | 4 |
-| done | 65 |
+| done | 66 |
 
 - `UI-08` [open] **Rule the canonical credential store on the VPS** and delete the other
 - `SEC-02` [open] **Every token minted since 2026-10-19 20:07:58 is valid** — the exposure window opened when a parall
@@ -487,20 +487,20 @@ tagged; B6 said "14 orphan pages" when the count is now 0). The old documents ke
 - `OPS-03` [open] **No 12-hour soak against a released binary**
 <!-- genome:end status -->
 
-<!-- genome:zone handoff sha=9751ddec8204 -->
-## Handoff — 2026-12-19
+<!-- genome:zone handoff sha=0a7d6ca567b0 -->
+## Handoff — 2026-12-20
 
-Repo branch `main`, HEAD `0bb7a5538ca7e57cc9f6de0fc8487f1d8cd57360`. Working tree dirty (84 paths).
+Repo branch `main`, HEAD `81768d2cf43518eb322f016a673df67123ed3d16`. Working tree dirty (14 paths).
 
 ## Open register rows
   - [open] UI-08: **Rule the canonical credential store on the VPS** and delete the other
-  - [open] SEC-02: **Every token minted since 2026-10-19 20:07:58 is valid** — the exposure window
-  - [open] SEC-04: **`loopback_only` refuses exactly what a browser sends from a public URL** (the
+  - [open] SEC-02: **Every token minted since 2026-10-19 20:07:58 is valid** — the exposure window 
+  - [open] SEC-04: **`loopback_only` refuses exactly what a browser sends from a public URL** (the 
   - [in-progress] DEC-01: **Rule the start cap, the model deadline and the failover status**
   - [open] DEC-02: **Rule whether a routable bind may be allowed while the bearer gate is armed**
   - [open] DEC-03: **Rule what `Limit.model` scopes** — *when* a row applies, not *what it counts*
   - [open] DEC-04: **Rule whether the panel may restart the proxy after a write**
-  - [open] OPS-01: **19 commits after `v0.1.20` are unreleased** (`81b3ce3` … `15f027c`; **0** not
+  - [open] OPS-01: **19 commits after `v0.1.20` are unreleased** (`81b3ce3` … `15f027c`; **0** not 
   - [open] OPS-02: **The `failures` table only exists from the release that ships it** — older rows
   - [open] OPS-03: **No 12-hour soak against a released binary**
   - [open] OPS-04: **The registry snapshot is 17 days old** (`providerMeta.json` 2026-10-02; `SNAPS
@@ -510,15 +510,15 @@ Repo branch `main`, HEAD `0bb7a5538ca7e57cc9f6de0fc8487f1d8cd57360`. Working tre
   - [open] GAP-04: **`kilocode` has no mechanism declared** — its `oauth/` row is a `fail`
   - [open] GAP-05: **`zenmux-free` auth is unverified on the Anthropic wire**
   - [open] GAP-06: **`bedrock` and `gitlab-duo` route but are not verified live**
-  - [open] GAP-07: **A custom `anthropic-compatible` node is named by `doctor` and then refused at
+  - [open] GAP-07: **A custom `anthropic-compatible` node is named by `doctor` and then refused at 
   - [open] GAP-08: **The `poll_state` column for the device flow**
   - [open] ROUTE-14: **tokenharbor is a single-account target against a daily free cap**
   - [open] ROUTE-15: **Lane decorrelation and the free-tier floor — operator decision**
   - [open] CAP-04: **Decide whether the Budgets pane keeps displaying ceilings for a config that ha
   - [open] CAP-07: **Add the six laws that would have stopped the limits guard — the organism's own
   - [in-progress] DASH-04: **If the dashboard is ever published: the twelve-row security control set must b
-  - [in-progress] DASH-07: **Of the four WS surfaces, LiveWS is env-revivable (PROVEN live end-to-end) and
-  - [open] DASH-09: **The call-log artifact worker was never traced into any dist — call-log detail
+  - [in-progress] DASH-07: **Of the four WS surfaces, LiveWS is env-revivable (PROVEN live end-to-end) and 
+  - [open] DASH-09: **The call-log artifact worker was never traced into any dist — call-log detail 
 
 ## Recent worklog
 - **2026-12-18T20:30** — 2026-12-18 ROUTE-21 (ledger D29): second resilience-audit pass. ar-route: half-open probing for provider:model locks — inside last min(applied/2,120s) of window one probe per 60s (spend_model_probe atomic at dispatch, model_lock_probe_open read-only for the routing filter, clear_model_lock on success). ar-server: chain_throttled 429 bodies embed cooldowns[] per leg (target+retry_after_secs); UsageTee.first_byte gives streams real TTFT. ar-tokens: usage.duration_ms/ttft_ms columns, PRAGMA-guarded migrations; status deliberately absent (usage=successes only). Estate side: providers 262->3, custom 5->3, keys 319->24, AR_KEY_* 318->24 both hosts; ar.env.bak-* consolidated to archive/*.tar.gz; minimax combo removed; inkling ruled short-turn-only; nvidia-key-probe showed per-key quota not the ceiling (48/48 concurrent per key). Holon ops proposed for weekly lane-stress + llm-ranker. Deployed gnu+musl both hosts; clippy+workspace tests green; commit 168a35d.

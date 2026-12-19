@@ -120,8 +120,8 @@ question (`docs/21`, `docs/24`) now owns the *history* of that pass, and points 
 
 | # | item | status | what is true now | unblock |
 |---|---|---|---|---|
-| **E1** | **The live `cline` stream has not been re-probed since docs/22** | open | Needs a live request through the released build. | A released binary (C1) and a live cline key. |
-| **E2** | **The cline `{success,data}` envelope unwrap** | open | The 2026-10-18 probe of the API-key cline row found plain OpenAI SSE (44 frames, usage, `[DONE]`) and **no envelope**. | Waits for an **OAuth** cline session that streams the envelope. Not reachable with the API-key rows. |
+| **E1** | **The live `cline` stream has not been re-probed since docs/22** | resolved 2026-12-19 | Probed through the OAuth session on the released build: plain OpenAI SSE frames; an upstream failure arrives as a `{"type":"stream_error"}` SSE event + `[DONE]`. No envelope on the stream. | — |
+| **E2** | **The cline `{success,data}` envelope unwrap** | resolved 2026-12-19 | Non-stream: both measured refusal shapes unwrap — `{success:false,data:{error:{code}}}` and `{success:false,error:"…status NNN…"}` (upstream status recovered from the embedded prose; `retry_after_seconds` surfaced as the attempt's Retry-After). Stream: no envelope exists to unwrap (E1). | — |
 | **E3** | **`kimi-k3` returns empty content about half the time** | open | Recorded as B2 in `docs/07-blockers.md` with the isolation steps. | A live probe with the current stack. |
 | **E4** | **The `glm-5.3` heavy-reasoner trait** | open, **not a bug** | `max_tokens < ~1500` → empty content. Recorded in `AROUTE_BUGS.md` and in `docs/07`. | A known trait, not a defect. **Do not re-open it as one.** |
 

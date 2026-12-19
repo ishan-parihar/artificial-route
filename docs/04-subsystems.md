@@ -1,5 +1,5 @@
 ---
-verified: "aee0ab2e1962bf118e14598e4bf040ac9cc7d850"
+verified: "81768d2"
 covers: "crates/**"
 ---
 
@@ -127,6 +127,16 @@ and a hand-written list is the drift F-MED-2 exists to kill. Until that enum is
 public or given a generator like `terminal_check_constraint`, a device row records
 its outcome as a terminal status, which is the one thing every device flow
 eventually produces.
+
+The refresh grant is the one place `OAuthKind` *does* branch the wire:
+`HttpRefresher::attempt` resolves a per-kind profile — RFC 6749 form POST for
+the standard kinds, but `cline` speaks JSON
+(`{refreshToken, grantType}` → `data.{accessToken,expiresAt}`) to its own
+`/api/v1/auth/refresh`, returns the access token under a mandatory `workos:`
+prefix, and reports expiry as ISO-8601 rather than `expires_in`. Its refresh
+token was measured non-rotating, so `OAuthKind::NON_ROTATING_REFRESH_LEAD_SECS`
+gives it a longer refresh lead than the rotating kinds. Everything downstream
+of the wire — rotation pool, terminal classification, persistence — is shared.
 
 Accept: a config declaring one device endpoint is a **load** error naming both; a
 200 device response with no `user_code` is a named `LoginError`, not a poll loop;

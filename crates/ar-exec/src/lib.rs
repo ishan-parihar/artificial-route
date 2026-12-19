@@ -679,25 +679,106 @@ pub fn unwrap_cline(body: &[u8]) -> Option<Result<Bytes, StatusCode>> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let envelope = value.as_object()?;
     let success = envelope.get("success")?.as_bool()?;
-    let data = envelope.get("data")?;
     if !success {
-        // The gateway's refusal: prefer the payload's own numeric code when
-        // it is one, else 502 — the same projection `ar-route` applies to a
-        // 2xx body carrying an error object.
-        let status = data
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(serde_json::Value::as_u64)
-            .filter(|code| (100..600).contains(code))
-            .map_or(StatusCode::BAD_GATEWAY, |code| {
-                StatusCode::from_u16(code as u16).unwrap_or(StatusCode::BAD_GATEWAY)
-            });
-        return Some(Err(status));
+        return Some(Err(resolve_cline_failure_status(envelope)));
     }
+    let data = envelope.get("data")?;
     if !data.is_object() {
         return None;
     }
     serde_json::to_vec(data).ok().map(Bytes::from).map(Ok)
+}
+
+/// The status a `success:false` cline envelope resolves to — shared by
+/// [`unwrap_cline`] (the 2xx arm) and [`cline_failure_status`] (the non-2xx
+/// arm, which is where cline actually delivers its upstream failures).
+///
+/// The gateway's refusal comes in two measured shapes (2026-12-19):
+/// `{success:false, data:{error:{code}}}` for its own refusals, and
+/// `{success:false, error:"…"}` when the *upstream* failed — the second
+/// carries the provider's status as prose (`status 429:`) inside the
+/// message, which is the only place it exists. Prefer the payload's own
+/// numeric code when it is one, then the embedded status, else 502 —
+/// the same projection `ar-route` applies to a 2xx body carrying an
+/// error object.
+fn resolve_cline_failure_status(
+    envelope: &serde_json::Map<String, serde_json::Value>,
+) -> StatusCode {
+    envelope
+        .get("data")
+        .and_then(|d| d.get("error"))
+        .and_then(|e| e.get("code"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|code| (100..600).contains(code))
+        .or_else(|| cline_embedded_status(envelope.get("error")))
+        .map_or(StatusCode::BAD_GATEWAY, |code| {
+            StatusCode::from_u16(code as u16).unwrap_or(StatusCode::BAD_GATEWAY)
+        })
+}
+
+/// The status a non-2xx cline failure body resolves to, when the body is a
+/// `success:false` envelope at all.
+///
+/// Cline's upstream failures arrive as HTTP 500 wearing the envelope, so they
+/// never reach [`unwrap_cline`] — the executor's non-2xx arm drains the body
+/// itself and asks this instead. `None` when the body is not a cline failure
+/// envelope; the caller keeps the status the socket reported.
+#[must_use]
+pub fn cline_failure_status(body: &[u8]) -> Option<StatusCode> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let envelope = value.as_object()?;
+    if envelope.get("success")?.as_bool()? {
+        return None;
+    }
+    Some(resolve_cline_failure_status(envelope))
+}
+
+/// The upstream status a cline `success:false` envelope embeds in its error
+/// text — `status 429:` prose first (the provider's own verdict), then the
+/// `"code":429` an embedded OpenRouter error object carries. `None` when the
+/// text names no status; the caller falls back rather than guesses.
+fn cline_embedded_status(error: Option<&serde_json::Value>) -> Option<u64> {
+    let raw = match error? {
+        serde_json::Value::String(s) => s.as_str(),
+        other => return cline_status_in(&other.to_string()),
+    };
+    cline_status_in(raw)
+}
+
+/// Scans `raw` for the first `status NNN` or `"code":NNN` in the HTTP range.
+fn cline_status_in(raw: &str) -> Option<u64> {
+    for needle in ["status ", "\\\"code\\\":", "\"code\":"] {
+        let mut rest = raw;
+        while let Some(at) = rest.find(needle) {
+            let digits: String = rest[at + needle.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(code) = digits.parse::<u64>()
+                && (100..600).contains(&code)
+            {
+                return Some(code);
+            }
+            rest = &rest[at + needle.len()..];
+        }
+    }
+    None
+}
+
+/// The `Retry-After` a cline failure envelope embeds as
+/// `retry_after_seconds` — the upstream's own hint, which the gateway flattens
+/// into the 500 it answers with. `None` when absent; the caller's header-derived
+/// value wins when both exist.
+#[must_use]
+pub fn cline_retry_after(body: &[u8]) -> Option<Duration> {
+    let raw = std::str::from_utf8(body).ok()?;
+    let at = raw.find("retry_after_seconds")?;
+    let digits: String = raw[at..]
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u64>().ok().map(Duration::from_secs)
 }
 
 /// Maps a registry wire onto the renderer this build has for it.
@@ -2216,6 +2297,62 @@ mod tests {
         let verdict =
             unwrap_cline(br#"{"success":false,"data":{"error":"nope"}}"#).expect("an envelope");
         assert_eq!(verdict.expect_err("a failure").as_u16(), 502);
+    }
+
+    #[test]
+    fn reads_the_upstream_status_a_cline_error_string_embeds() {
+        // Measured 2026-12-19: when the *upstream* fails, the gateway answers
+        // HTTP 500 with `{"error":"inference request failed: … status 429:
+        // {…}","success":false}` — no `data` member at all. The provider's own
+        // status is the only verdict in the body, and it must reach the
+        // router's classifier or a saturated upstream reads as a broken one.
+        let verdict = unwrap_cline(
+            br#"{"error":"inference request failed: failed to invoke model 'z-ai/glm-5.3:free' from Openrouter: request failed with status 429: {\"error\":{\"code\":429,\"metadata\":{}}}","success":false}"#,
+        )
+        .expect("an envelope");
+        assert_eq!(verdict.expect_err("a failure").as_u16(), 429);
+    }
+
+    #[test]
+    fn an_upstream_failure_envelope_without_a_status_is_a_502() {
+        let verdict = unwrap_cline(
+            br#"{"error":"inference request failed: gateway exploded","success":false}"#,
+        )
+        .expect("an envelope");
+        assert_eq!(verdict.expect_err("a failure").as_u16(), 502);
+    }
+
+    #[test]
+    fn reads_the_retry_after_a_cline_envelope_embeds() {
+        // The gateway flattens the upstream's Retry-After into the body; the
+        // router honours it only if somebody hands it over.
+        let body = br#"{"error":"upstream said status 429: {\"retry_after_seconds\":5,\"retry_after_seconds_raw\":5}","success":false}"#;
+        assert_eq!(
+            cline_retry_after(body),
+            Some(Duration::from_secs(5)),
+            "the upstream's own hint survives the flattening"
+        );
+        assert_eq!(cline_retry_after(br#"{"success":false}"#), None);
+    }
+
+    #[test]
+    fn reads_the_status_off_a_non_2xx_cline_failure_body() {
+        // Cline's upstream failures arrive as HTTP 500, so they never reach
+        // `unwrap_cline` — the executor's non-2xx arm calls this instead, on
+        // the same envelope, and must land on the same 429.
+        let body = br#"{"error":"inference request failed: request failed with status 429: {\"retry_after_seconds\":5}","success":false}"#;
+        assert_eq!(
+            cline_failure_status(body).map(|s| s.as_u16()),
+            Some(429)
+        );
+        // Not an envelope, or a success envelope: the caller keeps the status
+        // the socket reported — the direct-402 insufficient_credits body is
+        // exactly this case.
+        assert_eq!(cline_failure_status(br#"{"error":{"code":"insufficient_credits"}}"#), None);
+        assert_eq!(
+            cline_failure_status(br#"{"success":true,"data":{"choices":[]}}"#),
+            None
+        );
     }
 
     #[test]

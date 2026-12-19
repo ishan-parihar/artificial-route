@@ -430,6 +430,7 @@ const REQUEST_TIMEOUT: u16 = 408;
 /// an RPM blip into a day-long lockout.
 const QUOTA_EXHAUSTED_SIGNALS: &[&str] = &[
     "insufficient_quota",
+    "insufficient_credits",
     "billing_hard_limit_reached",
     "credit balance is too low",
     "credits exhausted",
@@ -4562,6 +4563,14 @@ mod tests {
     #[test]
     fn a_402_is_always_a_spent_allowance() {
         assert_eq!(classify_fault(402, ""), Fault::QuotaExhausted);
+        // Cline's measured insufficient-credits body (2026-12-19) arrives as a
+        // direct 402 — covered above — but the same code can ride a 429 when a
+        // gateway in front rewrites the status. The underscore form is not
+        // covered by "insufficient credit" (space), so it is named on its own.
+        assert_eq!(
+            classify_fault(429, r#"{"error":{"code":"insufficient_credits"}}"#),
+            Fault::QuotaExhausted
+        );
     }
 
     #[test]

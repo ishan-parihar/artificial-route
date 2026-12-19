@@ -30,7 +30,7 @@ this date; the mock harness lives outside the repo.
 | B11 | Streamed requests wrote `latency_ms: 0` to the trace and audit rows. `UsageTee::record_obs` built its meta without a latency. | `with_latency(dispatched.elapsed())`, matching the work metric. | D12 |
 | B13 | A streamed Gemini call dispatched `:generateContent`, which answers one JSON object rather than SSE, so a stream client got no frames. A Responses (`grok-cli`) reply was relayed raw to an OpenAI client. | Streamed Gemini calls take `:streamGenerateContent?alt=sse` (`ar-exec/src/url.rs`), and the Gemini, Responses and Anthropic stream events are lifted to chat chunks in `ar-translate` (`gemini_upstream.rs`, `responses_upstream.rs`, `anthropic_upstream.rs`) and re-framed in `ar-server/src/reframe.rs`. | D2 |
 | B12 | A mid-stream upstream failure was logged as `error decoding response body` with no cause. | The warn lines log the error with `?`, which carries the reqwest source chain. | D12 |
-| T2 | Cline stream envelope. | **Not reproduced.** The API-key cline row streams plain OpenAI SSE (44 frames, usage, `[DONE]`). The unwrap stays unimplemented until an OAuth cline session streams the envelope. | D7 |
+| T2 | Cline stream envelope. | **Resolved 2026-12-19 by probe.** The OAuth cline session streams plain OpenAI SSE; an upstream failure arrives as a `{"type":"stream_error"}` SSE event + `[DONE]`, not an envelope. Non-stream envelopes (both refusal shapes) are unwrapped. | D7 |
 
 ## Decisions
 
@@ -92,6 +92,12 @@ The streamed Gemini path relays unchanged, as the register records.
 **D7 — Cline stream unwrap stays open.** The probe on 2026-10-18 found no
 envelope on the API-key cline row. Implementing an unwrap without an observed
 frame shape would be guesswork, and the register already says so.
+
+*Superseded 2026-12-19:* the OAuth cline session is live and the streamed probe
+found plain OpenAI SSE frames — no `{success,data}` skin on the stream at all.
+An upstream failure surfaces as a `{"type":"stream_error"}` SSE event followed
+by `[DONE]`, which the relay passes through as data. There is no streamed
+envelope to unwrap; the non-stream arm covers both measured refusal shapes.
 
 **D8 — Pre-commit silence is a contract decision, not a fix.** Headers are sent
 only after the loop commits, so a stalled upstream means silence for up to

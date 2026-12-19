@@ -26,7 +26,16 @@ Owner: `docs/05-roadmap.md` P6 accept line, `docs/02` soak row.
 
 ## T2 — stream-envelope unwrap + mid-stream error peek (MW2's P2 tail)
 
-**Status 2026-10-18: open.** A probe of the API-key cline row found plain OpenAI SSE (44 frames, usage, `[DONE]`) and no `{success,data}` envelope. The unwrap waits for an OAuth cline session that streams the envelope. See docs/22 (T2, D7).
+**Status 2026-12-19: resolved by probe.** The OAuth cline session is live
+(env-seeded WorkOS tokens + the Cline JSON refresh wire). A streamed probe
+through `cline/z-ai/glm-5.3:free` found **no `{success,data}` envelope on the
+stream**: frames are plain OpenAI SSE, and an upstream failure arrives as a
+`{"type":"stream_error","error":{…}}` SSE event followed by `[DONE]` — a
+streamed error *event*, not an envelope, so there is nothing to unwrap. The
+non-stream envelope arm now also reads the second measured refusal shape
+(`{success:false, error:"…status NNN…"}` with the upstream status embedded as
+prose) and surfaces the body's own `retry_after_seconds` as the attempt's
+Retry-After. See docs/22 (T2, D7) and ledger E1/E2.
 
 Owner: `docs/07-blockers.md` MW2 row ("Stream unwrap is P2 pending a gateway
 probe").
