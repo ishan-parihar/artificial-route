@@ -51,7 +51,7 @@
 //! validate, translate, resolve a provider, run the attempt loop, relay, stamp
 //! decision headers.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ar_cache::{Cache, CacheKey, CacheState};
@@ -1224,128 +1224,34 @@ async fn handle_chat_inner(
         let keepalive = dialect.keepalive();
         let deferred_state = state.clone();
         let deferred_trace_id = trace_id.to_owned();
-        let body = async_stream::stream! {
-            // The body's deadline is measured from HERE — the body's first
-            // poll, which is the moment the body actually starts running — not
-            // from the handler. `Deadline::from_now` captures `Instant::now()`
-            // where it is written, and the HTTP layer polls this stream only
-            // after the handler has returned and the commitment has been
-            // flushed, so a deadline written in the handler is already spent
-            // by the time it is honoured.
-            let mut body_canonical = deferred_canonical.clone();
-            body_canonical.deadline = Some(ar_route::Deadline::from_now(deferred_budget));
-            let body_telemetry = crate::telemetry::start(&deferred_trace_id, &body_canonical);
-            let body_observer = crate::telemetry::ObserveOnDrop::new(
-                &deferred_state,
-                body_telemetry.clone(),
-            );
-            let outcome = deadline_timeout(
-                body_canonical.deadline,
-                deferred_budget,
-                ar_route::attempt_loop_observed(
-                    &body_canonical,
-                    &deferred_chain,
-                    deferred_exec.as_ref(),
-                    deferred_resilience.as_ref(),
-                    Some(deferred_lkgp.as_ref()),
-                    deferred_max_attempts,
-                    Some(deferred_resilience_cfg),
-                    Some(body_telemetry.clone()),
-                ),
-            )
-            .await;
-            let body_observation = body_observer.observe();
-            // A success relays its chunks. Anything else — a deadline, a
-            // routing error, or a failover the chain exhausted — produced no
-            // outcome to relay, so there is nothing to name: the deferred
-            // frame says the request failed, which is the truth.
-            if let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = outcome {
-                let _ = body_observation;
-                let mut stream = upstream.stream;
-                // AR-8 (OmniRoute `truncatedStreamFailover.ts`): count the
-                // answer frames as they cross. A stream that closes having
-                // delivered *nothing* is a dead attempt wearing a 200 — the
-                // headers are already committed, so the only honest recovery
-                // left is to re-ask the chain for the remaining targets and
-                // relay whichever member answers. A stream that delivered
-                // real content is left untouched: a partial answer still beats
-                // a re-spend of the prompt, and the cut itself was already
-                // charged to the breaker by `settle_stream` on drop.
-                let mut delivered = 0u64;
-                // ROUTE-17: upstream error frames — and the end sentinels that
-                // would close the reply on them — are not delivered chunks.
-                // Held back while nothing real has crossed, they let the
-                // delivered == 0 re-ask below fire instead of the client
-                // reading the upstream's refusal (or an empty `[DONE]`) as the
-                // stream's content. If a counted chunk does arrive the held
-                // prefix flushes in order; if the stream ends silent the held
-                // bytes are the dead stream's own tidy end.
-                let mut held: Vec<u8> = Vec::new();
-                while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-                    if delivered == 0
-                        && (chunk_is_error_only(&chunk) || chunk_is_done_only(&chunk))
-                    {
-                        held.extend_from_slice(&chunk);
-                        continue;
-                    }
-                    if !held.is_empty() {
-                        yield Ok::<bytes::Bytes, std::convert::Infallible>(Bytes::from(
-                            std::mem::take(&mut held),
-                        ));
-                    }
-                    delivered += 1;
-                    yield Ok::<bytes::Bytes, std::convert::Infallible>(chunk);
-                }
-                if delivered == 0 && deferred_resilience_cfg.cooldown_wait {
-                    // Re-ask: a fresh sweep over the same chain, bounded by the
-                    // body's own deadline. The first member's key/model is now
-                    // cooling (the empty stream charged it), so the re-ask
-                    // skips it and reaches a healthy sibling.
-                    let mut reask_canonical = deferred_canonical.clone();
-                    reask_canonical.deadline =
-                        body_canonical.deadline.map(|_| ar_route::Deadline::from_now(deferred_budget));
-                    let reask_telemetry = crate::telemetry::start(&deferred_trace_id, &reask_canonical);
-                    let reask_observer = crate::telemetry::ObserveOnDrop::new(
-                        &deferred_state,
-                        reask_telemetry.clone(),
-                    );
-                    let reask = deadline_timeout(
-                        reask_canonical.deadline,
-                        deferred_budget,
-                        ar_route::attempt_loop_observed(
-                            &reask_canonical,
-                            &deferred_chain,
-                            deferred_exec.as_ref(),
-                            deferred_resilience.as_ref(),
-                            Some(deferred_lkgp.as_ref()),
-                            deferred_max_attempts,
-                            Some(deferred_resilience_cfg),
-                            Some(reask_telemetry),
-                        ),
-                    )
-                    .await;
-                    let _reask_observation = reask_observer.observe();
-                    if let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = reask {
-                        // The dead stream's held error/end bytes drop here: its
-                        // `[DONE]` ahead of the sibling's frames would close the
-                        // reply before the healed answer arrived (the StreamTail
-                        // rule). A re-ask that produced nothing falls through to
-                        // the release below.
-                        let mut stream = upstream.stream;
-                        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-                            yield Ok::<bytes::Bytes, std::convert::Infallible>(chunk);
-                        }
-                    } else if !held.is_empty() {
-                        yield Ok::<bytes::Bytes, std::convert::Infallible>(Bytes::from(held));
-                    }
-                } else if !held.is_empty() {
-                    // No re-ask configured (or nothing was withheld): the held
-                    // bytes are the stream's own end — release them so the
-                    // client sees the tidy close it would have seen unhealed.
-                    yield Ok::<bytes::Bytes, std::convert::Infallible>(Bytes::from(held));
-                }
-            }
-        };
+        let deferred_key_id = key_id.clone();
+        let deferred_session = canonical.session.as_deref().map(str::to_owned);
+        let deferred_combo = canonical.model.clone();
+        let (relayed, serving) = deferred_relay(DeferredRelay {
+            state: deferred_state,
+            trace_id: deferred_trace_id,
+            canonical: deferred_canonical,
+            chain: deferred_chain,
+            exec: deferred_exec,
+            resilience: deferred_resilience,
+            lkgp: deferred_lkgp,
+            max_attempts: deferred_max_attempts,
+            resilience_cfg: deferred_resilience_cfg,
+            budget: deferred_budget,
+        });
+        let body = UsageTee {
+            inner: relayed,
+            scanner: UsageScanner::new(dialect),
+            state: state.clone(),
+            key_id: deferred_key_id.unwrap_or_else(|| "anonymous".to_owned()),
+            serving,
+            generation: 0,
+            combo: deferred_combo.to_string(),
+            session: deferred_session,
+            dispatched,
+            first_byte: None,
+        }
+        .map(Ok::<Bytes, std::convert::Infallible>);
         return crate::deferred::deferred_response(dialect, keepalive, body)
             .with_guard(guard_verdict);
     }
@@ -1398,7 +1304,7 @@ async fn handle_chat_inner(
     // request path: `reliability` and `latency_inv` were `None` on every
     // request, so every candidate scored the neutral pair and `p2c` — whose
     // whole claim is that it picks the *healthier* of two choices — degenerated
-    // to "whichever of the two random indices came first", i.e. `random`.
+    // into `random`.
     //
     // The two numbers are now observed from what the request actually
     // measured: whether it succeeded, and how long it took.
@@ -1414,8 +1320,8 @@ async fn handle_chat_inner(
         state.lkgp.record(s, p);
     }
 
-    // The cache verdict is the real one: a stream genuinely never looked, and a
-    // non-stream request that got this far genuinely missed. The old code wrote
+    // The cache verdict is the real one: a stream genuinely never looked, and
+    // a non-stream request that got this far genuinely missed. The old code wrote
     // `bypass` unconditionally, which reads on the client as "the cache is off"
     // on a server that had no cache at all.
     let cache_state = if canonical.stream || cache_control.no_cache {
@@ -1433,7 +1339,7 @@ async fn handle_chat_inner(
     // whatever the dialect's final frames carried. See `docs/07` (wave D) for
     // the split this half closes.
     let source = reframe_source(state, outcome.provider(), dialect, canonical.stream);
-    let meta = if canonical.stream {
+    let (meta, serving) = if canonical.stream {
         if let Some(source) = source {
             reframe_stream(
                 &mut outcome,
@@ -1443,7 +1349,7 @@ async fn handle_chat_inner(
                 &canonical.tool_namespaces,
             );
         }
-        account_stream(
+        let serving = account_stream(
             &mut outcome,
             state,
             dialect,
@@ -1453,39 +1359,47 @@ async fn handle_chat_inner(
             dispatched,
             &chain_observation,
         );
-        ResponseMeta::default()
-            .with_latency(dispatched.elapsed())
-            .with_savings_tokens(savings_tokens)
-    } else {
-        buffer_for_accounting(
-            state,
-            &mut outcome,
-            ReplyShape {
-                dialect,
-                source,
-                namespaces: &canonical.tool_namespaces,
-            },
-            &Accounted {
-                key_id: key_id.as_deref(),
-                combo: &canonical.model,
-                session: canonical.session.as_deref(),
-                observation: &chain_observation,
-            },
-            dispatched.elapsed(),
-            savings_tokens,
+        (
+            ResponseMeta::default()
+                .with_latency(dispatched.elapsed())
+                .with_savings_tokens(savings_tokens),
+            serving,
         )
-        .await
+    } else {
+        (
+            buffer_for_accounting(
+                state,
+                &mut outcome,
+                ReplyShape {
+                    dialect,
+                    source,
+                    namespaces: &canonical.tool_namespaces,
+                },
+                &Accounted {
+                    key_id: key_id.as_deref(),
+                    combo: &canonical.model,
+                    session: canonical.session.as_deref(),
+                    observation: &chain_observation,
+                },
+                dispatched.elapsed(),
+                savings_tokens,
+            )
+            .await,
+            None,
+        )
     };
 
-    let continuation = continuation_for(
+    let continuation = continuation_for(ContinuationInput {
         state,
-        &plan,
-        outcome.provider(),
+        plan: &plan,
+        served: outcome.provider(),
         dialect,
-        canonical.stream,
-        &canonical.body,
-        &canonical.model,
-    );
+        stream: canonical.stream,
+        body: &canonical.body,
+        requested_model: &canonical.model,
+        trace_id,
+        serving,
+    });
     decorate(
         outcome,
         state.resilience.clone(),
@@ -1510,6 +1424,172 @@ async fn handle_chat_inner(
         &plan.chain,
     )
     .with_guard(guard_verdict)
+}
+
+struct DeferredRelay {
+    state: AppState,
+    trace_id: String,
+    canonical: CanonicalRequest,
+    chain: Vec<ChainTarget>,
+    exec: Arc<dyn ArExec>,
+    resilience: Arc<Resilience>,
+    lkgp: Arc<ar_route::LkgpPins>,
+    max_attempts: usize,
+    resilience_cfg: ar_route::AttemptResilience,
+    budget: Duration,
+}
+
+/// Runs the deferred body's initial attempt and optional empty-stream re-ask.
+/// Returns the relay and the attribution its outer usage tee must share.
+fn deferred_relay(input: DeferredRelay) -> (ChunkStream, ServingAttribution) {
+    let DeferredRelay {
+        state: deferred_state,
+        trace_id: deferred_trace_id,
+        canonical: deferred_canonical,
+        chain: deferred_chain,
+        exec: deferred_exec,
+        resilience: deferred_resilience,
+        lkgp: deferred_lkgp,
+        max_attempts: deferred_max_attempts,
+        resilience_cfg: deferred_resilience_cfg,
+        budget: deferred_budget,
+    } = input;
+    let serving = ServingAttribution::pending();
+    let body_serving = serving.clone();
+    let relayed = async_stream::stream! {
+        // The body's deadline is measured from HERE — the body's first
+        // poll, which is the moment the body actually starts running — not
+        // from the handler. `Deadline::from_now` captures `Instant::now()`
+        // where it is written, and the HTTP layer polls this stream only
+        // after the handler has returned and the commitment has been
+        // flushed, so a deadline written in the handler is already spent
+        // by the time it is honoured.
+        let mut body_canonical = deferred_canonical.clone();
+        body_canonical.deadline = Some(ar_route::Deadline::from_now(deferred_budget));
+        let body_telemetry = crate::telemetry::start(&deferred_trace_id, &body_canonical);
+        let body_observer = crate::telemetry::ObserveOnDrop::new(
+            &deferred_state,
+            body_telemetry.clone(),
+        );
+        let outcome = deadline_timeout(
+            body_canonical.deadline,
+            deferred_budget,
+            ar_route::attempt_loop_observed(
+                &body_canonical,
+                &deferred_chain,
+                deferred_exec.as_ref(),
+                deferred_resilience.as_ref(),
+                Some(deferred_lkgp.as_ref()),
+                deferred_max_attempts,
+                Some(deferred_resilience_cfg),
+                Some(body_telemetry.clone()),
+            ),
+        )
+        .await;
+        let body_observation = body_observer.observe();
+        // A success relays its chunks. Anything else — a deadline, a
+        // routing error, or a failover the chain exhausted — produced no
+        // outcome to relay, so there is nothing to name: the deferred
+        // frame says the request failed, which is the truth.
+        if let Ok(Ok(AttemptOutcome::Succeeded {
+            provider,
+            model,
+            attempts,
+            upstream,
+            ..
+        })) = outcome {
+            body_serving.replace(&provider, &model, attempts, body_observation);
+            let mut stream = upstream.stream;
+            // AR-8 (OmniRoute `truncatedStreamFailover.ts`): count the
+            // answer frames as they cross. A stream that closes having
+            // delivered *nothing* is a dead attempt wearing a 200 — the
+            // headers are already committed, so the only honest recovery
+            // left is to re-ask the chain for the remaining targets and
+            // relay whichever member answers. A stream that delivered
+            // real content is left untouched: a partial answer still beats
+            // a re-spend of the prompt, and the cut itself was already
+            // charged to the breaker by `settle_stream` on drop.
+            let mut delivered = 0u64;
+            // ROUTE-17: upstream error frames — and the end sentinels that
+            // would close the reply on them — are not delivered chunks.
+            // Held back while nothing real has crossed, they let the
+            // delivered == 0 re-ask below fire instead of the client
+            // reading the upstream's refusal (or an empty `[DONE]`) as the
+            // stream's content. If a counted chunk does arrive the held
+            // prefix flushes in order; if the stream ends silent the held
+            // bytes are the dead stream's own tidy end.
+            let mut held: Vec<u8> = Vec::new();
+            while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+                if delivered == 0
+                    && (chunk_is_error_only(&chunk) || chunk_is_done_only(&chunk))
+                {
+                    held.extend_from_slice(&chunk);
+                    continue;
+                }
+                if !held.is_empty() {
+                    yield Bytes::from(std::mem::take(&mut held));
+                }
+                delivered += 1;
+                yield chunk;
+            }
+            if delivered == 0 && deferred_resilience_cfg.cooldown_wait {
+                // Re-ask: a fresh sweep over the same chain, bounded by the
+                // body's own deadline. The first member's key/model is now
+                // cooling (the empty stream charged it), so the re-ask
+                // skips it and reaches a healthy sibling.
+                let mut reask_canonical = deferred_canonical.clone();
+                reask_canonical.deadline =
+                    body_canonical.deadline.map(|_| ar_route::Deadline::from_now(deferred_budget));
+                let reask_telemetry = crate::telemetry::start(&deferred_trace_id, &reask_canonical);
+                let reask_observer = crate::telemetry::ObserveOnDrop::new(
+                    &deferred_state,
+                    reask_telemetry.clone(),
+                );
+                let reask = deadline_timeout(
+                    reask_canonical.deadline,
+                    deferred_budget,
+                    ar_route::attempt_loop_observed(
+                        &reask_canonical,
+                        &deferred_chain,
+                        deferred_exec.as_ref(),
+                        deferred_resilience.as_ref(),
+                        Some(deferred_lkgp.as_ref()),
+                        deferred_max_attempts,
+                        Some(deferred_resilience_cfg),
+                        Some(reask_telemetry),
+                    ),
+                )
+                .await;
+                let reask_observation = reask_observer.observe();
+                if let Ok(Ok(AttemptOutcome::Succeeded {
+                    provider,
+                    model,
+                    attempts,
+                    upstream,
+                    ..
+                })) = reask {
+                    body_serving.replace(&provider, &model, attempts, reask_observation);
+                    // The dead stream's held error/end bytes drop here: its
+                    // `[DONE]` ahead of the sibling's frames would close the
+                    // reply before the healed answer arrived (the StreamTail
+                    // rule). A re-ask that produced nothing falls through to
+                    // the release below.
+                    let mut stream = upstream.stream;
+                    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+                        yield chunk;
+                    }
+                } else if !held.is_empty() {
+                    yield Bytes::from(held);
+                }
+            } else if !held.is_empty() {
+                // No re-ask configured (or nothing was withheld): the held
+                // bytes are the stream's own end — release them so the
+                // client sees the tidy close it would have seen unhealed.
+                yield Bytes::from(held);
+            }
+        }
+    };
+    (Box::pin(relayed), serving)
 }
 
 /// What one served request is accounted against.
@@ -1899,6 +1979,14 @@ impl UsageScanner {
         }
     }
 
+    /// Clears one upstream's frames when a replacement stream takes over.
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.dropping = false;
+        self.head = None;
+        self.usage = None;
+    }
+
     /// Reads the chunk's bytes, keeping what the dialect's usage shape needs.
     ///
     /// The line buffer is bounded by [`USAGE_FRAME_CAP`]: a line over the cap
@@ -2140,6 +2228,145 @@ fn json_line(line: &[u8]) -> Option<serde_json::Value> {
 ///   trace line and audit row once, where the non-streaming arm writes
 ///   theirs. Writing them from both halves of the streaming arm wrote each
 ///   row three times, and the audit ledger counted one reply three times.
+#[derive(Clone)]
+struct StreamServing {
+    provider: String,
+    model: Strng,
+    attempts: u16,
+    observation: crate::telemetry::ChainObservation,
+}
+
+#[derive(Clone)]
+enum UsageAttribution {
+    /// Scan usage from the final outer stream.
+    OuterStream,
+    /// Candidate bytes are not accountable unless the heal proves clean.
+    UncommittedCandidate,
+    /// Usage scanned while judging a sibling that proved clean.
+    Transferred(Option<serde_json::Value>),
+}
+
+#[derive(Clone)]
+struct ServingState {
+    serving: Option<StreamServing>,
+    usage: UsageAttribution,
+    generation: u64,
+}
+
+/// Serving identity shared by a continuation relay and its single outer usage tee.
+#[derive(Clone)]
+struct ServingAttribution(Arc<Mutex<ServingState>>);
+
+impl ServingAttribution {
+    fn new(
+        provider: &ProviderId,
+        model: &Strng,
+        attempts: u16,
+        observation: crate::telemetry::ChainObservation,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(ServingState {
+            serving: Some(StreamServing {
+                provider: provider.as_str().to_owned(),
+                model: model.clone(),
+                attempts,
+                observation,
+            }),
+            usage: UsageAttribution::OuterStream,
+            generation: 0,
+        })))
+    }
+
+    /// A deferred body has not selected a serving dispatch yet.
+    fn pending() -> Self {
+        Self(Arc::new(Mutex::new(ServingState {
+            serving: None,
+            usage: UsageAttribution::OuterStream,
+            generation: 0,
+        })))
+    }
+
+    /// Moves accounting to a replacement upstream and invalidates the old scanner frames.
+    fn replace(
+        &self,
+        provider: &ProviderId,
+        model: &Strng,
+        attempts: u16,
+        observation: crate::telemetry::ChainObservation,
+    ) {
+        self.replace_inner(
+            provider,
+            model,
+            attempts,
+            observation,
+            UsageAttribution::OuterStream,
+        );
+    }
+
+    /// Attributes usage scanned while judging a whole-answer replacement stream.
+    fn replace_scanned(
+        &self,
+        provider: &ProviderId,
+        model: &Strng,
+        attempts: u16,
+        observation: crate::telemetry::ChainObservation,
+        usage: Option<serde_json::Value>,
+    ) {
+        self.replace_inner(
+            provider,
+            model,
+            attempts,
+            observation,
+            UsageAttribution::Transferred(usage),
+        );
+    }
+
+    fn replace_inner(
+        &self,
+        provider: &ProviderId,
+        model: &Strng,
+        attempts: u16,
+        observation: crate::telemetry::ChainObservation,
+        usage: UsageAttribution,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.serving = Some(StreamServing {
+            provider: provider.as_str().to_owned(),
+            model: model.clone(),
+            attempts,
+            observation,
+        });
+        state.usage = usage;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Marks whole-answer candidate bytes as not yet accountable to any target.
+    fn begin_candidate(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.usage = UsageAttribution::UncommittedCandidate;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    fn snapshot(&self) -> ServingState {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[derive(Clone)]
+struct ContinuationAccounting {
+    state: AppState,
+    trace_id: String,
+    serving: ServingAttribution,
+}
+
 struct UsageTee {
     /// The upstream stream, wrapped in place inside [`Upstream::stream`].
     inner: Pin<Box<dyn Stream<Item = Bytes> + Send>>,
@@ -2150,8 +2377,9 @@ struct UsageTee {
     /// Accounting name for whoever the gate verified, or the anonymous
     /// sentinel — the same spelling the non-streaming arm records under.
     key_id: String,
-    provider: String,
-    model: Strng,
+    /// Actual serving target, replaceable only by a continuation upstream.
+    serving: ServingAttribution,
+    generation: u64,
     /// The COMBO the client asked for, recorded beside the serving model.
     ///
     /// A different fact from `model`: the model is what the provider answered
@@ -2162,20 +2390,11 @@ struct UsageTee {
     /// The conversation the client named, or `None` when it named none — the
     /// key the cached-prefix row is written under.
     session: Option<String>,
-    /// Carried so the observation reports what the router actually spent, the
-    /// same figure `ar_upstream_attempts_total` counts.
-    attempts: u16,
-    /// Taken when the request dispatched, not when the last frame arrived: a
-    /// duration measured from stream completion is the stream's length, not
-    /// the request's cost. `observe` reports `dispatched.elapsed()` so the
-    /// duration histogram holds the request's full wait, not a zero.
     dispatched: Instant,
     /// `dispatched.elapsed()` at the first chunk the upstream sent — the
     /// stream's time-to-first-byte, which the ledger records as `ttft_ms`.
     /// `None` until a chunk arrives; a stream that ends empty never had one.
     first_byte: Option<std::time::Duration>,
-    /// Terminal chain correlation and work-metric decision.
-    observation: crate::telemetry::ChainObservation,
 }
 
 impl Stream for UsageTee {
@@ -2183,8 +2402,10 @@ impl Stream for UsageTee {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Bytes>> {
         let this = self.get_mut();
+        this.sync_serving();
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(chunk)) => {
+                this.sync_serving();
                 if this.first_byte.is_none() {
                     this.first_byte = Some(this.dispatched.elapsed());
                 }
@@ -2192,6 +2413,7 @@ impl Stream for UsageTee {
                 Poll::Ready(Some(chunk))
             }
             Poll::Ready(None) => {
+                this.sync_serving();
                 // The stream may end without a final newline; the scanner reads
                 // that trailing partial line as a complete one, so a usage
                 // frame the upstream did send is not lost to its last byte.
@@ -2205,29 +2427,39 @@ impl Stream for UsageTee {
 }
 
 impl UsageTee {
+    /// Drops the previous upstream's usage frames when a continuation replaces it.
+    fn sync_serving(&mut self) {
+        let state = self.serving.snapshot();
+        if state.generation != self.generation {
+            self.scanner.reset();
+            self.first_byte = None;
+            self.generation = state.generation;
+        }
+    }
+
     /// The same observation [`read_and_record`] makes for a buffered reply.
     ///
     /// Split out so the streaming arm reaches `metrics.work` too: `record` runs
     /// on the last poll, which is the only moment a stream's usage is knowable,
     /// and the headers carrying the counts are already gone by then.
-    fn observe(&self, usage: &serde_json::Value) {
+    fn observe(&self, usage: &serde_json::Value, serving: &StreamServing) {
         let meta = ResponseMeta::from_upstream(
             &self.state.config.prices,
-            &self.provider,
-            &self.model,
+            &serving.provider,
+            &serving.model,
             usage,
         );
         self.state.metrics.work.observe(&ar_obs::Request {
-            provider: &self.provider,
+            provider: &serving.provider,
             family: price_family(&meta),
-            decision: self
+            decision: serving
                 .observation
                 .decision
                 .unwrap_or(ar_obs::Decision::Primary),
             cache: ar_obs::Cache::Miss,
             queue: ar_obs::Queue::Direct,
             queue_pos: 0,
-            attempts: self.attempts,
+            attempts: serving.attempts,
             tokens_in: u64::from(meta.tokens_in()),
             tokens_out: u64::from(meta.tokens_out()),
             cost_micros: meta.cost().usd.micros,
@@ -2239,7 +2471,7 @@ impl UsageTee {
     /// The streamed arm's half of [`record_obs`], with the same split: full
     /// figure in the trace line, bounded tuple in the audit row. Takes the
     /// already-parsed usage rather than re-reading the retained frames.
-    fn record_obs(&self, usage: &serde_json::Value) {
+    fn record_obs(&self, usage: &serde_json::Value, serving: &StreamServing) {
         if self.state.obs.is_none() {
             return;
         }
@@ -2247,18 +2479,18 @@ impl UsageTee {
         // trace and audit rows read 0 for every stream without it.
         let meta = ResponseMeta::from_upstream(
             &self.state.config.prices,
-            &self.provider,
-            &self.model,
+            &serving.provider,
+            &serving.model,
             usage,
         )
         .with_latency(self.dispatched.elapsed());
         record_obs(
             &self.state,
             Some(&self.key_id),
-            &self.provider,
-            &self.model,
+            &serving.provider,
+            &serving.model,
             &meta,
-            self.attempts,
+            serving.attempts,
         );
     }
 
@@ -2266,16 +2498,25 @@ impl UsageTee {
     /// reads frame content, on the last poll, after every byte has been
     /// relayed.
     fn record(&self) {
-        let Some(usage) = self.scanner.usage() else {
+        let state = self.serving.snapshot();
+        let Some(serving) = state.serving else {
             return;
         };
-        self.observe(&usage);
+        let usage = match state.usage {
+            UsageAttribution::OuterStream => self.scanner.usage(),
+            UsageAttribution::UncommittedCandidate => None,
+            UsageAttribution::Transferred(usage) => usage,
+        };
+        let Some(usage) = usage else {
+            return;
+        };
+        self.observe(&usage, &serving);
         // The trace line and the audit row are written once, here: `observe`
         // writes the metric, and this is the one place the write path runs.
         // Writing them from both halves wrote each row three times for one
         // streamed request, and the audit ledger then counted the same reply
         // three times over.
-        self.record_obs(&usage);
+        self.record_obs(&usage, &serving);
         // The cached-prefix row, from the same usage the ledger just read: a
         // reply reports the count once, so this is the only moment the signal
         // exists. `None` when the client named no session, which keeps the
@@ -2285,8 +2526,8 @@ impl UsageTee {
             if cached > 0 {
                 self.state.prefixes.record(
                     session,
-                    &ProviderId::new(&self.provider),
-                    &self.model,
+                    &ProviderId::new(&serving.provider),
+                    &serving.model,
                     cached,
                 );
             }
@@ -2296,8 +2537,8 @@ impl UsageTee {
         };
         let who = ar_tokens::Who {
             key_id: &self.key_id,
-            provider: &self.provider,
-            model: &self.model,
+            provider: &serving.provider,
+            model: &serving.model,
             combo: &self.combo,
         };
         let duration_ms = u64::try_from(self.dispatched.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2312,7 +2553,7 @@ impl UsageTee {
             &self.state.config.prices,
             duration_ms,
             ttft_ms,
-            self.observation.serving.as_ref(),
+            serving.observation.serving.as_ref(),
         ) {
             // Same contract as the non-streaming arm: never fail the client.
             tracing::warn!(%error, "usage ledger write failed for a streamed reply");
@@ -2378,7 +2619,7 @@ fn account_stream(
     session: Option<&str>,
     dispatched: Instant,
     observation: &crate::telemetry::ChainObservation,
-) {
+) -> Option<ServingAttribution> {
     // Before the destructure below, which holds the outcome's borrow.
     let attempts = outcome.attempts();
     let AttemptOutcome::Succeeded {
@@ -2388,8 +2629,9 @@ fn account_stream(
         ..
     } = outcome
     else {
-        return;
+        return None;
     };
+    let serving = ServingAttribution::new(provider, model, attempts, observation.clone());
     // No guard: /metrics is unconditional, so a streamed reply always needs
     // observing, and gating the tee on the (optional) ledger meant a no-ledger
     // config recorded no streamed usage at all. The ledger write inside
@@ -2402,16 +2644,15 @@ fn account_stream(
         state: state.clone(),
         key_id: key_id.unwrap_or("anonymous").to_owned(),
         session: session.map(str::to_owned),
-        provider: provider.as_str().to_owned(),
+        serving: serving.clone(),
+        generation: 0,
         // `Arc<str>` copy is a refcount bump; `to_owned` on the borrowed tail
         // of the destructure would allocate a second one for nothing.
-        model: model.clone(),
         combo: combo.to_owned(),
-        attempts,
         dispatched,
         first_byte: None,
-        observation: observation.clone(),
     });
+    Some(serving)
 }
 
 /// Runs one `pipeline` request: each target is a stage, in order.
@@ -2794,6 +3035,7 @@ pub(crate) struct Continuation {
     pub(crate) resilience_cfg: ar_route::AttemptResilience,
     pub(crate) deadline_budget: Duration,
     pub(crate) requested_model: Strng,
+    accounting: Option<ContinuationAccounting>,
 }
 
 /// The assistant text a streamed OpenAI chat reply had already sent, read from its
@@ -3160,6 +3402,7 @@ fn heal_reask(plan: &Continuation) -> (ChunkStream, CutFlag) {
     let max_attempts = plan.max_attempts;
     let resilience_cfg = plan.resilience_cfg;
     let budget = plan.deadline_budget;
+    let accounting = plan.accounting.clone();
     let relayed: ChunkStream = Box::pin(async_stream::stream! {
         // A sibling that answers with nothing has just charged its provider's
         // breaker and cooled its keys inside the sweep, so the next sweep
@@ -3172,10 +3415,18 @@ fn heal_reask(plan: &Continuation) -> (ChunkStream, CutFlag) {
             let mut canonical =
                 CanonicalRequest::new(&model, body.clone()).with_stream(true);
             canonical.deadline = Some(ar_route::Deadline::from_now(budget));
+            let telemetry = accounting.as_ref().map(|accounting| {
+                crate::telemetry::start(&accounting.trace_id, &canonical)
+            });
+            let observer = telemetry.clone().zip(accounting.as_ref()).map(
+                |(telemetry, accounting)| {
+                    crate::telemetry::ObserveOnDrop::new(&accounting.state, telemetry)
+                },
+            );
             let outcome = deadline_timeout(
                 canonical.deadline,
                 budget,
-                ar_route::attempt_loop_full(
+                ar_route::attempt_loop_observed(
                     &canonical,
                     &chain,
                     exec.as_ref(),
@@ -3183,17 +3434,33 @@ fn heal_reask(plan: &Continuation) -> (ChunkStream, CutFlag) {
                     Some(lkgp.as_ref()),
                     max_attempts,
                     Some(resilience_cfg),
+                    telemetry,
                 ),
             )
             .await;
-            let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = outcome else {
+            let observation = observer
+                .as_ref()
+                .map(|observer| observer.observe())
+                .unwrap_or_default();
+            let Ok(Ok(AttemptOutcome::Succeeded {
+                provider,
+                model: served_model,
+                attempts,
+                upstream,
+                ..
+            })) = outcome
+            else {
                 out.store(true, std::sync::atomic::Ordering::SeqCst);
                 return;
             };
+            if let Some(accounting) = &accounting {
+                accounting.serving.begin_candidate();
+            }
             let mut sibling = upstream.stream;
             let mut tail = StreamTail::default();
             let mut sent = SentText::default();
             let mut held_error: Vec<u8> = Vec::new();
+            let mut usage_scanner = UsageScanner::new(Dialect::OpenAi);
             while let Some(chunk) = sibling.next().await {
                 sent.feed(&chunk);
                 if sent.text.is_empty() && chunk_is_error_only(&chunk) {
@@ -3202,6 +3469,7 @@ fn heal_reask(plan: &Continuation) -> (ChunkStream, CutFlag) {
                 }
                 held_error.clear();
                 if let Some(piece) = tail.feed(&chunk) {
+                    usage_scanner.feed(&piece);
                     yield piece;
                 }
             }
@@ -3211,7 +3479,21 @@ fn heal_reask(plan: &Continuation) -> (ChunkStream, CutFlag) {
             if !sibling_cut {
                 // A sibling answered, so its own end is the one that closes
                 // the reply.
-                if let Some(piece) = tail.release() {
+                let end = tail.release();
+                if let Some(piece) = &end {
+                    usage_scanner.feed(piece);
+                }
+                usage_scanner.finish();
+                if let Some(accounting) = &accounting {
+                    accounting.serving.replace_scanned(
+                        &provider,
+                        &served_model,
+                        attempts,
+                        observation,
+                        usage_scanner.usage(),
+                    );
+                }
+                if let Some(piece) = end {
                     yield piece;
                 }
                 return;
@@ -3239,6 +3521,7 @@ fn heal_reask(plan: &Continuation) -> (ChunkStream, CutFlag) {
 fn resumed(stream: ChunkStream, cut: CutFlag, plan: Continuation) -> (ChunkStream, CutFlag) {
     let ends_cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let out = Arc::clone(&ends_cut);
+    let accounting = plan.accounting.clone();
     let relayed: ChunkStream = Box::pin(async_stream::stream! {
         let mut sent = SentText::default();
         let mut tail = StreamTail::default();
@@ -3323,13 +3606,41 @@ fn resumed(stream: ChunkStream, cut: CutFlag, plan: Continuation) -> (ChunkStrea
             return;
         };
         let canonical = CanonicalRequest::new(&target.model, body).with_stream(true);
-        let upstream = match plan.exec.post_chat(&target.provider, &canonical).await {
+        let (upstream, observation) = if let Some(accounting) = &accounting {
+            let telemetry = crate::telemetry::start(&accounting.trace_id, &canonical);
+            let observer = crate::telemetry::ObserveOnDrop::new(
+                &accounting.state,
+                telemetry.clone(),
+            );
+            let result = ar_route::dispatch_direct_observed(
+                plan.exec.as_ref(),
+                &target.provider,
+                &canonical,
+                telemetry,
+            )
+            .await;
+            (result, observer.observe())
+        } else {
+            (
+                plan.exec.post_chat(&target.provider, &canonical).await,
+                crate::telemetry::ChainObservation::default(),
+            )
+        };
+        let upstream = match upstream {
             Ok(upstream) if upstream.status.is_success() => upstream,
             _ => {
                 out.store(true, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         };
+        if let Some(accounting) = &accounting {
+            accounting.serving.replace(
+                &target.provider,
+                &target.model,
+                1,
+                observation,
+            );
+        }
         let mut second = upstream.stream;
         let mut second_sent = SentText::default();
         let mut held_error: Vec<u8> = Vec::new();
@@ -3426,15 +3737,30 @@ fn reframed_body(
 /// The continuation a streamed reply may take, when one is allowed. The first
 /// later target on the chain that is marked `continue_on_cut` and speaks OpenAI
 /// takes over. See [`Continuation`] for the conditions.
-fn continuation_for(
-    state: &AppState,
-    plan: &RoutePlan,
-    served: Option<&ProviderId>,
+struct ContinuationInput<'a> {
+    state: &'a AppState,
+    plan: &'a RoutePlan,
+    served: Option<&'a ProviderId>,
     dialect: Dialect,
     stream: bool,
-    body: &Bytes,
-    requested_model: &Strng,
-) -> Option<Continuation> {
+    body: &'a Bytes,
+    requested_model: &'a Strng,
+    trace_id: &'a str,
+    serving: Option<ServingAttribution>,
+}
+
+fn continuation_for(input: ContinuationInput<'_>) -> Option<Continuation> {
+    let ContinuationInput {
+        state,
+        plan,
+        served,
+        dialect,
+        stream,
+        body,
+        requested_model,
+        trace_id,
+        serving,
+    } = input;
     if !stream || !matches!(dialect, Dialect::OpenAi) {
         return None;
     }
@@ -3491,6 +3817,11 @@ fn continuation_for(
         resilience_cfg,
         deadline_budget: state.config.stream_deadline(requested_model.as_ref()),
         requested_model: requested_model.clone(),
+        accounting: serving.map(|serving| ContinuationAccounting {
+            state: state.clone(),
+            trace_id: trace_id.to_owned(),
+            serving,
+        }),
     })
 }
 
@@ -5927,16 +6258,16 @@ mod tests {
     use super::{
         CACHE_HEADER, COMPRESSION_ECHO, CacheControl, CutRecord, DENY_HEADER, Dialect,
         FALLBACK_ATTEMPTS_HEADER, FailNote, FailureSink, Keepalive, LATENCY_MS_HEADER,
-        MODEL_HEADER, PROVIDER_HEADER, RESPONSE_COST_HEADER, SAVINGS_TOKENS_HEADER, Stages,
-        TOKENS_IN_HEADER, TOKENS_OUT_HEADER, TOKENS_PER_SECOND_HEADER, USAGE_FRAME_CAP,
-        UsageScanner, UsageTee, VERSION_HEADER, accept_forces_stream, build_chain, card_json,
-        completion_seen, declares_stream, decorate, epoch_now, error, error_because, kind_for,
-        model, models_head, not_found, note_failure, outcome_label, require_json, resolve, status,
-        unknown_model,
+        MODEL_HEADER, PROVIDER_HEADER, RESPONSE_COST_HEADER, SAVINGS_TOKENS_HEADER,
+        ServingAttribution, Stages, TOKENS_IN_HEADER, TOKENS_OUT_HEADER, TOKENS_PER_SECOND_HEADER,
+        USAGE_FRAME_CAP, UsageScanner, UsageTee, VERSION_HEADER, accept_forces_stream, build_chain,
+        card_json, completion_seen, declares_stream, decorate, epoch_now, error, error_because,
+        kind_for, model, models_head, not_found, note_failure, outcome_label, require_json,
+        resolve, status, unknown_model,
     };
     use super::{
-        Continuation, ContinuationTarget, SentText, StreamTail, chunk_is_done_only,
-        chunk_is_error_only, resume_body, resumed,
+        Continuation, ContinuationAccounting, ContinuationTarget, DeferredRelay, SentText,
+        StreamTail, chunk_is_done_only, chunk_is_error_only, deferred_relay, resume_body, resumed,
     };
     use crate::app::{AppState, Components};
     use crate::config::{ComboTarget, ServerConfig};
@@ -5950,6 +6281,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use axum::response::Response;
     use bytes::Bytes;
+    use futures::StreamExt;
 
     fn candidate(provider: &str) -> ar_route::Candidate {
         ar_route::Candidate::new(ProviderId::new(provider), "m")
@@ -8918,13 +9250,16 @@ mod tests {
             state,
             key_id: "anonymous".to_owned(),
             session: Some("sess-x".to_owned()),
-            provider: "soak-stub".to_owned(),
-            model: Strng::from("m"),
+            serving: ServingAttribution::new(
+                &ProviderId::new("soak-stub"),
+                &Strng::from("m"),
+                2,
+                crate::telemetry::ChainObservation::default(),
+            ),
+            generation: 0,
             combo: "combo-under-test".to_owned(),
-            attempts: 2,
             dispatched: Instant::now(),
             first_byte: None,
-            observation: crate::telemetry::ChainObservation::default(),
         };
         // Drain to the terminal poll, which is when `record` runs.
         block_on_stream(&mut tee);
@@ -10497,6 +10832,221 @@ mod tests {
         seen: Mutex<Vec<String>>,
     }
 
+    enum DeferredReply {
+        Chunks(Vec<Bytes>),
+        Pending,
+    }
+
+    struct DeferredExec {
+        replies: Mutex<Vec<DeferredReply>>,
+        calls: Mutex<usize>,
+    }
+
+    impl DeferredExec {
+        fn new(replies: Vec<DeferredReply>) -> Self {
+            Self {
+                replies: Mutex::new(replies),
+                calls: Mutex::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *self
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    impl ArExec for DeferredExec {
+        fn post_chat<'a>(
+            &'a self,
+            _provider: &'a ProviderId,
+            _canonical: &'a CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Upstream, ExecError>> + Send + 'a>> {
+            let mut calls = self
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *calls += 1;
+            drop(calls);
+            let reply = self
+                .replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(0);
+            Box::pin(async move {
+                match reply {
+                    DeferredReply::Chunks(chunks) => {
+                        Ok(Upstream::success(Box::pin(futures::stream::iter(chunks))))
+                    }
+                    DeferredReply::Pending => futures::future::pending().await,
+                }
+            })
+        }
+
+        fn post_media<'a>(
+            &'a self,
+            _provider: &'a ProviderId,
+            _model: Option<&'a str>,
+            _endpoint: &'a str,
+            _content_type: &'a str,
+            _body: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<MediaReply, ExecError>> + Send + 'a>> {
+            Box::pin(async move {
+                Err(ExecError::Transport(
+                    "no media dispatch in this fixture".to_owned(),
+                ))
+            })
+        }
+    }
+
+    fn deferred_input(state: &AppState, exec: Arc<DeferredExec>, trace_id: &str) -> DeferredRelay {
+        DeferredRelay {
+            state: state.clone(),
+            trace_id: trace_id.to_owned(),
+            canonical: CanonicalRequest::new(
+                "combo",
+                Bytes::from_static(
+                    br#"{"model":"combo","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                ),
+            )
+            .with_stream(true),
+            chain: vec![ar_route::ChainTarget::new(
+                ProviderId::new("p1"),
+                Strng::from("m1"),
+            )],
+            exec,
+            resilience: Arc::new(ar_route::Resilience::new()),
+            lkgp: Arc::new(ar_route::LkgpPins::new()),
+            max_attempts: 0,
+            resilience_cfg: ar_route::AttemptResilience::full(),
+            budget: Duration::from_secs(30),
+        }
+    }
+
+    fn deferred_tee(
+        state: AppState,
+        relay: ChunkStream,
+        serving: ServingAttribution,
+    ) -> ChunkStream {
+        Box::pin(UsageTee {
+            inner: relay,
+            scanner: UsageScanner::new(Dialect::OpenAi),
+            state,
+            key_id: "anonymous".to_owned(),
+            serving,
+            generation: 0,
+            combo: "combo".to_owned(),
+            session: None,
+            dispatched: Instant::now(),
+            first_byte: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_deferred_reask_usage_joins_the_fresh_replacement_chain() {
+        let ledger = Arc::new(Mutex::new(
+            ar_tokens::Ledger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let state = routed_with_ledger(Arc::new(CannedExec(vec![])), Arc::clone(&ledger));
+        let exec = Arc::new(DeferredExec::new(vec![
+            DeferredReply::Chunks(vec![Bytes::from_static(b"data: [DONE]\n\n")]),
+            DeferredReply::Chunks(vec![
+                openai_frame("replacement"),
+                usage_frame(5, 2),
+                Bytes::from_static(b"data: [DONE]\n\n"),
+            ]),
+        ]));
+        let (relay, serving) = deferred_relay(deferred_input(&state, exec, "trace-deferred-reask"));
+        let body = deferred_tee(state, relay, serving)
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert!(String::from_utf8_lossy(&body).contains("replacement"));
+
+        let ledger = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let report = ledger.report(10).expect("usage report");
+        assert_eq!(report.rows.len(), 1, "one final re-ask row: {report:?}");
+        assert_eq!(report.rows[0].total_tokens, 7);
+        assert_eq!(report.rows[0].provider, "p1");
+        assert_eq!(report.rows[0].model, "m1");
+        let correlation = ledger
+            .usage_correlation(1)
+            .expect("correlation read")
+            .expect("usage row");
+        assert_eq!(
+            correlation.trace_id.as_deref(),
+            Some("trace-deferred-reask")
+        );
+        let chain_ids = ledger
+            .chain_ids_for_trace("trace-deferred-reask")
+            .expect("trace chains");
+        assert_eq!(
+            chain_ids.len(),
+            2,
+            "initial and re-ask chains: {chain_ids:?}"
+        );
+        assert_ne!(chain_ids[0], chain_ids[1]);
+        assert_eq!(correlation.chain_id.as_deref(), Some(chain_ids[1].as_str()));
+        let dispatch_seq = correlation.serving_dispatch_seq.expect("serving dispatch");
+        let dispatches = ledger
+            .dispatches_for_chain("trace-deferred-reask", &chain_ids[1])
+            .expect("re-ask dispatches");
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].record.dispatch_seq, dispatch_seq);
+        assert_eq!(dispatches[0].record.provider, "p1");
+        assert_eq!(dispatches[0].record.model, "m1");
+        assert_eq!(
+            dispatches[0].record.outcome,
+            ar_tokens::DispatchOutcome::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_deferred_call_terminates_telemetry_without_usage() {
+        let ledger = Arc::new(Mutex::new(
+            ar_tokens::Ledger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let state = routed_with_ledger(Arc::new(CannedExec(vec![])), Arc::clone(&ledger));
+        let exec = Arc::new(DeferredExec::new(vec![DeferredReply::Pending]));
+        let (relay, serving) = deferred_relay(deferred_input(
+            &state,
+            Arc::clone(&exec),
+            "trace-deferred-drop",
+        ));
+        let tee = deferred_tee(state, relay, serving);
+        let task = tokio::spawn(async move { tee.collect::<Vec<_>>().await });
+        for _ in 0..100 {
+            if exec.calls() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(exec.calls(), 1, "the deferred dispatch started");
+        task.abort();
+        assert!(task.await.expect_err("cancelled body").is_cancelled());
+
+        let ledger = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(ledger.report(10).expect("usage report").rows.is_empty());
+        let chain_ids = ledger
+            .chain_ids_for_trace("trace-deferred-drop")
+            .expect("trace chains");
+        assert_eq!(chain_ids.len(), 1);
+        let dispatches = ledger
+            .dispatches_for_chain("trace-deferred-drop", &chain_ids[0])
+            .expect("cancelled dispatches");
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(
+            dispatches[0].record.outcome,
+            ar_tokens::DispatchOutcome::Aborted
+        );
+    }
+
     impl ArExec for ResumeExec {
         fn post_chat<'a>(
             &'a self,
@@ -10568,6 +11118,7 @@ mod tests {
             resilience_cfg: ar_route::AttemptResilience::default(),
             deadline_budget: Duration::from_secs(30),
             requested_model: Strng::from("combo"),
+            accounting: None,
         };
         let cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(true));
         (Box::pin(futures::stream::iter(frames)), cut, plan, exec)
@@ -11015,10 +11566,169 @@ mod tests {
             resilience_cfg: ar_route::AttemptResilience::default(),
             deadline_budget: Duration::from_secs(30),
             requested_model: Strng::from("combo"),
+            accounting: None,
         };
         // Not cut: the upstream reported a normal end of stream.
         let cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         (Box::pin(futures::stream::iter(body)), cut, plan, exec)
+    }
+
+    fn usage_frame(prompt: u64, completion: u64) -> Bytes {
+        Bytes::from(format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "choices": [],
+                "usage": {"prompt_tokens": prompt, "completion_tokens": completion}
+            })
+        ))
+    }
+
+    /// Runs a continuation through the same single outer tee the HTTP path uses.
+    fn accounted_continuation(
+        first: ChunkStream,
+        cut: CutFlag,
+        mut plan: Continuation,
+        state: AppState,
+    ) -> (ChunkStream, CutFlag) {
+        let serving = ServingAttribution::new(
+            &ProviderId::new("p1"),
+            &Strng::from("m1"),
+            1,
+            crate::telemetry::ChainObservation::default(),
+        );
+        plan.accounting = Some(ContinuationAccounting {
+            state: state.clone(),
+            trace_id: "trace-continuation".to_owned(),
+            serving: serving.clone(),
+        });
+        let (inner, ends_cut) = resumed(first, cut, plan);
+        (
+            Box::pin(UsageTee {
+                inner,
+                scanner: UsageScanner::new(Dialect::OpenAi),
+                state,
+                key_id: "anonymous".to_owned(),
+                serving,
+                generation: 0,
+                combo: "combo".to_owned(),
+                session: None,
+                dispatched: Instant::now(),
+                first_byte: None,
+            }),
+            ends_cut,
+        )
+    }
+
+    fn assert_continuation_row(ledger: &Mutex<ar_tokens::Ledger>, expected_tokens: u32) {
+        let row = only_row(ledger).expect("one final continuation usage row");
+        assert_eq!(row.total_tokens, expected_tokens);
+        assert_eq!(row.provider, "p2");
+        assert_eq!(row.model, "m2");
+        let ledger = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let correlation = ledger
+            .usage_correlation(1)
+            .expect("correlation read")
+            .expect("usage row");
+        assert_eq!(correlation.trace_id.as_deref(), Some("trace-continuation"));
+        let chain_id = correlation.chain_id.as_deref().expect("chain id");
+        let dispatch_seq = correlation.serving_dispatch_seq.expect("serving dispatch");
+        let dispatches = ledger
+            .dispatches_for_chain("trace-continuation", chain_id)
+            .expect("chain dispatches");
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].record.dispatch_seq, dispatch_seq);
+        assert_eq!(dispatches[0].record.provider, "p2");
+        assert_eq!(dispatches[0].record.model, "m2");
+        assert_eq!(
+            dispatches[0].record.outcome,
+            ar_tokens::DispatchOutcome::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn a_healed_stream_records_only_the_replacement_usage_and_dispatch() {
+        let ledger = Arc::new(Mutex::new(
+            ar_tokens::Ledger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let state = routed_with_ledger(Arc::new(CannedExec(vec![])), Arc::clone(&ledger));
+        let second = Upstream::success(Box::pin(futures::stream::iter(vec![
+            openai_frame("healed"),
+            usage_frame(5, 2),
+            Bytes::from("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"),
+            Bytes::from("data: [DONE]\n\n"),
+        ])));
+        let (first, cut, plan, _) = clean_end(vec![usage_frame(99, 40)], Some(second));
+        let (tee, ends_cut) = accounted_continuation(first, cut, plan, state);
+        let _ = tee.collect::<Vec<_>>().await;
+        assert!(!ends_cut.load(std::sync::atomic::Ordering::SeqCst));
+        assert_continuation_row(&ledger, 7);
+    }
+
+    #[tokio::test]
+    async fn a_prefill_continuation_records_its_direct_serving_dispatch() {
+        let ledger = Arc::new(Mutex::new(
+            ar_tokens::Ledger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let state = routed_with_ledger(Arc::new(CannedExec(vec![])), Arc::clone(&ledger));
+        let second = Upstream::success(Box::pin(futures::stream::iter(vec![
+            openai_frame("lo"),
+            usage_frame(3, 4),
+            Bytes::from("data: [DONE]\n\n"),
+        ])));
+        let (first, cut, plan, _) =
+            cut_after(vec![openai_frame("Hel"), usage_frame(80, 30)], Some(second));
+        let (tee, ends_cut) = accounted_continuation(first, cut, plan, state);
+        let _ = tee.collect::<Vec<_>>().await;
+        assert!(!ends_cut.load(std::sync::atomic::Ordering::SeqCst));
+        assert_continuation_row(&ledger, 7);
+    }
+
+    #[tokio::test]
+    async fn a_failed_heal_does_not_record_uncommitted_candidate_usage() {
+        let ledger = Arc::new(Mutex::new(
+            ar_tokens::Ledger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let state = routed_with_ledger(Arc::new(CannedExec(vec![])), Arc::clone(&ledger));
+        let candidate = Upstream::success(Box::pin(futures::stream::iter(vec![
+            openai_frame("partial candidate"),
+            usage_frame(50, 20),
+        ])));
+        let (first, cut, plan, _) = clean_end(vec![usage_frame(99, 40)], Some(candidate));
+        let (tee, ends_cut) = accounted_continuation(first, cut, plan, state);
+        let _ = tee.collect::<Vec<_>>().await;
+        assert!(ends_cut.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(only_row(&ledger).is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_before_its_terminal_poll_records_no_usage() {
+        let ledger = Arc::new(Mutex::new(
+            ar_tokens::Ledger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let state = routed_with_ledger(Arc::new(CannedExec(vec![])), Arc::clone(&ledger));
+        let serving = ServingAttribution::new(
+            &ProviderId::new("p"),
+            &Strng::from("m"),
+            1,
+            crate::telemetry::ChainObservation::default(),
+        );
+        let mut tee = UsageTee {
+            inner: Box::pin(futures::stream::iter(vec![usage_frame(11, 7)])),
+            scanner: UsageScanner::new(Dialect::OpenAi),
+            state,
+            key_id: "anonymous".to_owned(),
+            serving,
+            generation: 0,
+            combo: "m".to_owned(),
+            session: None,
+            dispatched: Instant::now(),
+            first_byte: None,
+        };
+        let _ = tee.next().await;
+        drop(tee);
+        assert!(only_row(&ledger).is_none());
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! finish quickly; the production value is seconds.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ar_route::{ArExec, CanonicalRequest, ExecError, MediaReply, ProviderId, Strategy, Upstream};
@@ -86,6 +86,9 @@ impl ArExec for SlowSuccessExec {
             tokio::time::sleep(delay).await;
             Ok(Upstream::success(Box::pin(futures::stream::iter(vec![
                 Bytes::from_static(b"data: {\"choices\":[]}\n\n"),
+                Bytes::from_static(
+                    b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n",
+                ),
                 Bytes::from_static(b"data: [DONE]\n\n"),
             ]))))
         })
@@ -153,6 +156,42 @@ fn server_with_resilience(
     crate::app::app(state)
 }
 
+fn server_with_ledger(
+    exec: Arc<dyn ArExec>,
+    window: Option<Duration>,
+    ledger: Arc<Mutex<ar_tokens::Ledger>>,
+) -> axum::Router {
+    use crate::config::{ComboTarget, RouteCombo, ServerConfig};
+    use crate::exec::ProviderConfig;
+
+    let mut config = ServerConfig::single(
+        0,
+        Strategy::Priority,
+        vec![
+            ProviderConfig::new(ProviderId::new("p"), "http://127.0.0.1:1/v1", "k").with_model("m"),
+        ],
+    );
+    config.combos = vec![RouteCombo::new(
+        "m",
+        Strategy::Priority,
+        vec![ComboTarget::new(ProviderId::new("p"), "m")],
+    )];
+    config.deferred_headers = window;
+    config.resilience = ar_route::AttemptResilience::full();
+    let state = crate::app::Components {
+        config,
+        exec,
+        ledger: Some(ledger),
+        ..crate::app::Components::unconfigured(ServerConfig::single(
+            0,
+            Strategy::Priority,
+            Vec::new(),
+        ))
+    }
+    .into_state();
+    crate::app::app(state)
+}
+
 /// A streaming chat request.
 fn chat() -> axum::http::Request<Body> {
     axum::http::Request::builder()
@@ -189,6 +228,68 @@ async fn body_of(response: axum::response::Response) -> String {
         .await
         .expect("body reads");
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn a_deferred_stream_correlates_usage_to_its_serving_dispatch() {
+    let ledger = Arc::new(Mutex::new(
+        ar_tokens::Ledger::open_in_memory().expect("in-memory ledger"),
+    ));
+    let app = server_with_ledger(
+        Arc::new(SlowSuccessExec {
+            delay: Duration::from_millis(120),
+        }),
+        Some(WINDOW),
+        Arc::clone(&ledger),
+    );
+    let response = drive(&app, chat()).await;
+    let trace_id = response
+        .headers()
+        .get(crate::app::TRACE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .expect("trace header")
+        .to_owned();
+    let body = body_of(response).await;
+    assert!(body.contains("[DONE]"), "deferred answer relayed: {body}");
+
+    let ledger = ledger
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let report = ledger.report(10).expect("usage report");
+    assert_eq!(report.rows.len(), 1, "one deferred usage row: {report:?}");
+    assert_eq!(report.rows[0].total_tokens, 18);
+    assert_eq!(report.rows[0].provider, "p");
+    assert_eq!(report.rows[0].model, "m");
+    let correlation = ledger
+        .usage_correlation(1)
+        .expect("correlation read")
+        .expect("usage row");
+    assert_eq!(correlation.trace_id.as_deref(), Some(trace_id.as_str()));
+    let chain_id = correlation.chain_id.as_deref().expect("chain id");
+    let dispatch_seq = correlation.serving_dispatch_seq.expect("serving dispatch");
+    let chain_ids = ledger.chain_ids_for_trace(&trace_id).expect("trace chains");
+    assert_eq!(
+        chain_ids.len(),
+        2,
+        "cancelled and deferred chains: {chain_ids:?}"
+    );
+    assert_eq!(
+        chain_ids
+            .iter()
+            .filter(|id| id.as_str() == chain_id)
+            .count(),
+        1,
+        "usage names the deferred chain: {chain_ids:?}"
+    );
+    let dispatches = ledger
+        .dispatches_for_chain(&trace_id, chain_id)
+        .expect("chain dispatches");
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].record.dispatch_seq, dispatch_seq);
+    assert_eq!(
+        dispatches[0].record.outcome,
+        ar_tokens::DispatchOutcome::Succeeded
+    );
 }
 
 /// The safety property: a failure that arrives *quickly* keeps its real

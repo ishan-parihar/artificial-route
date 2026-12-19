@@ -2165,6 +2165,57 @@ async fn dispatch_observed<E: Executor + ?Sized>(
     }
 }
 
+/// Observes exactly one direct executor call, with no retry, cooldown, or breaker policy.
+///
+/// This is for continuation paths that already chose their target and must keep that
+/// dispatch behavior while gaining the same payload-free correlation as an attempt loop.
+pub async fn dispatch_direct_observed<E: Executor + ?Sized>(
+    exec: &E,
+    provider: &ProviderId,
+    canonical: &CanonicalRequest,
+    telemetry: AttemptTelemetry,
+) -> Result<crate::contract::Upstream, ExecError> {
+    let mut finalizer = ChainFinalizer::new(telemetry.clone());
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed = dispatch_observed(
+        exec,
+        provider,
+        canonical,
+        &Some(telemetry.clone()),
+        slot,
+        1,
+        0,
+        ChainTargetRole::Target,
+        DispatchKind::Target,
+        DropOutcome::Aborted,
+    )
+    .await;
+    if let Some(ticket) = &observed.ticket {
+        match &observed.result {
+            Ok(upstream) => {
+                let status = upstream.status.as_u16();
+                ticket.finish(
+                    if upstream.status.is_success() {
+                        DispatchOutcome::Succeeded
+                    } else {
+                        DispatchOutcome::Failed
+                    },
+                    status,
+                    Some(if upstream.status.is_success() {
+                        "success"
+                    } else {
+                        "http_error"
+                    }),
+                );
+            }
+            Err(ExecError::Aborted | ExecError::Transport(_)) => {}
+        }
+    }
+    telemetry.complete_direct(provider, canonical.model.as_ref(), &observed.result);
+    finalizer.responded();
+    observed.result
+}
+
 /// Clears the session's pin when the pin names the provider that just failed.
 ///
 /// A pin that outlives the provider it names is a routing bug that reports

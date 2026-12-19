@@ -90,7 +90,7 @@ pub use attempt::{
 };
 pub use attempt::{
     attempt_loop_capped, attempt_loop_capped_with_pins, attempt_loop_full, attempt_loop_observed,
-    attempt_loop_with_pins,
+    attempt_loop_with_pins, dispatch_direct_observed,
 };
 pub use auto::{
     AUTO_VARIANTS, AccountTier, AutoCandidate, AutoCombo, AutoSelector, AutoVariant, CircuitState,

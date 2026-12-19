@@ -387,6 +387,43 @@ impl AttemptTelemetry {
         self.complete_inner(None, Some((None, "attempt_loop_cancelled")));
     }
 
+    /// Completes a chain containing one direct dispatch, without running an attempt loop.
+    pub fn complete_direct(
+        &self,
+        provider: &ProviderId,
+        model: &str,
+        result: &Result<crate::contract::Upstream, crate::contract::ExecError>,
+    ) {
+        let mut state = self.lock();
+        if state.chain.outcome.is_some() {
+            return;
+        }
+        state.chain.ended_us = Some(self.offset());
+        state.chain.attempts = 1;
+        state.chain.provider = Some(provider.clone());
+        state.chain.model = Some(Strng::from(bounded(model, 160)));
+        match result {
+            Ok(upstream) if upstream.status.is_success() => {
+                state.chain.outcome = Some(ChainOutcome::Succeeded);
+                state.chain.status = Some(upstream.status.as_u16());
+            }
+            Ok(upstream) => {
+                state.chain.outcome = Some(ChainOutcome::Failover);
+                state.chain.status = Some(upstream.status.as_u16());
+            }
+            Err(crate::contract::ExecError::Aborted) => {
+                state.chain.outcome = Some(ChainOutcome::Aborted);
+                state.chain.status = Some(499);
+                state.chain.classifier_rule = Some("client_disconnected");
+            }
+            Err(_) => {
+                state.chain.outcome = Some(ChainOutcome::Failover);
+                state.chain.status = Some(502);
+                state.chain.classifier_rule = Some("transport_error");
+            }
+        }
+    }
+
     fn complete_inner(
         &self,
         outcome: Option<&crate::attempt::AttemptOutcome>,

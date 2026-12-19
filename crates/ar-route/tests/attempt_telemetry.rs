@@ -8,6 +8,7 @@ use ar_route::{
     AttemptOutcome, AttemptResilience, AttemptTelemetry, CanonicalRequest, ChainOutcome,
     ChainTarget, DispatchKind, DispatchOutcome, DispatchRecord, ExecError, Executor, ProviderId,
     Resilience, RouteError, TelemetrySnapshot, Upstream, attempt_loop_observed,
+    dispatch_direct_observed,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -18,6 +19,7 @@ const OK_BODY: &str = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
 enum Reply {
     Success,
     Failure(u16, Option<Duration>),
+    Transport,
     Pending,
 }
 
@@ -81,6 +83,7 @@ impl Executor for MockExecutor {
                     Bytes::from_static(b"upstream failure"),
                     retry_after,
                 )),
+                Reply::Transport => Err(ExecError::Transport("test transport".to_owned())),
                 Reply::Pending => futures::future::pending().await,
             }
         })
@@ -400,5 +403,80 @@ async fn cancelling_an_in_flight_attempt_leaves_no_pending_dispatch() {
         DispatchOutcome::Aborted,
         "cancellation must terminally mark the in-flight dispatch"
     );
+    assert_no_pending(&snapshot);
+}
+
+#[tokio::test]
+async fn direct_dispatch_records_success_without_an_attempt_loop() {
+    let exec = MockExecutor::new([Reply::Success]);
+    let observed = telemetry("direct-success");
+    let result =
+        dispatch_direct_observed(&exec, &ProviderId::new("p1"), &request(), observed.clone())
+            .await
+            .expect("direct success");
+    assert!(result.status.is_success());
+    assert_eq!(exec.calls(), 1);
+    let snapshot = observed.snapshot();
+    assert_eq!(snapshot.chain.outcome, Some(ChainOutcome::Succeeded));
+    assert_eq!(snapshot.chain.attempts, 1);
+    assert_eq!(snapshot.chain.dispatches, 1);
+    assert_serving_correlation(&snapshot);
+    assert_no_pending(&snapshot);
+}
+
+#[tokio::test]
+async fn direct_dispatch_records_http_and_executor_failures() {
+    for (reply, expected_outcome, expected_rule) in [
+        (
+            Reply::Failure(503, None),
+            DispatchOutcome::Failed,
+            "http_error",
+        ),
+        (
+            Reply::Transport,
+            DispatchOutcome::TransportError,
+            "transport_error",
+        ),
+    ] {
+        let exec = MockExecutor::new([reply]);
+        let observed = telemetry("direct-failure");
+        let _ =
+            dispatch_direct_observed(&exec, &ProviderId::new("p1"), &request(), observed.clone())
+                .await;
+        assert_eq!(exec.calls(), 1, "a direct call never retries");
+        let snapshot = observed.snapshot();
+        assert_eq!(snapshot.chain.outcome, Some(ChainOutcome::Failover));
+        assert_eq!(snapshot.dispatches.len(), 1);
+        assert_eq!(snapshot.dispatches[0].outcome, expected_outcome);
+        assert_eq!(snapshot.dispatches[0].classifier_rule, Some(expected_rule));
+        assert_no_pending(&snapshot);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_direct_dispatch_leaves_no_pending_chain_or_dispatch() {
+    let exec = Arc::new(MockExecutor::new([Reply::Pending]));
+    let observed = telemetry("direct-cancellation");
+    let task = {
+        let exec = Arc::clone(&exec);
+        let observed = observed.clone();
+        tokio::spawn(async move {
+            dispatch_direct_observed(exec.as_ref(), &ProviderId::new("p1"), &request(), observed)
+                .await
+        })
+    };
+    for _ in 0..100 {
+        if exec.calls() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(exec.calls(), 1);
+    task.abort();
+    assert!(task.await.expect_err("cancelled task").is_cancelled());
+    let snapshot = observed.snapshot();
+    assert_eq!(snapshot.chain.outcome, Some(ChainOutcome::Aborted));
+    assert_eq!(snapshot.dispatches.len(), 1);
+    assert_eq!(snapshot.dispatches[0].outcome, DispatchOutcome::Aborted);
     assert_no_pending(&snapshot);
 }

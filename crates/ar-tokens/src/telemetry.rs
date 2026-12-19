@@ -443,6 +443,18 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
 }
 
 impl Ledger {
+    /// Reads chain invocation IDs for one HTTP trace in insertion order.
+    ///
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn chain_ids_for_trace(&self, trace_id: &str) -> Result<Vec<String>, TelemetryError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT chain_id FROM request_chains WHERE trace_id=?1 ORDER BY rowid")?;
+        let rows = stmt.query_map([trace_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Inserts one chain and all its dispatch rows in one transaction.
     ///
     /// # Errors
