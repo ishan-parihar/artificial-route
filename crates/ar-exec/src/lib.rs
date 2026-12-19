@@ -704,6 +704,17 @@ pub fn unwrap_cline(body: &[u8]) -> Option<Result<Bytes, StatusCode>> {
 fn resolve_cline_failure_status(
     envelope: &serde_json::Map<String, serde_json::Value>,
 ) -> StatusCode {
+    cline_failure_status_inner(envelope).unwrap_or(StatusCode::BAD_GATEWAY)
+}
+
+/// The status a `success:false` envelope actually asserts, when it asserts
+/// one — `data.error.code` first, then the upstream status embedded in the
+/// error prose. `None` when the envelope names no status, which on the
+/// non-2xx path means "keep what the socket said": a 404
+/// model-not-supported must not be relabelled a 502.
+fn cline_failure_status_inner(
+    envelope: &serde_json::Map<String, serde_json::Value>,
+) -> Option<StatusCode> {
     envelope
         .get("data")
         .and_then(|d| d.get("error"))
@@ -711,18 +722,18 @@ fn resolve_cline_failure_status(
         .and_then(serde_json::Value::as_u64)
         .filter(|code| (100..600).contains(code))
         .or_else(|| cline_embedded_status(envelope.get("error")))
-        .map_or(StatusCode::BAD_GATEWAY, |code| {
-            StatusCode::from_u16(code as u16).unwrap_or(StatusCode::BAD_GATEWAY)
-        })
+        .map(|code| StatusCode::from_u16(code as u16).unwrap_or(StatusCode::BAD_GATEWAY))
 }
 
 /// The status a non-2xx cline failure body resolves to, when the body is a
-/// `success:false` envelope at all.
+/// `success:false` envelope that names one.
 ///
 /// Cline's upstream failures arrive as HTTP 500 wearing the envelope, so they
 /// never reach [`unwrap_cline`] — the executor's non-2xx arm drains the body
 /// itself and asks this instead. `None` when the body is not a cline failure
-/// envelope; the caller keeps the status the socket reported.
+/// envelope *or* when the envelope asserts no status: the caller keeps the
+/// status the socket reported, which is more truthful than a guessed 502 —
+/// a 404 model-not-supported stays a 404.
 #[must_use]
 pub fn cline_failure_status(body: &[u8]) -> Option<StatusCode> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -730,7 +741,7 @@ pub fn cline_failure_status(body: &[u8]) -> Option<StatusCode> {
     if envelope.get("success")?.as_bool()? {
         return None;
     }
-    Some(resolve_cline_failure_status(envelope))
+    cline_failure_status_inner(envelope)
 }
 
 /// The upstream status a cline `success:false` envelope embeds in its error
@@ -2351,6 +2362,13 @@ mod tests {
         assert_eq!(cline_failure_status(br#"{"error":{"code":"insufficient_credits"}}"#), None);
         assert_eq!(
             cline_failure_status(br#"{"success":true,"data":{"choices":[]}}"#),
+            None
+        );
+        // A `success:false` envelope that names no status also keeps the
+        // socket's verdict: the measured 404 model-not-supported body must
+        // not be relabelled a 502 by the non-2xx arm.
+        assert_eq!(
+            cline_failure_status(br#"{"error":"model not supported","success":false}"#),
             None
         );
     }

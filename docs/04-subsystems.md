@@ -1,5 +1,5 @@
 ---
-verified: "81768d2"
+verified: "5d3b9e5"
 covers: "crates/**"
 ---
 
@@ -133,7 +133,11 @@ The refresh grant is the one place `OAuthKind` *does* branch the wire:
 the standard kinds, but `cline` speaks JSON
 (`{refreshToken, grantType}` → `data.{accessToken,expiresAt}`) to its own
 `/api/v1/auth/refresh`, returns the access token under a mandatory `workos:`
-prefix, and reports expiry as ISO-8601 rather than `expires_in`. Its refresh
+prefix, and reports expiry as ISO-8601 rather than `expires_in`. Because the
+gateway's `expiresAt` is a claim and the JWT's own `exp` is the credential's,
+the parsed expiry is `min(expiresAt, jwt exp)` — an overstated expiry is a
+doomed dispatch per cycle, an understated one is one early refresh — and the
+JWT `exp` alone bounds the token when `expiresAt` is absent. Its refresh
 token was measured non-rotating, so `OAuthKind::NON_ROTATING_REFRESH_LEAD_SECS`
 gives it a longer refresh lead than the rotating kinds. Everything downstream
 of the wire — rotation pool, terminal classification, persistence — is shared.

@@ -2185,10 +2185,26 @@ fn parse_cline_token(body: &str, current: &OAuthToken) -> Result<OAuthToken, Ref
         .and_then(serde_json::Value::as_str)
         .map(Secret::new)
         .or_else(|| current.refresh().cloned());
+    // `expiresAt` is the gateway's word; the JWT's own `exp` is the
+    // credential's. They are expected to agree (both measured ~1 h on
+    // 2026-12-19), but when they do not the *earlier* one is the only safe
+    // answer: an overstated expiry is a doomed dispatch per cycle, an
+    // understated one is one early refresh. `jwt_exp_unix` also covers the
+    // case where `expiresAt` is absent entirely — the JWT still knows when
+    // it dies, which beats the fallback guess.
+    let jwt_exp = data
+        .and_then(|d| d.get("accessToken"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(jwt_exp_unix);
     let expiry = data
         .and_then(|d| d.get("expiresAt"))
         .and_then(serde_json::Value::as_str)
         .and_then(parse_iso8601_utc)
+        .map(|declared| match jwt_exp {
+            Some(exp) => declared.min(exp),
+            None => declared,
+        })
+        .or(jwt_exp)
         .unwrap_or_else(|| unix_now().saturating_add(EXPIRES_IN_FALLBACK_SECS));
     let mut token = OAuthToken::new(access).with_expiry(expiry);
     if let Some(refresh) = refresh {
@@ -6101,6 +6117,36 @@ mod tests {
                 && token.expires_at <= Some(unix_now() + EXPIRES_IN_FALLBACK_SECS + 5),
             "an unreadable expiresAt gets the shared fallback, not a stale token"
         );
+    }
+
+    #[test]
+    fn the_jwt_exp_claim_bounds_the_declared_expiry() {
+        // `expiresAt` is the gateway's word and the JWT's `exp` is the
+        // credential's; when they disagree the earlier one wins, because an
+        // overstated expiry is a doomed dispatch per cycle.
+        let payload = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":1797710000}"#);
+        let jwt = format!("e30.{payload}.c2ln");
+        let current = expired_token().with_refresh(Secret::new("rt-cline-1"));
+        let body = format!(
+            r#"{{"success":true,"data":{{"accessToken":"{jwt}","expiresAt":"2026-12-19T20:49:32Z"}}}}"#
+        );
+        let token = parse_cline_token(&body, &current).expect("the envelope parses");
+        assert_eq!(
+            token.expires_at,
+            Some(1_797_710_000),
+            "the JWT's own exp (earlier than expiresAt) is the expiry"
+        );
+        // And when `expiresAt` is absent entirely the JWT still says when it dies.
+        let body = format!(r#"{{"success":true,"data":{{"accessToken":"{jwt}"}}}}"#);
+        let token = parse_cline_token(&body, &current).expect("the envelope parses");
+        assert_eq!(token.expires_at, Some(1_797_710_000));
+        // An opaque access token keeps the declared expiry untouched.
+        let token = parse_cline_token(
+            r#"{"success":true,"data":{"accessToken":"jwt-abc","expiresAt":"2026-12-19T20:49:32Z"}}"#,
+            &current,
+        )
+        .expect("the envelope parses");
+        assert_eq!(token.expires_at, Some(1_797_713_372));
     }
 
     #[test]
