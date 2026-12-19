@@ -25,3 +25,4 @@ drifts from it is a row that lies.
 | `docs/plans/2026-11-08-unified-router-ops-cli.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/plans/2026-12-07-fallback-resilience-gaps.md` | open | — | — | 2026-12-18T02:58 |
 | `docs/plans/2026-12-07-stream-error-passthrough.md` | open | — | — | 2026-12-18T02:58 |
+| `docs/plans/2026-12-19-phase0-request-dispatch-correlation.md` | open | — | Local checkpoint 1bda904; 1195 tests and strict clippy passed; deferred/healing correlation, relay phases and deployment remain open | 2026-12-19T01:22 |

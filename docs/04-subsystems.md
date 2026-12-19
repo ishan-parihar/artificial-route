@@ -1,5 +1,5 @@
 ---
-verified: "e147d1f"
+verified: "1bda904047f07dbad73e658866603d4e88023856"
 covers: "crates/**"
 ---
 
@@ -198,6 +198,25 @@ SDK's error path — branches on the same `throttled`/`quota_exhausted`/
 The usage ledger carries `duration_ms`/`ttft_ms` beside the token columns
 (migration-guarded like `combo`): streams record real TTFT from the first
 chunk, buffered replies record duration only.
+
+Phase 0 correlation (`1bda904`, 2026-12-19) adds payload-free request-chain
+and actual-dispatch records keyed by the HTTP trace ID and a distinct chain ID.
+Each dispatch records target/pool role, retry or hedge kind, exact provider and
+model, monotonic phase offsets, and terminal outcome. Chain and dispatch rows
+insert in one append-only transaction; late body phases are separate
+observations. Usage correlation is opt-in and nullable, so legacy rows retain
+SQL NULL. Metrics distinguish actual dispatches, legacy chain attempts,
+primary success, successful fallback, exhaustion, throttling, and abortion.
+Persistence is best-effort and never changes the client response.
+
+This layer does not change lane order, target selection, timeout values, or
+legacy hedge `AttemptOutcome` attribution. Deferred/healing usage correlation
+and relay stream-phase persistence remain open; the compiled stream scanner is
+not yet connected to the relay. See
+`plans/2026-12-19-phase0-request-dispatch-correlation.md` for boundaries.
+Accept: a streamed usage row joins through `x-ar-trace-id` to the dispatch that
+actually served it; a failed chain-persistence write cannot produce correlated
+usage with a missing parent; no prompt or response payload enters telemetry.
 
 A provider's dispatch address is the wire's own path rule — `/chat/completions`
 for every dialect but Gemini's member-method — *unless* it declares `endpoint:`
