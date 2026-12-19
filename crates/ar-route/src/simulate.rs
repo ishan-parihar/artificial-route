@@ -22,19 +22,42 @@ use crate::error::RouteError;
 /// three attempts at the same wrong model. The provider still dedups — one
 /// provider is one endpoint — but the model is what the provider is asked for, so
 /// it rides along.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ChainTarget {
     /// Provider that serves [`Self::model`].
     pub provider: ProviderId,
     /// Provider-local model name to request.
     pub model: Strng,
+    /// Whether this leg came from `targets:` or the appended `pool:` bench.
+    pub role: crate::telemetry::ChainTargetRole,
 }
+
+impl PartialEq for ChainTarget {
+    fn eq(&self, other: &Self) -> bool {
+        // Telemetry role is metadata, not routing identity. Keep the equality
+        // semantics this type had before correlated dispatch observation.
+        self.provider == other.provider && self.model == other.model
+    }
+}
+
+impl Eq for ChainTarget {}
 
 impl ChainTarget {
     /// Builds one target from its two halves.
     #[must_use]
     pub fn new(provider: ProviderId, model: Strng) -> Self {
-        Self { provider, model }
+        Self {
+            provider,
+            model,
+            role: crate::telemetry::ChainTargetRole::Target,
+        }
+    }
+
+    /// Sets the configuration lane this leg came from.
+    #[must_use]
+    pub fn with_role(mut self, role: crate::telemetry::ChainTargetRole) -> Self {
+        self.role = role;
+        self
     }
 }
 
@@ -147,6 +170,13 @@ mod tests {
     use super::simulate_route;
     use crate::auto::{AutoCandidate, AutoSelector, AutoVariant, virtual_combo};
     use crate::contract::{CanonicalRequest, ExecError, Executor, ProviderId, Upstream};
+
+    #[test]
+    fn chain_target_role_does_not_change_routing_identity() {
+        let target = super::ChainTarget::new(ProviderId::new("p"), "m".into());
+        let pool = target.clone().with_role(crate::ChainTargetRole::Pool);
+        assert_eq!(target, pool);
+    }
 
     /// Counts calls. The whole point of the dry-run test is that this stays
     /// at zero: `simulate_route` has no `Executor` parameter, so the only way

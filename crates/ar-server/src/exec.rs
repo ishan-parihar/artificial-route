@@ -1256,6 +1256,7 @@ impl ArRouteExec for HttpExec {
             };
 
             let status = stream.status();
+            ar_route::record_upstream_headers();
             let retry_after = stream.retry_after();
             // The credential layer's own verdict on the key that carried the
             // attempt. OAuth sessions manage their own rotation and never

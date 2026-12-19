@@ -82,13 +82,15 @@ mod pipeline;
 mod resilience;
 mod simulate;
 mod strategy;
+mod telemetry;
 
 pub use attempt::{
     AbortReport, AttemptDiagnostic, AttemptOutcome, AttemptResilience, DEFAULT_MAX_SET_RETRIES,
     MAX_ATTEMPTS, attempt_loop,
 };
 pub use attempt::{
-    attempt_loop_capped, attempt_loop_capped_with_pins, attempt_loop_full, attempt_loop_with_pins,
+    attempt_loop_capped, attempt_loop_capped_with_pins, attempt_loop_full, attempt_loop_observed,
+    attempt_loop_with_pins,
 };
 pub use auto::{
     AUTO_VARIANTS, AccountTier, AutoCandidate, AutoCombo, AutoSelector, AutoVariant, CircuitState,
@@ -115,4 +117,8 @@ pub use simulate::{ChainTarget, RoutePlan, simulate_route};
 pub use strategy::{
     FusionOutcome, PanelVerdict, PipelineOutcome, StageVerdict, Strategy, TargetLoad, TargetLoads,
     dispatch_fusion, dispatch_pipeline, pick, pick_filtered, pick_for_model,
+};
+pub use telemetry::{
+    AttemptTelemetry, ChainOutcome, ChainRecord, ChainTargetRole, DispatchKind, DispatchOutcome,
+    DispatchRecord, DispatchTicket, TelemetrySnapshot, record_upstream_headers,
 };

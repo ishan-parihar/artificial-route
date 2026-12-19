@@ -71,6 +71,8 @@ pub mod models;
 pub mod policy;
 mod reframe;
 pub mod routes;
+mod stream_telemetry;
+mod telemetry;
 pub mod text;
 pub mod toon;
 pub mod translate;

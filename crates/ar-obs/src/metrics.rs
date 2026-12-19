@@ -65,6 +65,46 @@ pub enum Decision {
     Other = 5,
 }
 
+/// Position of the target that produced a successful response in its chain.
+///
+/// This records routing position only. Terminal request outcomes, including
+/// throttling and abortion, belong to the server's request metrics rather than
+/// being inferred from this value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ServedTarget {
+    /// The first target in the chain served the response.
+    Primary,
+    /// A later target served the response after an earlier target did not.
+    Fallback,
+}
+
+impl ServedTarget {
+    /// Classifies a zero-based position in the ordered routing chain.
+    #[must_use]
+    pub const fn from_index(target_index: usize) -> Self {
+        if target_index == 0 {
+            Self::Primary
+        } else {
+            Self::Fallback
+        }
+    }
+}
+
+impl Decision {
+    /// Derives the response decision from the explicit successful target.
+    ///
+    /// Keeping this separate from [`Request`] preserves every existing struct
+    /// literal while allowing the server to stop assuming every success was
+    /// served by the primary target.
+    #[must_use]
+    pub const fn for_served_target(target: ServedTarget) -> Self {
+        match target {
+            ServedTarget::Primary => Self::Primary,
+            ServedTarget::Fallback => Self::Failover,
+        }
+    }
+}
+
 /// Model family, bucketed. Deliberately not a model name: a family is a
 /// price/latency class, so adding a model cannot add a series.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -424,5 +464,22 @@ impl Metrics {
 impl Default for Metrics {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decision, ServedTarget};
+
+    #[test]
+    fn derives_primary_decision_when_first_target_served() {
+        let target = ServedTarget::from_index(0);
+        assert_eq!(Decision::for_served_target(target), Decision::Primary);
+    }
+
+    #[test]
+    fn derives_failover_decision_when_later_target_served() {
+        let target = ServedTarget::from_index(2);
+        assert_eq!(Decision::for_served_target(target), Decision::Failover);
     }
 }

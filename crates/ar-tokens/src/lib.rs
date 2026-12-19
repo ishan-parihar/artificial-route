@@ -40,6 +40,7 @@ pub mod error;
 pub mod ledger;
 pub mod meta;
 pub mod pricing;
+pub mod telemetry;
 pub mod usage;
 
 pub use count::{
@@ -52,4 +53,9 @@ pub use ledger::{
 };
 pub use meta::{ResponseMeta, usage_from_body};
 pub use pricing::{Cost, Prices, PricingTable, Usd, cost_micros};
+pub use telemetry::{
+    ChainOutcome, ChainRecord, ChainTargetRole, DispatchKind, DispatchOutcome, DispatchPhase,
+    DispatchRecord, DispatchRow, PhaseObservation, PhaseObservationRow, TelemetryError,
+    UsageCorrelation, UsageCorrelationRow, UsageTiming,
+};
 pub use usage::NormalizedUsage;

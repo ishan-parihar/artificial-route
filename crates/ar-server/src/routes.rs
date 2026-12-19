@@ -231,9 +231,18 @@ pub async fn chat_completions(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    trace: Option<axum::Extension<crate::app::RequestTraceId>>,
     body: Bytes,
 ) -> Response {
-    handle_chat(&state, &headers, uri.path(), body, Dialect::OpenAi).await
+    handle_chat(
+        &state,
+        &headers,
+        uri.path(),
+        body,
+        Dialect::OpenAi,
+        trace_id(trace),
+    )
+    .await
 }
 
 /// `POST /v1/messages` — Anthropic Messages inbound.
@@ -241,9 +250,18 @@ pub async fn messages(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    trace: Option<axum::Extension<crate::app::RequestTraceId>>,
     body: Bytes,
 ) -> Response {
-    handle_chat(&state, &headers, uri.path(), body, Dialect::Anthropic).await
+    handle_chat(
+        &state,
+        &headers,
+        uri.path(),
+        body,
+        Dialect::Anthropic,
+        trace_id(trace),
+    )
+    .await
 }
 
 /// `POST /v1/responses` — OpenAI Responses inbound.
@@ -251,9 +269,18 @@ pub async fn responses(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    trace: Option<axum::Extension<crate::app::RequestTraceId>>,
     body: Bytes,
 ) -> Response {
-    handle_chat(&state, &headers, uri.path(), body, Dialect::Responses).await
+    handle_chat(
+        &state,
+        &headers,
+        uri.path(),
+        body,
+        Dialect::Responses,
+        trace_id(trace),
+    )
+    .await
 }
 
 /// `POST /api/chat` — Ollama chat inbound.
@@ -261,9 +288,25 @@ pub async fn ollama_chat(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    trace: Option<axum::Extension<crate::app::RequestTraceId>>,
     body: Bytes,
 ) -> Response {
-    handle_chat(&state, &headers, uri.path(), body, Dialect::Ollama).await
+    handle_chat(
+        &state,
+        &headers,
+        uri.path(),
+        body,
+        Dialect::Ollama,
+        trace_id(trace),
+    )
+    .await
+}
+
+fn trace_id(trace: Option<axum::Extension<crate::app::RequestTraceId>>) -> String {
+    trace.map_or_else(
+        || uuid::Uuid::new_v4().to_string(),
+        |axum::Extension(id)| id.0,
+    )
 }
 
 /// The Responses keepalive: a real `response.in_progress` event.
@@ -466,6 +509,7 @@ async fn handle_chat(
     path: &str,
     body: Bytes,
     dialect: Dialect,
+    trace_id: String,
 ) -> Response {
     // `Bytes` clones by refcount; the copy is only parsed on a failure.
     let asked = body.clone();
@@ -477,6 +521,7 @@ async fn handle_chat(
         path,
         body,
         dialect,
+        &trace_id,
         &mut seen_key,
         &mut lease,
     )
@@ -679,12 +724,17 @@ where
 /// turns, the route resolution before the cache so the key covers what is
 /// dispatched, and the deadline only around the attempt loop because everything
 /// before it is local work that cannot hang on a socket.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing chat pipeline inputs plus request trace correlation are distinct"
+)]
 async fn handle_chat_inner(
     state: &AppState,
     headers: &HeaderMap,
     path: &str,
     body: Bytes,
     dialect: Dialect,
+    trace_id: &str,
     seen_key: &mut Option<String>,
     lease: &mut Option<ar_keys::Lease>,
 ) -> Response {
@@ -1112,6 +1162,7 @@ async fn handle_chat_inner(
         resilience_cfg.first_byte_window = Duration::from_millis(u64::from(ms));
     }
     let deferred_resilience_cfg = resilience_cfg;
+    let chain_telemetry = crate::telemetry::start(trace_id, &canonical);
     // The body's own deadline BUDGET, not the request's.
     //
     // `canonical.deadline` is an absolute instant set before the attempt loop
@@ -1137,7 +1188,7 @@ async fn handle_chat_inner(
         c
     };
 
-    let attempt_fut = ar_route::attempt_loop_full(
+    let attempt_fut = ar_route::attempt_loop_observed(
         &canonical,
         &plan.chain,
         state.exec.as_ref(),
@@ -1145,6 +1196,7 @@ async fn handle_chat_inner(
         Some(&state.lkgp),
         plan.max_attempts.unwrap_or(0),
         Some(resilience_cfg),
+        Some(chain_telemetry.clone()),
     );
     let (commit, pending) = crate::deferred::race_window(
         commit_window,
@@ -1165,7 +1217,13 @@ async fn handle_chat_inner(
         // of the attempt loop over the owned clones — the same loop, the same
         // chain, the same state, and the request it abandons is dropped when
         // the body is dropped.
+        drop(pending);
+        chain_telemetry.cancel();
+        let first_observation = crate::telemetry::observe(state, &chain_telemetry);
+        drop(first_observation);
         let keepalive = dialect.keepalive();
+        let deferred_state = state.clone();
+        let deferred_trace_id = trace_id.to_owned();
         let body = async_stream::stream! {
             // The body's deadline is measured from HERE — the body's first
             // poll, which is the moment the body actually starts running — not
@@ -1176,10 +1234,15 @@ async fn handle_chat_inner(
             // by the time it is honoured.
             let mut body_canonical = deferred_canonical.clone();
             body_canonical.deadline = Some(ar_route::Deadline::from_now(deferred_budget));
+            let body_telemetry = crate::telemetry::start(&deferred_trace_id, &body_canonical);
+            let body_observer = crate::telemetry::ObserveOnDrop::new(
+                &deferred_state,
+                body_telemetry.clone(),
+            );
             let outcome = deadline_timeout(
                 body_canonical.deadline,
                 deferred_budget,
-                ar_route::attempt_loop_full(
+                ar_route::attempt_loop_observed(
                     &body_canonical,
                     &deferred_chain,
                     deferred_exec.as_ref(),
@@ -1187,14 +1250,17 @@ async fn handle_chat_inner(
                     Some(deferred_lkgp.as_ref()),
                     deferred_max_attempts,
                     Some(deferred_resilience_cfg),
+                    Some(body_telemetry.clone()),
                 ),
             )
             .await;
+            let body_observation = body_observer.observe();
             // A success relays its chunks. Anything else — a deadline, a
             // routing error, or a failover the chain exhausted — produced no
             // outcome to relay, so there is nothing to name: the deferred
             // frame says the request failed, which is the truth.
             if let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = outcome {
+                let _ = body_observation;
                 let mut stream = upstream.stream;
                 // AR-8 (OmniRoute `truncatedStreamFailover.ts`): count the
                 // answer frames as they cross. A stream that closes having
@@ -1238,10 +1304,15 @@ async fn handle_chat_inner(
                     let mut reask_canonical = deferred_canonical.clone();
                     reask_canonical.deadline =
                         body_canonical.deadline.map(|_| ar_route::Deadline::from_now(deferred_budget));
+                    let reask_telemetry = crate::telemetry::start(&deferred_trace_id, &reask_canonical);
+                    let reask_observer = crate::telemetry::ObserveOnDrop::new(
+                        &deferred_state,
+                        reask_telemetry.clone(),
+                    );
                     let reask = deadline_timeout(
                         reask_canonical.deadline,
                         deferred_budget,
-                        ar_route::attempt_loop_full(
+                        ar_route::attempt_loop_observed(
                             &reask_canonical,
                             &deferred_chain,
                             deferred_exec.as_ref(),
@@ -1249,9 +1320,11 @@ async fn handle_chat_inner(
                             Some(deferred_lkgp.as_ref()),
                             deferred_max_attempts,
                             Some(deferred_resilience_cfg),
+                            Some(reask_telemetry),
                         ),
                     )
                     .await;
+                    let _reask_observation = reask_observer.observe();
                     if let Ok(Ok(AttemptOutcome::Succeeded { upstream, .. })) = reask {
                         // The dead stream's held error/end bytes drop here: its
                         // `[DONE]` ahead of the sibling's frames would close the
@@ -1278,14 +1351,22 @@ async fn handle_chat_inner(
     }
 
     let outcome = match pending {
-        Some(pending) => pending.await,
+        Some(pending) => {
+            let result = pending.await;
+            let observation = crate::telemetry::observe(state, &chain_telemetry);
+            (result, observation)
+        }
         None => match commit {
-            crate::deferred::Commit::Resolved(done) => done,
+            crate::deferred::Commit::Resolved(done) => {
+                let observation = crate::telemetry::observe(state, &chain_telemetry);
+                (done, observation)
+            }
             crate::deferred::Commit::Deferred => {
                 unreachable!("the deferred branch returns above")
             }
         },
     };
+    let (outcome, chain_observation) = outcome;
     let mut outcome = match outcome {
         // The model-aware deadline is the narrower of the two, so it is the one
         // the client sees: the router-wide layer is set to the widest deadline
@@ -1309,12 +1390,8 @@ async fn handle_chat_inner(
         Ok(Ok(o)) => o,
     };
 
-    state
-        .metrics
-        .observe_attempts(u64::from(outcome.attempts()));
-    if matches!(outcome, AttemptOutcome::Failover { .. }) {
-        state.metrics.observe_failover();
-    }
+    // Chain snapshots replace the legacy per-chain metrics calls. The HTTP
+    // middleware observation remains separate.
     // Feed the router's per-target load table.
     //
     // The table existed and had a reader, but nothing ever wrote to it on the
@@ -1374,6 +1451,7 @@ async fn handle_chat_inner(
             &canonical.model,
             canonical.session.as_deref(),
             dispatched,
+            &chain_observation,
         );
         ResponseMeta::default()
             .with_latency(dispatched.elapsed())
@@ -1391,6 +1469,7 @@ async fn handle_chat_inner(
                 key_id: key_id.as_deref(),
                 combo: &canonical.model,
                 session: canonical.session.as_deref(),
+                observation: &chain_observation,
             },
             dispatched.elapsed(),
             savings_tokens,
@@ -1451,6 +1530,8 @@ struct Accounted<'a> {
     /// `None` for a client that sends no `x-ar-session`: the prefix table is
     /// then never written and `cache-optimized` keeps its affinity fallback.
     session: Option<&'a str>,
+    /// Terminal chain correlation and work-metric decision.
+    observation: &'a crate::telemetry::ChainObservation,
 }
 
 /// The reply's shape: the dialect the client reads, the wire the upstream
@@ -1548,6 +1629,7 @@ async fn buffer_for_accounting(
         attempts,
         elapsed,
         accounted.session,
+        accounted.observation,
     );
     // `Bytes::clone` is a refcount bump, not a copy (zero-copy bodies, ch.2).
     let relayed = client.unwrap_or_else(|| body.clone());
@@ -1634,6 +1716,7 @@ fn read_and_record(
     attempts: u16,
     elapsed: Duration,
     session: Option<&str>,
+    observation: &crate::telemetry::ChainObservation,
 ) -> Option<ResponseMeta> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let usage: &serde_json::Value = if matches!(dialect, Dialect::Ollama) {
@@ -1668,7 +1751,7 @@ fn read_and_record(
         // from the pricing table rather than the model name so an operator's
         // naming cannot inflate the label set.
         family: price_family(&meta),
-        decision: ar_obs::Decision::Primary,
+        decision: observation.decision.unwrap_or(ar_obs::Decision::Primary),
         cache: ar_obs::Cache::Miss,
         queue: ar_obs::Queue::Direct,
         queue_pos: 0,
@@ -1679,31 +1762,27 @@ fn read_and_record(
         duration_us: meta.latency_ms().saturating_mul(1_000),
         queue_wait_us: 0,
     });
-    if let Some(ledger) = state.ledger.as_ref()
-        && let Err(e) = ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_response(
-                &ar_tokens::Who {
-                    key_id: key_id.unwrap_or("anonymous"),
-                    provider,
-                    model,
-                    combo,
-                },
-                usage,
-                epoch_now(),
-                pricing,
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                // A buffered reply arrives whole: there is no first-byte
-                // moment separate from the full wait, so ttft stays 0.
-                0,
-            )
-    {
-        // The response headers already carry the computed figure, and a
-        // ledger write failure must not fail a request that succeeded — the
-        // accounting gap is one operator-visible log line, not the client's
-        // problem to be told about.
-        tracing::warn!(error = %e, "usage ledger write failed");
+    if let Some(ledger) = state.ledger.as_ref() {
+        let who = ar_tokens::Who {
+            key_id: key_id.unwrap_or("anonymous"),
+            provider,
+            model,
+            combo,
+        };
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let result = record_usage(
+            ledger,
+            &who,
+            usage,
+            pricing,
+            duration_ms,
+            0,
+            observation.serving.as_ref(),
+        );
+        if let Err(error) = result {
+            // Accounting gaps are operator-visible, never a client failure.
+            tracing::warn!(%error, "usage ledger write failed");
+        }
     }
     record_obs(state, key_id, provider, model, &meta, attempts);
     Some(meta)
@@ -2095,6 +2174,8 @@ struct UsageTee {
     /// stream's time-to-first-byte, which the ledger records as `ttft_ms`.
     /// `None` until a chunk arrives; a stream that ends empty never had one.
     first_byte: Option<std::time::Duration>,
+    /// Terminal chain correlation and work-metric decision.
+    observation: crate::telemetry::ChainObservation,
 }
 
 impl Stream for UsageTee {
@@ -2139,7 +2220,10 @@ impl UsageTee {
         self.state.metrics.work.observe(&ar_obs::Request {
             provider: &self.provider,
             family: price_family(&meta),
-            decision: ar_obs::Decision::Primary,
+            decision: self
+                .observation
+                .decision
+                .unwrap_or(ar_obs::Decision::Primary),
             cache: ar_obs::Cache::Miss,
             queue: ar_obs::Queue::Direct,
             queue_pos: 0,
@@ -2210,29 +2294,66 @@ impl UsageTee {
         let Some(ledger) = self.state.ledger.as_ref() else {
             return;
         };
-        if let Err(e) = ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_response(
-                &ar_tokens::Who {
-                    key_id: &self.key_id,
-                    provider: &self.provider,
-                    model: &self.model,
-                    combo: &self.combo,
-                },
-                &usage,
-                epoch_now(),
-                &self.state.config.prices,
-                u64::try_from(self.dispatched.elapsed().as_millis()).unwrap_or(u64::MAX),
-                self.first_byte
-                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                    .unwrap_or(0),
-            )
-        {
-            // Same contract as the non-streaming arm: a ledger write failure is
-            // an operator-visible gap, never the client's problem.
-            tracing::warn!(error = %e, "usage ledger write failed for a streamed reply");
+        let who = ar_tokens::Who {
+            key_id: &self.key_id,
+            provider: &self.provider,
+            model: &self.model,
+            combo: &self.combo,
+        };
+        let duration_ms = u64::try_from(self.dispatched.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ttft_ms = self
+            .first_byte
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        if let Err(error) = record_usage(
+            ledger,
+            &who,
+            &usage,
+            &self.state.config.prices,
+            duration_ms,
+            ttft_ms,
+            self.observation.serving.as_ref(),
+        ) {
+            // Same contract as the non-streaming arm: never fail the client.
+            tracing::warn!(%error, "usage ledger write failed for a streamed reply");
         }
+    }
+}
+
+/// Records usage with serving-dispatch correlation when telemetry persistence
+/// succeeded, and retains the legacy uncorrelated row otherwise.
+fn record_usage(
+    ledger: &std::sync::Mutex<ar_tokens::Ledger>,
+    who: &ar_tokens::Who<'_>,
+    usage: &serde_json::Value,
+    pricing: &ar_tokens::PricingTable,
+    duration_ms: u64,
+    ttft_ms: u64,
+    serving: Option<&crate::telemetry::ServingDispatch>,
+) -> Result<(), String> {
+    let ledger = ledger
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(serving) = serving {
+        ledger
+            .record_response_correlated(
+                who,
+                usage,
+                epoch_now(),
+                pricing,
+                ar_tokens::UsageTiming {
+                    duration_ms,
+                    ttft_ms,
+                },
+                &serving.correlation(),
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    } else {
+        ledger
+            .record_response(who, usage, epoch_now(), pricing, duration_ms, ttft_ms)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -2244,6 +2365,10 @@ impl UsageTee {
 /// carry is the target's own, read off the outcome before it moves: a provider
 /// serving several models needs its rows separated, and the combo name the
 /// client spelled cannot separate them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream accounting inputs and terminal chain observation are distinct"
+)]
 fn account_stream(
     outcome: &mut AttemptOutcome,
     state: &AppState,
@@ -2252,6 +2377,7 @@ fn account_stream(
     combo: &str,
     session: Option<&str>,
     dispatched: Instant,
+    observation: &crate::telemetry::ChainObservation,
 ) {
     // Before the destructure below, which holds the outcome's borrow.
     let attempts = outcome.attempts();
@@ -2284,6 +2410,7 @@ fn account_stream(
         attempts,
         dispatched,
         first_byte: None,
+        observation: observation.clone(),
     });
 }
 
@@ -3917,10 +4044,10 @@ fn chain(
         if !chain.iter().any(|t| {
             t.provider == target.provider && &*t.model == target.model.as_str()
         }) {
-            chain.push(ChainTarget::new(
-                target.provider.clone(),
-                Strng::from(target.model.as_str()),
-            ));
+            chain.push(
+                ChainTarget::new(target.provider.clone(), Strng::from(target.model.as_str()))
+                    .with_role(ar_route::ChainTargetRole::Pool),
+            );
         }
     }
     chain
@@ -7850,6 +7977,12 @@ mod tests {
             ),
         )
         .await;
+        let trace_id = resp
+            .headers()
+            .get(crate::app::TRACE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .expect("trace header")
+            .to_owned();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("stream drains");
@@ -7865,6 +7998,24 @@ mod tests {
         assert_eq!(row.key_id, "anonymous");
         assert_eq!(row.provider, "p");
         assert_eq!(row.model, "m");
+        let ledger = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let correlation = ledger
+            .usage_correlation(1)
+            .expect("correlation read")
+            .expect("usage row");
+        assert_eq!(correlation.trace_id.as_deref(), Some(trace_id.as_str()));
+        let dispatch_seq = correlation.serving_dispatch_seq.expect("serving dispatch");
+        let dispatches = ledger
+            .dispatches_for_chain(&trace_id, correlation.chain_id.as_deref().expect("chain"))
+            .expect("chain dispatches");
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].record.dispatch_seq, dispatch_seq);
+        assert_eq!(
+            dispatches[0].record.outcome,
+            ar_tokens::DispatchOutcome::Succeeded
+        );
     }
 
     #[tokio::test]
@@ -8773,6 +8924,7 @@ mod tests {
             attempts: 2,
             dispatched: Instant::now(),
             first_byte: None,
+            observation: crate::telemetry::ChainObservation::default(),
         };
         // Drain to the terminal poll, which is when `record` runs.
         block_on_stream(&mut tee);

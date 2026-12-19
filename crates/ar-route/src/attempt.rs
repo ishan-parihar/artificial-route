@@ -31,6 +31,10 @@ use crate::resilience::{
     quota_cooldown,
 };
 use crate::simulate::ChainTarget;
+use crate::telemetry::{
+    AttemptTelemetry, ChainFinalizer, ChainTargetRole, DispatchCallGuard, DispatchKind,
+    DispatchOutcome, DispatchTicket, DropOutcome, ObservedDispatch, observe_dispatch,
+};
 
 /// Upper bound on providers tried for one request.
 ///
@@ -1212,6 +1216,69 @@ pub async fn attempt_loop_full<E: Executor + ?Sized>(
     max_attempts: usize,
     resilience_cfg: Option<AttemptResilience>,
 ) -> Result<AttemptOutcome, RouteError> {
+    attempt_loop_observed(
+        canonical,
+        fallback_chain,
+        exec,
+        resilience,
+        pins,
+        max_attempts,
+        resilience_cfg,
+        None,
+    )
+    .await
+}
+
+/// Runs the attempt loop with optional correlated dispatch observation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing attempt controls and the optional observer are distinct inputs"
+)]
+pub async fn attempt_loop_observed<E: Executor + ?Sized>(
+    canonical: &CanonicalRequest,
+    fallback_chain: &[ChainTarget],
+    exec: &E,
+    resilience: &Resilience,
+    pins: Option<&crate::lkgp::LkgpPins>,
+    max_attempts: usize,
+    resilience_cfg: Option<AttemptResilience>,
+    telemetry: Option<AttemptTelemetry>,
+) -> Result<AttemptOutcome, RouteError> {
+    let mut finalizer = telemetry.clone().map(ChainFinalizer::new);
+    let result = attempt_loop_inner(
+        canonical,
+        fallback_chain,
+        exec,
+        resilience,
+        pins,
+        max_attempts,
+        resilience_cfg,
+        telemetry.clone(),
+    )
+    .await;
+    if let Some(telemetry) = &telemetry {
+        telemetry.complete(&result);
+    }
+    if let Some(finalizer) = &mut finalizer {
+        finalizer.responded();
+    }
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "this is the existing attempt-loop signature plus its optional observer"
+)]
+async fn attempt_loop_inner<E: Executor + ?Sized>(
+    canonical: &CanonicalRequest,
+    fallback_chain: &[ChainTarget],
+    exec: &E,
+    resilience: &Resilience,
+    pins: Option<&crate::lkgp::LkgpPins>,
+    max_attempts: usize,
+    resilience_cfg: Option<AttemptResilience>,
+    telemetry: Option<AttemptTelemetry>,
+) -> Result<AttemptOutcome, RouteError> {
     let cfg = resilience_cfg.unwrap_or_default();
     if fallback_chain.is_empty() {
         return Ok(AttemptOutcome::Abort(AbortReport {
@@ -1244,6 +1311,7 @@ pub async fn attempt_loop_full<E: Executor + ?Sized>(
             pins,
             max_attempts,
             cfg,
+            telemetry.clone(),
         )
         .await?;
 
@@ -1284,6 +1352,10 @@ pub async fn attempt_loop_full<E: Executor + ?Sized>(
 /// set-retry orchestrator ([`attempt_loop_full`]) can replay it. Behaviour is
 /// unchanged apart from the intra-retry and cooldown-wait additions inside the
 /// per-target dispatch, both gated on [`AttemptResilience`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing sweep controls and the optional observer are distinct inputs"
+)]
 async fn attempt_sweep<E: Executor + ?Sized>(
     canonical: &CanonicalRequest,
     fallback_chain: &[ChainTarget],
@@ -1292,6 +1364,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
     pins: Option<&crate::lkgp::LkgpPins>,
     max_attempts: usize,
     cfg: AttemptResilience,
+    telemetry: Option<AttemptTelemetry>,
 ) -> Result<AttemptOutcome, RouteError> {
     if fallback_chain.is_empty() {
         return Ok(AttemptOutcome::Abort(AbortReport {
@@ -1463,6 +1536,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         let credential_budget = exec.usable_credentials(provider);
         let mut credential_retries = 0usize;
         let verdict = loop {
+            let mut call_ticket: Option<DispatchTicket>;
             crate::strategy::TargetLoads::global().acquire(&load_key);
             // Hedging (OmniRoute `comboAttemptLoop.ts`): for a small body with a
             // healthy sibling behind it, race a speculative second dispatch after
@@ -1495,22 +1569,91 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                     .clone()
                     .with_model(hedge_model.as_ref())
                     .with_deadline(canonical.deadline.map(|d| d.split_for(remaining_targets)));
-                let primary = exec.call(provider, &attempt);
+                let primary_kind = if credential_retries == 0 {
+                    DispatchKind::Target
+                } else {
+                    DispatchKind::CredentialRetry
+                };
+                let primary_telemetry = telemetry.clone();
+                let speculative_telemetry = telemetry.clone();
+                let primary_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let speculative_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let speculative_dispatch_slot = speculative_slot.clone();
+                let primary = async {
+                    dispatch_observed(
+                        exec,
+                        provider,
+                        &attempt,
+                        &primary_telemetry,
+                        primary_slot.clone(),
+                        tried,
+                        index,
+                        target.role,
+                        primary_kind,
+                        DropOutcome::HedgeAbandoned,
+                    )
+                    .await
+                };
                 let speculative = async move {
                     tokio::time::sleep(cfg.hedge_delay).await;
-                    exec.call(&hedge_provider, &hedge_attempt).await
+                    dispatch_observed(
+                        exec,
+                        &hedge_provider,
+                        &hedge_attempt,
+                        &speculative_telemetry,
+                        speculative_dispatch_slot.clone(),
+                        tried,
+                        index + 1,
+                        hedge.role,
+                        DispatchKind::Hedge,
+                        DropOutcome::HedgeAbandoned,
+                    )
+                    .await
                 };
-                tokio::select! {
+                let selected = tokio::select! {
                     biased;
-                    res = primary => res,
-                    res = speculative => {
+                    observed = primary => (observed, false),
+                    observed = speculative => {
                         call_entry = Some(hedge);
                         tracing::debug!(provider = %provider, model, "hedge won; using speculative response");
-                        res
+                        (observed, true)
                     }
+                };
+                let (observed, hedge_won) = selected;
+                let losing_slot = if hedge_won {
+                    &primary_slot
+                } else {
+                    &speculative_slot
+                };
+                if let Some(ticket) = losing_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    ticket.hedge_abandoned();
                 }
+                call_ticket = observed.ticket;
+                observed.result
             } else {
-                exec.call(provider, &attempt).await
+                let observed = dispatch_observed(
+                    exec,
+                    provider,
+                    &attempt,
+                    &telemetry,
+                    std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    tried,
+                    index,
+                    target.role,
+                    if credential_retries == 0 {
+                        DispatchKind::Target
+                    } else {
+                        DispatchKind::CredentialRetry
+                    },
+                    DropOutcome::Aborted,
+                )
+                .await;
+                call_ticket = observed.ticket;
+                observed.result
             };
             if cfg.intra_retry
                 && let Ok(ref resp) = call
@@ -1528,7 +1671,24 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                     "429 with short retry hint; intra-retrying same target"
                 );
                 tokio::time::sleep(hint).await;
-                call = exec.call(provider, &attempt).await;
+                if let Some(ticket) = &call_ticket {
+                    ticket.superseded();
+                }
+                let observed = dispatch_observed(
+                    exec,
+                    provider,
+                    &attempt,
+                    &telemetry,
+                    std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    tried,
+                    index,
+                    target.role,
+                    DispatchKind::IntraRetry,
+                    DropOutcome::Aborted,
+                )
+                .await;
+                call_ticket = observed.ticket;
+                call = observed.result;
             }
             // Field-downgrade recovery (OmniRoute `applyFieldDowngradeRecovery`):
             // a 400 that names a request field the target does not accept is
@@ -1585,7 +1745,24 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                     stripped_msg = ?msg,
                     "upstream 400 named unsupported field(s); retrying without them"
                 );
-                call = exec.call(target_provider, &retry).await;
+                if let Some(ticket) = &call_ticket {
+                    ticket.superseded();
+                }
+                let observed = dispatch_observed(
+                    exec,
+                    target_provider,
+                    &retry,
+                    &telemetry,
+                    std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    tried,
+                    index,
+                    call_entry.map_or(target.role, |entry| entry.role),
+                    DispatchKind::FieldDowngrade,
+                    DropOutcome::Aborted,
+                )
+                .await;
+                call_ticket = observed.ticket;
+                call = observed.result;
             }
             let v = match call {
                 Ok(mut upstream) => {
@@ -1717,6 +1894,13 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                             }
                             // The request is done with this target.
                             crate::strategy::TargetLoads::global().release(&load_key);
+                            if let Some(ticket) = &call_ticket {
+                                ticket.finish(
+                                    DispatchOutcome::Succeeded,
+                                    upstream.status.as_u16(),
+                                    Some(rule),
+                                );
+                            }
                             return Ok(AttemptOutcome::Succeeded {
                                 provider: provider.clone(),
                                 // One allocation, on the request path, at most
@@ -1748,6 +1932,13 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                                 "upstream refusal classified as terminal"
                             );
                             crate::strategy::TargetLoads::global().release(&load_key);
+                            if let Some(ticket) = &call_ticket {
+                                ticket.finish(
+                                    DispatchOutcome::Failed,
+                                    upstream.status.as_u16(),
+                                    Some(rule),
+                                );
+                            }
                             return Ok(AttemptOutcome::Abort(AbortReport {
                                 status,
                                 reason: abort_reason(status),
@@ -1764,6 +1955,9 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                                 upstream.status.as_u16(),
                                 rule,
                             );
+                            if let Some(ticket) = &call_ticket {
+                                ticket.finish(DispatchOutcome::Failed, status, Some(rule));
+                            }
                             last_diagnostic = Some(diagnostic);
                             let mut quota = quota_seen;
                             let (cooldown, throttled) = charge_failure(
@@ -1809,6 +2003,13 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                     // fail over to, so the request ends here.
                     tracing::debug!(provider = %provider, model, "client aborted the request");
                     crate::strategy::TargetLoads::global().release(&load_key);
+                    if let Some(ticket) = &call_ticket {
+                        ticket.finish(
+                            DispatchOutcome::ClientAborted,
+                            499,
+                            Some("client_disconnected"),
+                        );
+                    }
                     return Ok(AttemptOutcome::Abort(AbortReport {
                         status: StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
                         reason: "client disconnected".to_owned(),
@@ -1898,6 +2099,70 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         skipped_by,
         last_diagnostic,
     ))
+}
+
+/// Dispatches one actual call and returns its correlation ticket separately.
+///
+/// Keeping the ticket outside `Upstream` avoids changing the public executor
+/// contract and lets the hedge select retain both branches' identities.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatch identity, chain position, and cancellation outcome are distinct facts"
+)]
+async fn dispatch_observed<E: Executor + ?Sized>(
+    exec: &E,
+    provider: &ProviderId,
+    canonical: &CanonicalRequest,
+    telemetry: &Option<AttemptTelemetry>,
+    slot: std::sync::Arc<std::sync::Mutex<Option<DispatchTicket>>>,
+    chain_attempt: u16,
+    target_index: usize,
+    role: ChainTargetRole,
+    kind: DispatchKind,
+    drop_outcome: DropOutcome,
+) -> ObservedDispatch {
+    let Some(context) = telemetry else {
+        return ObservedDispatch {
+            result: exec.call(provider, canonical).await,
+            ticket: None,
+        };
+    };
+    let ticket = context.start(
+        chain_attempt,
+        target_index,
+        role,
+        kind,
+        provider,
+        canonical.model.as_ref(),
+    );
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ticket.clone());
+    let mut guard = DispatchCallGuard::new(ticket.clone(), drop_outcome);
+    let result = observe_dispatch(ticket.clone(), exec.call(provider, canonical)).await;
+    guard.responded();
+    match &result {
+        Ok(upstream) => ticket.response(upstream.status.as_u16()),
+        Err(ExecError::Aborted) => ticket.finish(
+            DispatchOutcome::ClientAborted,
+            499,
+            Some("client_disconnected"),
+        ),
+        Err(ExecError::Transport(_)) => ticket.finish(
+            DispatchOutcome::TransportError,
+            502,
+            Some("transport_error"),
+        ),
+    }
+    let result = result.map(|mut upstream| {
+        let stream = std::mem::replace(&mut upstream.stream, Box::pin(futures::stream::empty()));
+        upstream.stream = ticket.wrap_stream(stream);
+        upstream
+    });
+    ObservedDispatch {
+        result,
+        ticket: Some(ticket),
+    }
 }
 
 /// Clears the session's pin when the pin names the provider that just failed.

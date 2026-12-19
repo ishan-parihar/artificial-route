@@ -20,6 +20,7 @@ use rusqlite::{Connection, params};
 use crate::error::TokenError;
 use crate::meta::ResponseMeta;
 use crate::pricing::{Cost, PricingTable, Usd};
+use crate::telemetry::UsageCorrelation;
 use crate::usage::NormalizedUsage;
 
 const SCHEMA: &str = "
@@ -36,7 +37,10 @@ CREATE TABLE IF NOT EXISTS usage (
     created_at        INTEGER NOT NULL,
     combo             TEXT    NOT NULL DEFAULT '',
     duration_ms       INTEGER NOT NULL DEFAULT 0,
-    ttft_ms           INTEGER NOT NULL DEFAULT 0
+    ttft_ms           INTEGER NOT NULL DEFAULT 0,
+    trace_id          TEXT,
+    chain_id          TEXT,
+    serving_dispatch_seq INTEGER
 );
 CREATE INDEX IF NOT EXISTS usage_by_key ON usage (key_id, id);
 CREATE TRIGGER IF NOT EXISTS usage_no_update BEFORE UPDATE ON usage
@@ -150,8 +154,9 @@ const INDEX_USAGE_BY_TARGET: &str = "CREATE INDEX IF NOT EXISTS usage_by_target 
 const INSERT_USAGE: &str = "
 INSERT INTO usage
     (key_id, provider, model, prompt_tokens, completion_tokens, total_tokens,
-     cost_micros, priced, created_at, combo, duration_ms, ttft_ms)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+     cost_micros, priced, created_at, combo, duration_ms, ttft_ms,
+     trace_id, chain_id, serving_dispatch_seq)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
 ";
 
 const UPSERT_CAP: &str = "
@@ -650,7 +655,7 @@ pub struct FailureRecord<'a> {
 /// Blocking: `rusqlite` is synchronous. Hold it behind a mutex or hand work to
 /// `spawn_blocking` rather than calling it from an async task directly.
 pub struct Ledger {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Ledger {
@@ -674,7 +679,7 @@ impl Ledger {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, TokenError> {
+    pub(crate) fn from_connection(conn: Connection) -> Result<Self, TokenError> {
         // WAL keeps a reader from blocking a writer; the ledger is written on
         // request completion and read by `ar cost-report`.
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -712,7 +717,26 @@ impl Ledger {
         // change to a column, and there is no `PRAGMA table_info` question to
         // ask about it.
         conn.execute_batch(INDEX_USAGE_BY_TARGET)?;
+        crate::telemetry::migrate(&conn)?;
         Ok(Self { conn })
+    }
+
+    /// Writes one usage entry with an explicit router correlation.
+    ///
+    /// This is crate-internal so the public opt-in API can validate the
+    /// correlation before it reaches the append-only usage table.
+    pub(crate) fn record_entry_with_correlation(
+        &self,
+        entry: &Entry<'_>,
+        correlation: &UsageCorrelation<'_>,
+    ) -> Result<(), TokenError> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(INSERT_USAGE)?;
+            insert_usage(&mut stmt, entry, Some(correlation))?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Records one completed request.
@@ -779,20 +803,7 @@ impl Ledger {
         {
             let mut stmt = tx.prepare_cached(INSERT_USAGE)?;
             for entry in entries {
-                stmt.execute(params![
-                    entry.key_id,
-                    entry.provider,
-                    entry.model,
-                    entry.usage.prompt,
-                    entry.usage.completion,
-                    entry.usage.total,
-                    i64::try_from(entry.cost.usd.micros).unwrap_or(i64::MAX),
-                    i64::from(entry.cost.priced),
-                    entry.created_at,
-                    entry.combo,
-                    to_i64(entry.duration_ms),
-                    to_i64(entry.ttft_ms),
-                ])?;
+                insert_usage(&mut stmt, entry, None)?;
             }
         }
         tx.commit()?;
@@ -1244,6 +1255,31 @@ impl Ledger {
     }
 }
 
+fn insert_usage(
+    stmt: &mut rusqlite::Statement<'_>,
+    entry: &Entry<'_>,
+    correlation: Option<&UsageCorrelation<'_>>,
+) -> Result<(), rusqlite::Error> {
+    stmt.execute(params![
+        entry.key_id,
+        entry.provider,
+        entry.model,
+        entry.usage.prompt,
+        entry.usage.completion,
+        entry.usage.total,
+        i64::try_from(entry.cost.usd.micros).unwrap_or(i64::MAX),
+        i64::from(entry.cost.priced),
+        entry.created_at,
+        entry.combo,
+        to_i64(entry.duration_ms),
+        to_i64(entry.ttft_ms),
+        correlation.map(|c| c.trace_id),
+        correlation.map(|c| c.chain_id),
+        correlation.map(|c| to_i64(c.serving_dispatch_seq)),
+    ])?;
+    Ok(())
+}
+
 /// First second of a `days`-day window ending at `newest` (inclusive of the
 /// newest day, so `days = 1` is the last 24 hours).
 fn window_start(newest: i64, days: u32) -> i64 {
@@ -1268,7 +1304,11 @@ fn read_opt(n: Option<i64>) -> Option<u64> {
 
 /// Whether `key_caps` already carries `column`. See
 /// [`MIGRATE_REFUSE_UNPRICED`] for why the migration needs to ask.
-fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, TokenError> {
+pub(crate) fn has_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, rusqlite::Error> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {

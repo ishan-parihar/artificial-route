@@ -920,6 +920,9 @@ async fn trace_id(State(state): State<AppState>, req: Request, next: Next) -> Re
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
 
     let path = req.uri().path().to_owned();
+    let (mut parts, body) = req.into_parts();
+    parts.extensions.insert(RequestTraceId(id.clone()));
+    let req = Request::from_parts(parts, body);
     let span =
         tracing::info_span!("http.request", trace_id = %id, method = %req.method(), path = %path);
     let _guard = span.enter();
@@ -933,6 +936,10 @@ async fn trace_id(State(state): State<AppState>, req: Request, next: Next) -> Re
     state.metrics.observe_request(classify(resp.status()));
     resp
 }
+
+/// The trace ID assigned by the outer HTTP middleware.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestTraceId(pub(crate) String);
 
 /// Buckets a response status for the metrics counter.
 ///
