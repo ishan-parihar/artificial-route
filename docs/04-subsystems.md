@@ -1,5 +1,5 @@
 ---
-verified: "1bda904047f07dbad73e658866603d4e88023856"
+verified: "aee0ab2e1962bf118e14598e4bf040ac9cc7d850"
 covers: "crates/**"
 ---
 
@@ -210,10 +210,11 @@ primary success, successful fallback, exhaustion, throttling, and abortion.
 Persistence is best-effort and never changes the client response.
 
 This layer does not change lane order, target selection, timeout values, or
-legacy hedge `AttemptOutcome` attribution. Deferred/healing usage correlation
-and relay stream-phase persistence remain open; the compiled stream scanner is
-not yet connected to the relay. See
-`plans/2026-12-19-phase0-request-dispatch-correlation.md` for boundaries.
+legacy hedge `AttemptOutcome` attribution. Deferred replacement/re-ask chains
+and whole-answer/prefill healing correlate final streamed usage to the actual
+replacement serving dispatch exactly once. Relay stream-phase persistence
+remains open; the compiled stream scanner is not yet connected to the relay.
+See `plans/2026-12-19-phase0-request-dispatch-correlation.md` for boundaries.
 Accept: a streamed usage row joins through `x-ar-trace-id` to the dispatch that
 actually served it; a failed chain-persistence write cannot produce correlated
 usage with a missing parent; no prompt or response payload enters telemetry.

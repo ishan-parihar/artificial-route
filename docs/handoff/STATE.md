@@ -486,3 +486,46 @@ tagged; B6 said "14 orphan pages" when the count is now 0). The old documents ke
 - `OPS-02` [open] **The `failures` table only exists from the release that ships it** — older rows are not backfilled,
 - `OPS-03` [open] **No 12-hour soak against a released binary**
 <!-- genome:end status -->
+
+<!-- genome:zone handoff sha=9751ddec8204 -->
+## Handoff — 2026-12-19
+
+Repo branch `main`, HEAD `0bb7a5538ca7e57cc9f6de0fc8487f1d8cd57360`. Working tree dirty (84 paths).
+
+## Open register rows
+  - [open] UI-08: **Rule the canonical credential store on the VPS** and delete the other
+  - [open] SEC-02: **Every token minted since 2026-10-19 20:07:58 is valid** — the exposure window
+  - [open] SEC-04: **`loopback_only` refuses exactly what a browser sends from a public URL** (the
+  - [in-progress] DEC-01: **Rule the start cap, the model deadline and the failover status**
+  - [open] DEC-02: **Rule whether a routable bind may be allowed while the bearer gate is armed**
+  - [open] DEC-03: **Rule what `Limit.model` scopes** — *when* a row applies, not *what it counts*
+  - [open] DEC-04: **Rule whether the panel may restart the proxy after a write**
+  - [open] OPS-01: **19 commits after `v0.1.20` are unreleased** (`81b3ce3` … `15f027c`; **0** not
+  - [open] OPS-02: **The `failures` table only exists from the release that ships it** — older rows
+  - [open] OPS-03: **No 12-hour soak against a released binary**
+  - [open] OPS-04: **The registry snapshot is 17 days old** (`providerMeta.json` 2026-10-02; `SNAPS
+  - [open] OPS-05: **Decide whether `docs-check` gates**
+  - [open] GAP-02: **Repeat detection of an empty/degenerate 200 is not implemented** (the streamed
+  - [in-progress] GAP-03: **`grok-cli` dispatch: foreign reasoning stripping, tool-schema normalization, c
+  - [open] GAP-04: **`kilocode` has no mechanism declared** — its `oauth/` row is a `fail`
+  - [open] GAP-05: **`zenmux-free` auth is unverified on the Anthropic wire**
+  - [open] GAP-06: **`bedrock` and `gitlab-duo` route but are not verified live**
+  - [open] GAP-07: **A custom `anthropic-compatible` node is named by `doctor` and then refused at
+  - [open] GAP-08: **The `poll_state` column for the device flow**
+  - [open] ROUTE-14: **tokenharbor is a single-account target against a daily free cap**
+  - [open] ROUTE-15: **Lane decorrelation and the free-tier floor — operator decision**
+  - [open] CAP-04: **Decide whether the Budgets pane keeps displaying ceilings for a config that ha
+  - [open] CAP-07: **Add the six laws that would have stopped the limits guard — the organism's own
+  - [in-progress] DASH-04: **If the dashboard is ever published: the twelve-row security control set must b
+  - [in-progress] DASH-07: **Of the four WS surfaces, LiveWS is env-revivable (PROVEN live end-to-end) and
+  - [open] DASH-09: **The call-log artifact worker was never traced into any dist — call-log detail
+
+## Recent worklog
+- **2026-12-18T20:30** — 2026-12-18 ROUTE-21 (ledger D29): second resilience-audit pass. ar-route: half-open probing for provider:model locks — inside last min(applied/2,120s) of window one probe per 60s (spend_model_probe atomic at dispatch, model_lock_probe_open read-only for the routing filter, clear_model_lock on success). ar-server: chain_throttled 429 bodies embed cooldowns[] per leg (target+retry_after_secs); UsageTee.first_byte gives streams real TTFT. ar-tokens: usage.duration_ms/ttft_ms columns, PRAGMA-guarded migrations; status deliberately absent (usage=successes only). Estate side: providers 262->3, custom 5->3, keys 319->24, AR_KEY_* 318->24 both hosts; ar.env.bak-* consolidated to archive/*.tar.gz; minimax combo removed; inkling ruled short-turn-only; nvidia-key-probe showed per-key quota not the ceiling (48/48 concurrent per key). Holon ops proposed for weekly lane-stress + llm-ranker. Deployed gnu+musl both hosts; clippy+workspace tests green; commit 168a35d.
+- **2026-12-18T21:1x** — ROUTE-22 / ledger D30 + provider-diversity tranche: (1) ar-server stamps `x-ar-error-class` on every terminal decorate() outcome — throttled (429 chain_throttled, honour Retry-After, no client failover), quota_exhausted (402), upstream_error (chain-exhaustion 503/429/400), aborted; successes omit it. Header-only, additive. (2) Estate: kilocode/gemini/mistral providers + 17 AR_KEY_* restored from archive/ar.env-pre-prune-20261218 on BOTH hosts; large-stack pool now kilocode/z-ai/glm-5.3:free → step-5-preview → gemini/gemini-2.5-flash (first non-nvidia legs; glm-5.3 verified serving via Decart upstream); fast-quality pool += mistral-small + gemini-2.5-flash; standalone combos glm-5.3/gemini-2.5-flash/mistral-large → 17 combos; combos-guard + new config-drift canonicals armed both hosts. TTFT probes: glm ~2.8s, gemini-2.5-flash ~1.2s, mistral ~0.5-0.9s. Gates: clippy -D warnings clean, ar-server 616+20 tests green. Deploy: local gnu + edge-node musl, both aroute 0.1.43 active. Residual: llm-ranker eval of new legs + brownout lane-stress acceptance; harness-side adoption of x-ar-error-class.
+- **2026-12-18T22:0x** — ROUTE-22 refinement / error.class body mirror: Chair ruled the taxonomy must be compatible with the endpoint harnesses already call (OpenAI chat completions), not require per-harness header adoption. `ErrorSpec` gains `class: Option<&str>` + `.classified()`; `ErrorBody` serializes `error.class` (skip-if-none); the three terminal `decorate()` arms stamp the same vocabulary as `x-ar-error-class` — throttled/quota_exhausted/upstream_error/aborted. Header retained for header-aware callers; non-chain errors carry no class by design. Deployed gnu+musl both hosts (aroute 0.1.43). Same pass: strategic gaps ruled — edge/origin verified covered by AR_DEFERRED_HEADERS_SECS=30 + 10s keepalives (non-streaming residual accepted), admission control ruled sufficient (chain_throttled+cooldowns[] IS the shedding policy), SPOF inventory documented; both holon ops approved+live (lane-stress sch_01MA4Y5WGY734F331VJ31NVHJ0 Sun 05:00, llm-ranker sch_01MA4Y5X27F6DGBSHJXCXYNY9A Sun 06:30). llm-ranker diversity benchmark running (glm-5.3/gemini-2.5-flash/mistral-large/step-5-preview); its SSE parser needed a fix — upstreams emit delta.content as typed-part lists, now normalized. router-ops: gaps doc fourth pass all-resolved, error-taxonomy.md documents error.class.
+- **2026-12-19T06:39** — 2026-12-19 Phase 0 request/dispatch correlation: local telemetry-only checkpoint prepared for ar-route, ar-tokens, ar-obs and ar-server. Persists trace/chain/dispatch joins and serving usage correlation, adds fallback/dispatch counters, migrations and deterministic route/server/ledger tests. Hedge AttemptOutcome attribution deliberately unchanged pending separate behavior review. Deferred usage correlation, drop/re-ask validation and relay phase persistence remain open; no lane, order or timeout changes, no deployment or live verification. Scope: docs/plans/2026-12-19-phase0-request-dispatch-correlation.md.
+- **2026-12-19T08:01** · `Jcode` — Phase 0 deferred and continuation usage correlation Deferred replacement/re-ask chains and whole-answer/prefill healing now correlate the single final client-visible usage row to the actual serving dispatch. Direct prefill dispatch observes exactly one executor call without retry, cooldown, or breaker policy. Deterministic tests prove fresh re-ask chain joins, in-flight cancellation terminal/aborted with no usage, clean heal transfer, failed-heal suppression, and client-drop no-usage. Full locked workspace tests and all-target/all-feature clippy with -D warnings passed; graphify update and genome close are green. Relay stream-phase persistence remains Phase 3. Hedge AttemptOutcome attribution remains separately gated. No routing, lane order, timeout, configuration, deployment, restart, push, or live verification change. Unrelated config/harness and ar-exec work and generated graph files remain unstaged.
+
+Regenerate with `genome handoff --write`.
+<!-- genome:end handoff -->
