@@ -208,7 +208,28 @@ Every terminal chain outcome also carries its failure class twice:
 `x-ar-error-class` as a header and `error.class` inside the standard
 OpenAI error envelope, so a client that only parses the body — every
 SDK's error path — branches on the same `throttled`/`quota_exhausted`/
-`upstream_error`/`aborted` vocabulary a header-aware caller reads.
+`upstream_error`/`aborted`/`unavailable_permanent` vocabulary a
+header-aware caller reads. `unavailable_permanent` (ROUTE-25, `d2a09ac`)
+is reserved for the all-retired chain — legs skipped because their
+models are retired, not cooling — so a client can tell "wait" from "this
+lane is dead" instead of retrying a corpse; `/v1/status`'s `combos` arm
+exposes the same distinction per leg (`usable`/`cooling`/`retired`).
+
+The same tranche body-classifies 422s (`classify_422`): a globally
+malformed request aborts honestly with the upstream's 422 and charges no
+lockout; a request-verdict 422 (capability/context/policy in the body)
+fails over but `charge_failure` skips the model lock, so one client's bad
+payload cannot cool a model for everyone; an unclassifiable 422 keeps the
+prior lockout behaviour. Failover attempts log a bounded 400-char upstream
+body excerpt (`LOG_BODY_CHARS`) so the next storm is diagnosable from the
+journal. `max_ttft_ms` overrides clamp first-byte patience to
+`FIRST_BYTE_HANG_CAP` (30s) — a configured TTFT budget can no longer turn a
+dead-by-hang leg into a multi-minute stall. Prefill/`continue_on_cut`
+resume is disabled for tool-calling requests (`request_uses_tools`), where
+a stitched mid-tool-call stream corrupts the call; whole-answer healing
+still runs. Model and provider retirements append to
+`<obs_dir>/retired.log` and replay at startup (`with_retirement_log`), so
+a restart no longer re-admits a model upstream already killed.
 The usage ledger carries `duration_ms`/`ttft_ms` beside the token columns
 (migration-guarded like `combo`): streams record real TTFT from the first
 chunk, buffered replies record duration only.
