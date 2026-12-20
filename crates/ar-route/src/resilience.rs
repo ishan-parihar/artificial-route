@@ -351,6 +351,16 @@ pub struct Resilience {
     /// and re-deriving it per request would make the answer depend on the
     /// order targets are resolved in.
     pools: Mutex<HashMap<Strng, Strng>>,
+    /// Append-only file every retirement is written to, when armed.
+    ///
+    /// Retirement is otherwise process-local: a 410'd model is re-discovered
+    /// dead once per boot, on every host, forever. The log makes the verdict
+    /// durable — replayed by [`Resilience::with_retirement_log`] — so a
+    /// restart does not buy one wasted upstream call per retired leg. Arming
+    /// is opt-in because the file is operator state, not router state: a
+    /// deployment that wants retirements to reset on restart simply does not
+    /// name a path.
+    retirement_log: Option<std::path::PathBuf>,
 }
 
 impl Resilience {
@@ -381,6 +391,55 @@ impl Resilience {
             strikes: Mutex::new(HashMap::new()),
             key_counts: Mutex::new(HashMap::new()),
             pools: Mutex::new(HashMap::new()),
+            retirement_log: None,
+        }
+    }
+
+    /// Arms the durable retirement log at `path` and replays what it holds.
+    ///
+    /// Lines are `m<TAB>provider<TAB>model` and `p<TAB>provider`; anything
+    /// else is ignored, so the file survives being hand-edited. A missing or
+    /// unreadable file simply starts empty — persistence is a convenience,
+    /// never a boot dependency. Returns `self` so it chains off [`Self::new`].
+    #[must_use]
+    pub fn with_retirement_log(mut self, path: std::path::PathBuf) -> Self {
+        if let Ok(contents) = std::fs::read_to_string(&path)
+            && let Ok(mut scopes) = self.scopes.lock()
+        {
+            for line in contents.lines() {
+                let mut fields = line.split('\t');
+                match (fields.next(), fields.next(), fields.next()) {
+                    (Some("m"), Some(provider), Some(model)) => {
+                        scopes
+                            .retired_models
+                            .insert(model_key(provider, model));
+                    }
+                    (Some("p"), Some(provider), None) => {
+                        scopes.retired_providers.insert(Strng::from(provider));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.retirement_log = Some(path);
+        self
+    }
+
+    /// Appends one retirement line. Best-effort: a full disk must not turn a
+    /// routing verdict into a panic, and the in-memory state is already
+    /// correct — the log only has to be right for the *next* boot.
+    fn log_retirement(&self, line: &str) {
+        let Some(path) = &self.retirement_log else {
+            return;
+        };
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            && writeln!(file, "{line}").is_err()
+        {
+            tracing::warn!("retirement log write failed");
         }
     }
 
@@ -965,13 +1024,15 @@ impl Resilience {
     /// Upstream's `MODEL_PERMANENTLY_UNAVAILABLE_PATTERNS`: a retired model
     /// 404s/410s on *every* future request, so a cooldown — however long — just
     /// buys one wasted upstream call per window, and at volume that reads as
-    /// abuse. Retirement is undone only by a restart.
+    /// abuse. With no retirement log armed, retirement is undone by a restart;
+    /// with one, the verdict survives it (see [`Self::with_retirement_log`]).
     pub fn retire_model(&self, provider: &str, model: &str) {
         if let Ok(mut scopes) = self.scopes.lock() {
             let key = model_key(provider, model);
             scopes.locks.remove(&key);
             scopes.retired_models.insert(key);
         }
+        self.log_retirement(&format!("m\t{provider}\t{model}"));
     }
 
     /// Retires the whole provider: a deactivated, disabled or suspended
@@ -981,6 +1042,7 @@ impl Resilience {
         if let Ok(mut scopes) = self.scopes.lock() {
             scopes.retired_providers.insert(Strng::from(provider));
         }
+        self.log_retirement(&format!("p\t{provider}"));
     }
 
     /// Whether `provider:model` has been retired.
@@ -1652,6 +1714,28 @@ mod tests {
             BreakerState::Open,
             "a snapshot must not admit a probe"
         );
+    }
+
+    #[test]
+    fn retirement_log_should_round_trip_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("ar-retire-{}", std::process::id()));
+        let path = dir.join("retired.log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let r = Resilience::new().with_retirement_log(path.clone());
+        r.retire_model("nvidia", "dead-model");
+        r.retire_provider("gone-provider");
+        drop(r);
+
+        // A fresh table — the restart — replays the file and holds both
+        // verdicts without spending a single upstream call to relearn them.
+        let restarted = Resilience::new().with_retirement_log(path);
+        assert!(restarted.is_retired_model("nvidia", "dead-model"));
+        assert!(restarted.is_retired_provider("gone-provider"));
+        assert!(!restarted.is_retired_model("nvidia", "live-model"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

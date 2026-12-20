@@ -86,7 +86,7 @@ mod telemetry;
 
 pub use attempt::{
     AbortReport, AttemptDiagnostic, AttemptOutcome, AttemptResilience, DEFAULT_MAX_SET_RETRIES,
-    MAX_ATTEMPTS, attempt_loop,
+    FIRST_BYTE_HANG_CAP, MAX_ATTEMPTS, attempt_loop,
 };
 pub use attempt::{
     attempt_loop_capped, attempt_loop_capped_with_pins, attempt_loop_full, attempt_loop_observed,

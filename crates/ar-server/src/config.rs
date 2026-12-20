@@ -364,7 +364,9 @@ pub struct RouteCombo {
     /// `None` (and `Some(0)`) leaves the build's `FIRST_BYTE_WINDOW` in
     /// charge. When set, the request path overrides
     /// `AttemptResilience::first_byte_window` for this combo's attempts, so a
-    /// 2xx stream that produces no byte inside the window fails over. It
+    /// 2xx stream that produces no byte inside the window fails over — capped
+    /// at `ar_route::FIRST_BYTE_HANG_CAP`, because this is the client's
+    /// patience budget, not a licence to hold a dead-by-hang leg open. It
     /// bounds streams only; non-streamed attempts keep the request deadline
     /// and `stream_start_timeout_secs`.
     pub max_ttft_ms: Option<u32>,

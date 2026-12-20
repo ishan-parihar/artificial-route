@@ -1159,7 +1159,11 @@ async fn handle_chat_inner(
     // untouched. `0` means "say nothing", same as an absent field.
     let mut resilience_cfg = state.config.resilience;
     if let Some(ms) = plan.max_ttft_ms.filter(|ms| *ms > 0) {
-        resilience_cfg.first_byte_window = Duration::from_millis(u64::from(ms));
+        // `max_ttft_ms` is the client's patience budget, not a hang licence:
+        // the first-byte gate is clamped to FIRST_BYTE_HANG_CAP so a dead-by-
+        // hang leg cannot stall the chain for the full TTFT window per attempt.
+        resilience_cfg.first_byte_window =
+            Duration::from_millis(u64::from(ms)).min(ar_route::FIRST_BYTE_HANG_CAP);
     }
     let deferred_resilience_cfg = resilience_cfg;
     let chain_telemetry = crate::telemetry::start(trace_id, &canonical);
@@ -3035,6 +3039,12 @@ pub(crate) struct Continuation {
     pub(crate) resilience_cfg: ar_route::AttemptResilience,
     pub(crate) deadline_budget: Duration,
     pub(crate) requested_model: Strng,
+    /// The request declares tools or carries tool traffic, so a mid-stream
+    /// prefill continuation would splice a *different* model's partial
+    /// `tool_calls` JSON onto this stream — corrupt arguments the client
+    /// cannot repair. Whole-answer heals re-dispatch the original body and
+    /// stay enabled; only the prefill resume is gated.
+    pub(crate) tool_calling: bool,
     accounting: Option<ContinuationAccounting>,
 }
 
@@ -3360,6 +3370,56 @@ fn script_family(ch: char) -> u8 {
     }
 }
 
+/// Whether the canonical body declares tools or already carries tool traffic.
+///
+/// Prefiltered on the bytes `tool`/`function` so plain chat bodies — the
+/// common case — never pay the JSON walk; a prompt that merely *mentions*
+/// tools parses and answers `false`, keeping continuation available for it. A body
+/// that fails to parse also answers `false`, which is the pre-G5 behaviour —
+/// the wrong answer only if the request really was tool-calling, and the
+/// body was already validated upstream before it got this far.
+fn request_uses_tools(body: &[u8]) -> bool {
+    // Two needles: `tool` covers tools/tool_calls/role:tool, `function`
+    // covers the legacy functions/function_call spellings — neither substring
+    // contains the other.
+    let mentions = body
+        .windows(4)
+        .any(|w| w == b"tool")
+        || body.windows(8).any(|w| w == b"function");
+    if !mentions {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    if value
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+        || value
+            .get("functions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|fns| !fns.is_empty())
+    {
+        return true;
+    }
+    value
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+                    || message
+                        .get("tool_calls")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|calls| !calls.is_empty())
+                    || message
+                        .get("function_call")
+                        .is_some_and(|call| !call.is_null())
+            })
+        })
+}
+
 /// The canonical body for a resumed request: the client's own messages, then the
 /// text already sent as a trailing assistant message marked `prefix`, aimed at
 /// `model`. `None` when the body has no `messages` array to extend.
@@ -3593,7 +3653,15 @@ fn resumed(stream: ChunkStream, cut: CutFlag, plan: Continuation) -> (ChunkStrea
 
         // Case 2: Mid-stream cut with partial text already sent to the client.
         // Can only resume on targets that explicitly allow prefill continuation (`continue_on_cut`).
-        let Some(target) = plan.targets.iter().find(|t| t.continue_on_cut) else {
+        // Tool-calling requests never resume: the prefill mechanism extends
+        // `messages` with assistant text, which cannot carry a half-written
+        // `tool_calls` argument stream — the sibling would answer a different
+        // shape than the client is mid-way through parsing.
+        let Some(target) = plan
+            .targets
+            .iter()
+            .find(|t| t.continue_on_cut && !plan.tool_calling)
+        else {
             out.store(true, std::sync::atomic::Ordering::SeqCst);
             return;
         };
@@ -3804,7 +3872,11 @@ fn continuation_for(input: ContinuationInput<'_>) -> Option<Continuation> {
     // the combo declared rather than the router default.
     let mut resilience_cfg = state.config.resilience;
     if let Some(ms) = plan.max_ttft_ms.filter(|ms| *ms > 0) {
-        resilience_cfg.first_byte_window = Duration::from_millis(u64::from(ms));
+        // `max_ttft_ms` is the client's patience budget, not a hang licence:
+        // the first-byte gate is clamped to FIRST_BYTE_HANG_CAP so a dead-by-
+        // hang leg cannot stall the chain for the full TTFT window per attempt.
+        resilience_cfg.first_byte_window =
+            Duration::from_millis(u64::from(ms)).min(ar_route::FIRST_BYTE_HANG_CAP);
     }
     Some(Continuation {
         exec: Arc::clone(&state.exec),
@@ -3817,6 +3889,7 @@ fn continuation_for(input: ContinuationInput<'_>) -> Option<Continuation> {
         resilience_cfg,
         deadline_budget: state.config.stream_deadline(requested_model.as_ref()),
         requested_model: requested_model.clone(),
+        tool_calling: request_uses_tools(body),
         accounting: serving.map(|serving| ContinuationAccounting {
             state: state.clone(),
             trace_id: trace_id.to_owned(),
@@ -5213,15 +5286,25 @@ fn decorate(
                     ErrorSpec::of(status, code, &message).classified("upstream_error"),
                 ))
         }
-        AttemptOutcome::Abort(report) => builder
-            .header(ERROR_CLASS_HEADER, "aborted")
-            .header(header::CONTENT_TYPE, "application/json")
-            .extension(FailNote(report.reason.to_string()))
-            .status(report.status)
-            .body(json_body(
-                ErrorSpec::of(report.status, "aborted", &report.reason)
-                    .classified("aborted"),
-            )),
+        AttemptOutcome::Abort(report) => {
+            // A permanently-retired chain is not an abort the client should
+            // wait out: `unavailable_permanent` tells harnesses to fail over
+            // to a different combo now rather than retry the same corpse.
+            let class = if report.permanent {
+                "unavailable_permanent"
+            } else {
+                "aborted"
+            };
+            builder
+                .header(ERROR_CLASS_HEADER, class)
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(FailNote(report.reason.to_string()))
+                .status(report.status)
+                .body(json_body(
+                    ErrorSpec::of(report.status, class, &report.reason)
+                        .classified(class),
+                ))
+        }
     };
 
     resp.unwrap_or_else(|_| {
@@ -6003,6 +6086,42 @@ pub async fn status(
                     "model": t.model,
                 })
             };
+            // Dispatchability is the question `chain_throttled` cannot answer:
+            // a combo whose every leg is *retired* is permanently dead and a
+            // client should fail over now, while one whose legs are merely
+            // cooling recovers on its own. `is_cooling_for` already folds
+            // cooling + retired + pool-locked into one "unusable" verdict;
+            // the retired/cooling split below is what separates the two.
+            let mut usable = 0usize;
+            let mut retired = 0usize;
+            let mut cooling = 0usize;
+            for t in c.targets.iter().chain(c.pool.iter()) {
+                let p = t.provider.as_str();
+                let m = t.model.as_ref();
+                if state.resilience.is_cooling_for(p, m) {
+                    if state.resilience.is_retired_model(p, m)
+                        || state.resilience.is_retired_provider(p)
+                    {
+                        retired += 1;
+                    } else {
+                        cooling += 1;
+                    }
+                } else {
+                    usable += 1;
+                }
+            }
+            let total = usable + retired + cooling;
+            let state_name = if usable == total {
+                "ok"
+            } else if usable > 0 {
+                "degraded"
+            } else {
+                "down"
+            };
+            // Permanent means every unusable leg is retired — no timer will
+            // bring it back. A down combo with even one cooling leg is still
+            // transient.
+            let permanent = usable == 0 && cooling == 0 && retired > 0;
             serde_json::json!({
                 "id": c.id,
                 "strategy": c.strategy.as_str(),
@@ -6010,6 +6129,14 @@ pub async fn status(
                 "pool": c.pool.iter().map(target).collect::<Vec<_>>(),
                 "max_attempts": c.max_attempts,
                 "max_ttft_ms": c.max_ttft_ms,
+                "legs": {
+                    "total": total,
+                    "usable": usable,
+                    "retired": retired,
+                    "cooling": cooling,
+                },
+                "state": state_name,
+                "permanent": permanent,
             })
         })
         .collect();
@@ -6267,7 +6394,8 @@ mod tests {
     };
     use super::{
         Continuation, ContinuationAccounting, ContinuationTarget, DeferredRelay, SentText,
-        StreamTail, chunk_is_done_only, chunk_is_error_only, deferred_relay, resume_body, resumed,
+        StreamTail, chunk_is_done_only, chunk_is_error_only, deferred_relay, request_uses_tools,
+        resume_body, resumed,
     };
     use crate::app::{AppState, Components};
     use crate::config::{ComboTarget, ServerConfig};
@@ -6859,6 +6987,7 @@ mod tests {
             tried: 1,
             last_provider: None,
             diagnostic: None,
+            permanent: false,
         };
         assert_eq!(outcome_label(&AttemptOutcome::Abort(report)), "abort");
     }
@@ -11118,6 +11247,7 @@ mod tests {
             resilience_cfg: ar_route::AttemptResilience::default(),
             deadline_budget: Duration::from_secs(30),
             requested_model: Strng::from("combo"),
+            tool_calling: false,
             accounting: None,
         };
         let cut: CutFlag = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -11566,6 +11696,7 @@ mod tests {
             resilience_cfg: ar_route::AttemptResilience::default(),
             deadline_budget: Duration::from_secs(30),
             requested_model: Strng::from("combo"),
+            tool_calling: false,
             accounting: None,
         };
         // Not cut: the upstream reported a normal end of stream.
@@ -11729,6 +11860,34 @@ mod tests {
         let _ = tee.next().await;
         drop(tee);
         assert!(only_row(&ledger).is_none());
+    }
+
+    #[test]
+    fn request_uses_tools_should_detect_tool_traffic() {
+        assert!(request_uses_tools(
+            br#"{"model":"m","tools":[{"type":"function","function":{"name":"f"}}],"messages":[]}"#
+        ));
+        assert!(request_uses_tools(
+            br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"1"}]}]}"#
+        ));
+        assert!(request_uses_tools(
+            br#"{"model":"m","messages":[{"role":"tool","content":"out"}]}"#
+        ));
+        assert!(request_uses_tools(
+            br#"{"model":"m","functions":[{"name":"f"}]}"#
+        ));
+    }
+
+    #[test]
+    fn request_uses_tools_should_pass_plain_chat() {
+        assert!(!request_uses_tools(
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#
+        ));
+        // The word "tool" inside prompt text is not a declaration.
+        assert!(!request_uses_tools(
+            br#"{"model":"m","messages":[{"role":"user","content":"explain tools"}]}"#
+        ));
+        assert!(!request_uses_tools(b"not json"));
     }
 
     #[test]

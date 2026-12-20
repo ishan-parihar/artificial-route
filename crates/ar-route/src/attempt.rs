@@ -311,6 +311,10 @@ pub struct AbortReport {
     pub last_provider: Option<ProviderId>,
     /// Last target that refused the request, when this abort followed dispatch.
     pub diagnostic: Option<AttemptDiagnostic>,
+    /// Whether the abort is *permanent*: every leg was skipped because it is
+    /// retired, so no cooldown window will ever re-admit it. Clients should
+    /// read this as "pick a different combo", not "wait and retry".
+    pub permanent: bool,
 }
 
 /// Safe, structured details for one failed upstream attempt.
@@ -403,6 +407,20 @@ const CAPABILITY_400_CODES: &[&str] = &[
 /// validates before dispatch. Generic `invalid_request_error` is deliberately
 /// absent: providers use it for target-specific incompatibilities too.
 const GLOBAL_SHAPE_400_CODES: &[&str] = &["invalid_json", "malformed_json"];
+
+/// 422 bodies that verdict the *request*, not the model: an unsupported
+/// parameter, a context window the prompt overflows, or a content-policy
+/// refusal. Every leg can reject the same shape, and none of them is "down" —
+/// so `charge_failure` must not escalate a model lockout off these. The 400
+/// tables above are reused verbatim: a provider that spells its capability
+/// refusal `unsupported_parameter` says the same thing at 422 as at 400.
+const REQUEST_VERDICT_422_ROWS: &[&str] = &[
+    "content_policy",
+    "content policy",
+    "safety",
+    "moderation",
+    "blocked by policy",
+];
 
 /// 402 is a payment-required status: a spent allowance, never a rate limit.
 /// Upstream reads the same way (`combo/quotaExhaustion.ts`'s status arm), and
@@ -565,10 +583,60 @@ fn classify_status_detailed(status: u16, body: &str) -> ClassifiedStep {
             },
         };
     }
+    if status == 422 {
+        let rule = classify_422(body);
+        return match rule {
+            "global_request_422" => ClassifiedStep {
+                step: Step::Abort {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                },
+                rule,
+            },
+            _ => ClassifiedStep {
+                step: Step::Failover { status },
+                rule,
+            },
+        };
+    }
     ClassifiedStep {
         step: Step::Failover { status },
         rule: "http_status",
     }
+}
+
+/// Classifies a bounded 422 body into the three verdicts the loop acts on.
+///
+/// `global_request_422` — the request itself is malformed (syntax-level
+/// codes, or prose naming the request's structure). Retrying it anywhere
+/// produces the same refusal, so the loop aborts and the client sees the
+/// honest 4xx instead of a 503.
+///
+/// `request_verdict_422` — the refusal names a request property (parameter,
+/// context window, content policy) rather than the model's health. The loop
+/// still fails over — a sibling may accept the shape — but `charge_failure`
+/// charges no model lockout: cooling a healthy leg for a client's payload is
+/// how the 2026-12-20 storm escalated 3s→96s locks across both mistral-5-flash
+/// and inkling-2-small while every request re-earned them.
+///
+/// `unclassified_422` — no request signal recognised. Falls through to the
+/// ordinary Transient path, which keeps the lockout: an unexplained 422 may
+/// still be a model-level fault, and G1's body logging is what will tell us
+/// which bodies deserve promotion into the tables above.
+fn classify_422(body: &str) -> &'static str {
+    if json_error_has_code(body, GLOBAL_SHAPE_400_CODES) {
+        return "global_request_422";
+    }
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("invalid request") || lower.contains("malformed request") {
+        return "global_request_422";
+    }
+    if json_error_has_code(body, CAPABILITY_400_CODES)
+        || ADVANCE_400_ROWS.iter().any(|row| lower.contains(row))
+        || REQUEST_VERDICT_422_ROWS.iter().any(|row| lower.contains(row))
+    {
+        return "request_verdict_422";
+    }
+    "unclassified_422"
 }
 
 /// Classifies a bounded 400 body without treating ambiguous prose as a global
@@ -918,6 +986,17 @@ fn charge_failure(
     // unchanged — for them the layering collapses on purpose, because there
     // is nothing for a dead credential to fall back to.
     let multi = resilience.is_multi(provider);
+    // A 422 whose body verdicts the request — unsupported parameter, context
+    // window, content policy — convicts the payload, not the model. The model
+    // lockout is model-scoped and escalating: charging it here is how one
+    // client's bad payload cooled mistral-5-flash and inkling-2-small for
+    // every other client, doubling 3s→96s while each request re-earned the
+    // lock (2026-12-20 storm). Failover still runs — a sibling may accept the
+    // shape — but nothing accrues. Unclassified 422s fall through to the
+    // ordinary Transient arm below.
+    if status == 422 && classify_422(body) == "request_verdict_422" {
+        return (Duration::ZERO, false);
+    }
     match classify_fault(status, body) {
         // Retirement is the whole answer here. A cooldown would just buy one
         // wasted upstream call per window, forever. A *provider*-wide
@@ -1288,6 +1367,7 @@ async fn attempt_loop_inner<E: Executor + ?Sized>(
             tried: 0,
             last_provider: None,
             diagnostic: None,
+            permanent: true,
         }));
     }
 
@@ -1374,6 +1454,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
             tried: 0,
             last_provider: None,
             diagnostic: None,
+            permanent: true,
         }));
     }
 
@@ -1412,6 +1493,13 @@ async fn attempt_sweep<E: Executor + ?Sized>(
     // immediately just re-walks the same cooling chain.
     let mut earliest_skipped: Option<Duration> = None;
     let mut skipped_by: Option<ProviderId> = None;
+    // Skip-reason accounting for `terminate`: a leg skipped because it is
+    // *retired* never comes back, while a cooling or breaker-open leg does.
+    // The abort reason and error class differ on exactly this split —
+    // "every provider is cooling down" on a fully-retired chain is the lie
+    // that kept `mistral-1t` clients retrying a dead model (2026-12-20).
+    let mut skipped_permanent = false;
+    let mut skipped_transient = false;
 
     // AR-3: the per-combo cap resolved by the caller, defaulting to the global
     // one. Never larger than the chain itself: a chain of three cannot spend
@@ -1448,6 +1536,13 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         let probe = cooling && resilience.spend_model_probe(provider.as_str(), model);
         if cooling && !probe {
             tracing::debug!(provider = %provider, model, "skipping cooling target");
+            if resilience.is_retired_model(provider.as_str(), model)
+                || resilience.is_retired_provider(provider.as_str())
+            {
+                skipped_permanent = true;
+            } else {
+                skipped_transient = true;
+            }
             if let Some(remaining) = resilience
                 .model_cooling(provider.as_str(), model)
                 .or_else(|| resilience.cooling(provider.as_str()))
@@ -1481,6 +1576,11 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                 state = ?resilience.breaker_state(provider.as_str()),
                 "skipping provider behind an open breaker"
             );
+            if resilience.is_retired_provider(provider.as_str()) {
+                skipped_permanent = true;
+            } else {
+                skipped_transient = true;
+            }
             // An open breaker is the one skip reason with a *known* window:
             // `opened_at + reset_window`. Reporting it lets the client see a
             // `Retry-After` it can actually honour instead of a bare `503`,
@@ -1946,6 +2046,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                                 tried,
                                 last_provider: Some(provider.clone()),
                                 diagnostic: Some(diagnostic),
+                                permanent: false,
                             }));
                         }
                         Step::Failover { status } => {
@@ -1961,12 +2062,13 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                             }
                             last_diagnostic = Some(diagnostic);
                             let mut quota = quota_seen;
+                            let body = body_text(&upstream);
                             let (cooldown, throttled) = charge_failure(
                                 resilience,
                                 provider,
                                 model,
                                 status,
-                                &body_text(&upstream),
+                                &body,
                                 upstream.retry_after,
                                 &mut quota,
                             );
@@ -1974,6 +2076,16 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                             clear_stale_pin(pins, canonical.session.as_deref(), provider);
                             // This target is done: the request moves to the next one.
                             crate::strategy::TargetLoads::global().release(&load_key);
+                            // The body excerpt is what makes a status
+                            // diagnosable: `422` alone cannot say whether the
+                            // request shape or the model was rejected, and the
+                            // journal is the only place that answer survives.
+                            // `body_text` already caps at MAX_BODY_SCAN; the
+                            // log slice is tighter still so an echoed prompt
+                            // cannot ride a WARN line.
+                            const LOG_BODY_CHARS: usize = 400;
+                            let body_excerpt: String =
+                                body.chars().take(LOG_BODY_CHARS).collect();
                             tracing::warn!(
                                 provider = %provider,
                                 upstream_model = model,
@@ -1981,6 +2093,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                                 status,
                                 classifier_rule = rule,
                                 cooldown_ms = cooldown.as_millis() as u64,
+                                body = %body_excerpt,
                                 "attempt failed over"
                             );
                             AttemptVerdict {
@@ -2017,6 +2130,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                         tried,
                         last_provider: Some(provider.clone()),
                         diagnostic: None,
+                        permanent: false,
                     }));
                 }
                 Err(ExecError::Transport(msg)) => {
@@ -2099,6 +2213,7 @@ async fn attempt_sweep<E: Executor + ?Sized>(
         earliest_skipped,
         skipped_by,
         last_diagnostic,
+        skipped_permanent && !skipped_transient,
     ))
 }
 
@@ -2288,6 +2403,10 @@ struct AttemptVerdict {
 /// `earliest` is the soonest *throttled* key, never a transport-failure
 /// backoff: a dead socket's 3s guess is our own, and advertising it would invite
 /// the client back before the one provider that actually said "not before 30s".
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct chain verdict the collapse must weigh; bundling them into a struct would hide which one decided the outcome"
+)]
 fn terminate(
     last: Option<AttemptVerdict>,
     throttled_by: Option<(ProviderId, bool)>,
@@ -2296,8 +2415,23 @@ fn terminate(
     earliest_skipped: Option<Duration>,
     skipped_by: Option<ProviderId>,
     diagnostic: Option<AttemptDiagnostic>,
+    permanent: bool,
 ) -> AttemptOutcome {
     let Some(verdict) = last else {
+        // Every leg was skipped before dispatch. Retirement is the one skip
+        // reason no timer reverses: when it is the *only* reason, the honest
+        // answer is a permanent refusal, not a cooldown the client will wait
+        // out forever.
+        if permanent {
+            return AttemptOutcome::Abort(AbortReport {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                reason: "every provider in the chain is retired".to_owned(),
+                tried,
+                last_provider: None,
+                diagnostic: None,
+                permanent: true,
+            });
+        }
         // Nothing was dispatched. When the skips left a recovery window — a
         // key or model still cooling — the client gets a 429 with that window
         // rather than a 503 that reads as "gateway broken" and invites an
@@ -2320,6 +2454,7 @@ fn terminate(
             tried,
             last_provider: None,
             diagnostic: None,
+            permanent: false,
         });
     };
     let AttemptVerdict {
@@ -2371,6 +2506,18 @@ fn terminate(
 /// gateway documents, and far above the near-instant socket death the gate
 /// exists to catch.
 const FIRST_BYTE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Ceiling on the first-byte watchdog, however generous `max_ttft_ms` is.
+///
+/// `max_ttft_ms` is a *client patience* knob: how long the caller will wait
+/// for the first token before giving up. It is not a licence to hold a dead
+/// leg open — a stream that has produced zero bytes in 30 s is not slow, it
+/// is the dead-by-hang shape measured on nvidia's saturated models (zero
+/// bytes for 90 s+, burning the whole window per attempt while every sibling
+/// waits). Capping the gate at 30 s keeps failover latency bounded no matter
+/// what the combo's TTFT budget says; a model whose first token legitimately
+/// takes longer than that is already outside what this estate serves.
+pub const FIRST_BYTE_HANG_CAP: Duration = Duration::from_secs(30);
 
 /// Upper bound on the success body the loop buffers for its own scan.
 ///
@@ -4490,6 +4637,79 @@ mod tests {
                 .iter()
                 .all(|body| classify_400(body) == "provider_capability_400")
         );
+    }
+
+    #[test]
+    fn a_request_verdict_422_fails_over_without_locking_the_model() {
+        let bodies = [
+            r#"{"error":{"code":"unsupported_parameter","message":"unsupported parameter: foo"}}"#,
+            "context length exceeded",
+            "request blocked by content policy",
+        ];
+        for body in bodies {
+            let classified = classify_status_detailed(422, body);
+            assert_eq!(
+                classified.step,
+                Step::Failover { status: 422 },
+                "{body} should fail over"
+            );
+            assert_eq!(classified.rule, "request_verdict_422");
+            let r = Resilience::new();
+            let mut quota = false;
+            let (cooldown, retry) = super::charge_failure(
+                &r,
+                &ProviderId::new("p"),
+                "m",
+                422,
+                body,
+                None,
+                &mut quota,
+            );
+            assert_eq!(cooldown, Duration::ZERO, "{body} charges no cooldown");
+            assert!(!retry);
+            assert!(
+                !r.is_cooling_for("p", "m"),
+                "{body} must not lock the model"
+            );
+        }
+    }
+
+    #[test]
+    fn a_global_request_422_aborts_with_the_honest_status() {
+        for body in [
+            r#"{"error":{"code":"malformed_json","message":"bad"}}"#,
+            "invalid request: messages must alternate",
+        ] {
+            let classified = classify_status_detailed(422, body);
+            assert_eq!(
+                classified.step,
+                Step::Abort {
+                    status: StatusCode::UNPROCESSABLE_ENTITY
+                },
+                "{body} should abort"
+            );
+            assert_eq!(classified.rule, "global_request_422");
+        }
+    }
+
+    #[test]
+    fn an_unclassified_422_keeps_the_transient_lockout() {
+        let classified = classify_status_detailed(422, "upstream hiccup");
+        assert_eq!(classified.step, Step::Failover { status: 422 });
+        assert_eq!(classified.rule, "unclassified_422");
+        let r = Resilience::new();
+        let mut quota = false;
+        let (cooldown, _) = super::charge_failure(
+            &r,
+            &ProviderId::new("p"),
+            "m",
+            422,
+            "upstream hiccup",
+            None,
+            &mut quota,
+        );
+        assert!(cooldown > Duration::ZERO, "unclassified 422 still locks");
+        assert!(r.is_cooling_for("p", "m"));
     }
 
     #[test]

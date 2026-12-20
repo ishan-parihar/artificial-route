@@ -451,7 +451,15 @@ impl Components {
             Arc::new(StaticCatalog::new(cards))
         };
 
-        let resilience = Arc::new(Resilience::new());
+        // Durable retirements live beside the observability state when a
+        // directory is armed: a 410'd model should stay retired across the
+        // restarts deploys cause, not be re-discovered dead once per boot.
+        // No obs dir means no persistence — the historical in-memory
+        // behaviour — because there is nowhere honest to put the file.
+        let resilience = Arc::new(match &self.obs_dir {
+            Some(dir) => Resilience::new().with_retirement_log(dir.join("retired.log")),
+            None => Resilience::new(),
+        });
         // Multi-credential providers fail one key at a time; marking them here
         // routes those failures to the executor's per-key cooldowns instead of
         // this table's provider-scope charges (`attempt::charge_failure`). An
