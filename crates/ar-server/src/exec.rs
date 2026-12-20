@@ -956,6 +956,9 @@ async fn unwrap_response(
             return Upstream::failure(StatusCode::BAD_GATEWAY, Bytes::from(reason), retry_after);
         }
     };
+    // A whole reply can carry the same part-array `content` a stream can;
+    // the marker check keeps a conforming body from paying a re-encode.
+    let body = normalize_completion_body(body);
     let single = |body: Bytes| Upstream {
         status,
         retry_after,
@@ -999,7 +1002,7 @@ async fn unwrap_response(
             let hinted = retry_after.or_else(|| ar_exec::cline_retry_after(&body));
             Upstream::failure(failure_status, body, hinted)
         }
-        Some(Ok(inner)) => single(inner),
+        Some(Ok(inner)) => single(normalize_completion_body(inner)),
         // Not an envelope: the gateway answered bare, so relay the exact
         // bytes rather than a re-encode of them.
         None => single(body),
@@ -1330,11 +1333,14 @@ impl ArRouteExec for HttpExec {
                         }
                     })
                 });
+                // Part-array `content` becomes the string form every reader
+                // downstream assumes, before any of them see a byte.
+                let chunks = normalize_content_stream(chunks.boxed());
                 let boxed_stream: ar_route::ChunkStream = if is_oauth {
-                    chunks.boxed()
+                    chunks
                 } else {
                     Box::pin(KeyReleaseStream {
-                        inner: chunks.boxed(),
+                        inner: chunks,
                         cfg: cfg.clone(),
                         key,
                     })
@@ -1519,6 +1525,247 @@ fn flatten(e: ar_exec::ExecError) -> ExecError {
         ar_exec::ExecError::Aborted => ExecError::Aborted,
         other => ExecError::Transport(other.to_string()),
     }
+}
+
+// ── Content-part normalization ──────────────────────────────────────
+//
+// Some OpenAI-compatible upstreams stream `choices[].delta.content` as an
+// ARRAY of typed parts rather than a string — mistral's chat API emits
+// `[{"type":"thinking","thinking":[{"type":"text","text":"…"}]},
+//   {"type":"text","text":"…"}]` — seen live on `mistral-5-flash`
+// 2026-12-20. Every reader downstream of this boundary reads `content` as a
+// string: the dialect re-framer drops the array's text outright (a
+// Responses-dialect client received a one-character answer for a full
+// completion), the sent-text judges see an empty reply and heal over it, and
+// an OpenAI client's own SDK cannot concatenate a list. Thinking parts map
+// onto `reasoning_content`, the de-facto field the rest of the proxy
+// already reads.
+//
+// The pass is deliberately narrow: only a `data:` line whose payload parses
+// AND actually carries an array `content` is re-encoded; every other byte
+// crosses untouched, so a conforming stream still relays byte-identically.
+
+/// Longest single SSE line the stream normalizer will hold before passing it
+/// through unexamined. A chat delta is hundreds of bytes; a line past this is
+/// not one, and buffering it would let an upstream grow proxy memory.
+const NORMALIZE_LINE_CAP: usize = 1024 * 1024;
+
+/// Relays `inner`, rewriting part-array `content` fields into OpenAI's
+/// string form. See the section comment above for why this sits at the exec
+/// boundary rather than in any one reader.
+fn normalize_content_stream(
+    mut inner: futures::stream::BoxStream<'static, Bytes>,
+) -> ar_route::ChunkStream {
+    Box::pin(async_stream::stream! {
+        // A `data:` payload is one JSON document on one line — embedded
+        // newlines are escaped — so line-at-a-time processing is frame-safe.
+        let mut pending: Vec<u8> = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(chunk) = inner.next().await {
+            pending.extend_from_slice(&chunk);
+            let mut start = 0;
+            for (i, byte) in pending.iter().enumerate() {
+                if *byte == b'\n' {
+                    out.extend_from_slice(&normalize_sse_line(&pending[start..=i]));
+                    start = i + 1;
+                }
+            }
+            pending.drain(..start);
+            if !out.is_empty() {
+                yield Bytes::from(std::mem::take(&mut out));
+            }
+            if pending.len() > NORMALIZE_LINE_CAP {
+                // Not a chat delta: let it cross unnormalized rather than
+                // hold it for a newline that may never come.
+                yield Bytes::from(std::mem::take(&mut pending));
+            }
+        }
+        if !pending.is_empty() {
+            out.extend_from_slice(&normalize_sse_line(&pending));
+            yield Bytes::from(out);
+        }
+    })
+}
+
+/// Rewrites one relayed line when it is a `data:` payload carrying an
+/// array-valued `content`. Everything else — comments, `event:` lines,
+/// `[DONE]`, non-SSE bodies — is returned borrowed and byte-identical.
+fn normalize_sse_line(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let borrowed = || std::borrow::Cow::Borrowed(line);
+    let Some(rest) = line.strip_prefix(b"data:") else {
+        return borrowed();
+    };
+    // SSE strips exactly one space after the colon; keep the same rule so the
+    // payload offset is honest for both `data: {…}` and `data:{…}`.
+    let payload = rest.strip_prefix(b" ").unwrap_or(rest);
+    if !content_array_marker(payload) {
+        return borrowed();
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return borrowed();
+    };
+    let mut changed = false;
+    if let Some(choices) = value
+        .get_mut("choices")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for choice in choices {
+            for key in ["delta", "message"] {
+                if let Some(container) = choice.get_mut(key) {
+                    changed |= normalize_content_container(container);
+                }
+            }
+        }
+    }
+    if !changed {
+        return borrowed();
+    }
+    let Ok(json) = serde_json::to_vec(&value) else {
+        return borrowed();
+    };
+    // The payload's own line ending is preserved: `\r\n` stays `\r\n`.
+    let ending = if line.ends_with(b"\r\n") {
+        &b"\r\n"[..]
+    } else if line.ends_with(b"\n") {
+        &b"\n"[..]
+    } else {
+        &b""[..]
+    };
+    let mut rebuilt = Vec::with_capacity(6 + json.len() + ending.len());
+    rebuilt.extend_from_slice(b"data: ");
+    rebuilt.extend_from_slice(&json);
+    rebuilt.extend_from_slice(ending);
+    std::borrow::Cow::Owned(rebuilt)
+}
+
+/// Whether `bytes` hold a `"content"` key whose value opens an array — the
+/// part-list shape this pass exists for. A `"content"` inside a JSON string
+/// arrives escaped (`\"content\"`), which cannot produce the quoted key this
+/// scans for.
+fn content_array_marker(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"content\"";
+    let mut at = 0;
+    while at + KEY.len() <= bytes.len() {
+        let Some(found) = bytes[at..]
+            .windows(KEY.len())
+            .position(|w| w == KEY)
+            .map(|p| p + at)
+        else {
+            return false;
+        };
+        let mut i = found + KEY.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            at = found + 1;
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'[') {
+            return true;
+        }
+        at = found + 1;
+    }
+    false
+}
+
+/// Rewrites one `content` field inside a `delta` or `message` object when it
+/// is a part array. Returns whether anything changed.
+///
+/// Text-bearing parts join into the string `content` OpenAI clients expect;
+/// thinking/reasoning parts join into `reasoning_content`, appended to any
+/// the upstream already sent. Parts with no text contribute nothing — they
+/// had no string form to lose.
+fn normalize_content_container(container: &mut serde_json::Value) -> bool {
+    let Some(slot) = container.get_mut("content") else {
+        return false;
+    };
+    if !slot.is_array() {
+        return false;
+    }
+    let parts = match std::mem::take(slot) {
+        serde_json::Value::Array(parts) => parts,
+        other => {
+            *slot = other;
+            return false;
+        }
+    };
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    for part in &parts {
+        if let Some(s) = part.as_str() {
+            text.push_str(s);
+            continue;
+        }
+        match part.get("type").and_then(serde_json::Value::as_str) {
+            Some("thinking") | Some("reasoning") | Some("redacted_thinking") => {
+                push_part_text(&mut reasoning, part.get("thinking"));
+                push_part_text(&mut reasoning, part.get("text"));
+            }
+            _ => push_part_text(&mut text, part.get("text")),
+        }
+    }
+    *slot = serde_json::Value::String(text);
+    if !reasoning.is_empty() {
+        match container.get_mut("reasoning_content") {
+            Some(serde_json::Value::String(existing)) => existing.push_str(&reasoning),
+            _ => {
+                container["reasoning_content"] = serde_json::Value::String(reasoning);
+            }
+        }
+    }
+    true
+}
+
+/// Appends the text a content part carries: a plain string, or a list of
+/// sub-parts each holding a `text` field (the shape a `thinking` part uses).
+fn push_part_text(out: &mut String, value: Option<&serde_json::Value>) {
+    match value {
+        Some(serde_json::Value::String(s)) => out.push_str(s),
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => out.push_str(s),
+                    other => push_part_text(out, other.get("text")),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The whole-body counterpart of [`normalize_sse_line`], for the non-streaming
+/// arm: a buffered completion whose `message.content` is a part array is
+/// re-encoded once, here, so every downstream reader keeps its string
+/// assumption. Returns the original bytes untouched unless a rewrite happened.
+fn normalize_completion_body(body: Bytes) -> Bytes {
+    if !content_array_marker(&body) {
+        return body;
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let mut changed = false;
+    if let Some(choices) = value
+        .get_mut("choices")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for choice in choices {
+            for key in ["delta", "message"] {
+                if let Some(container) = choice.get_mut(key) {
+                    changed |= normalize_content_container(container);
+                }
+            }
+        }
+    }
+    if !changed {
+        return body;
+    }
+    serde_json::to_vec(&value).map(Bytes::from).unwrap_or(body)
 }
 
 // The executor is shared across tasks; prove it at compile time rather than
@@ -2296,5 +2543,126 @@ mod tests {
             assert_eq!(state[0].throttle_strikes, 0);
             assert!(state[0].blocked_until.is_none());
         }
+    }
+
+    // ── Content-part normalization ──────────────────────────────────
+    //
+    // The live shape this guards: mistral's chat stream carries the answer
+    // inside `delta.content` part arrays, which every downstream reader
+    // (re-framer, sent-text judges, client SDKs) reads as a string. Seen
+    // 2026-12-20: a Responses-dialect client received "." for a full answer.
+
+    async fn collect_normalized(chunks: &[&[u8]]) -> Vec<u8> {
+        use futures::StreamExt as _;
+        let owned: Vec<Bytes> = chunks.iter().map(|c| Bytes::copy_from_slice(c)).collect();
+        let inner: futures::stream::BoxStream<'static, Bytes> =
+            futures::stream::iter(owned).boxed();
+        let mut out = Vec::new();
+        let mut stream = super::normalize_content_stream(inner);
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn part_array_content_is_rewritten_to_string_and_thinking_to_reasoning() {
+        let frame = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[",
+            "{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"I need respond\"}]},",
+            "{\"type\":\"text\",\"text\":\"I have confirmed the details\"}]},",
+            "\"finish_reason\":null}]}\n\n"
+        );
+        let out = collect_normalized(&[frame.as_bytes()]).await;
+        let text = String::from_utf8(out).unwrap();
+
+        assert!(
+            text.contains("\"content\":\"I have confirmed the details\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"reasoning_content\":\"I need respond\""),
+            "{text}"
+        );
+        assert!(!text.contains("\"type\":\"thinking\""), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_data_line_split_across_chunks_is_still_rewritten() {
+        let whole = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"split\"}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mid = whole.len() / 2;
+        let out = collect_normalized(&[&whole.as_bytes()[..mid], &whole.as_bytes()[mid..]]).await;
+        let text = String::from_utf8(out).unwrap();
+
+        assert!(text.contains("\"content\":\"split\""), "{text}");
+        assert!(text.contains("data: [DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_conforming_stream_relayes_byte_identical() {
+        let wire = concat!(
+            ": keepalive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "event: message\n",
+            "data: [DONE]\n\n"
+        );
+        let out = collect_normalized(&[wire.as_bytes()]).await;
+
+        assert_eq!(
+            out,
+            wire.as_bytes(),
+            "conforming bytes must not be rewritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn crlf_lines_keep_their_ending_when_rewritten() {
+        let frame = "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}]}\r\n";
+        let out = collect_normalized(&[frame.as_bytes()]).await;
+        let text = String::from_utf8(out).unwrap();
+
+        assert!(text.ends_with("\r\n"), "{text}");
+        assert!(text.contains("\"content\":\"x\""), "{text}");
+    }
+
+    #[test]
+    fn marker_ignores_an_escaped_content_key_inside_a_string() {
+        // `\"content\":[` inside answer text is not a content key.
+        assert!(!super::content_array_marker(
+            br#"{"delta":{"content":"say \"content\":[ loudly"}}"#
+        ));
+        assert!(super::content_array_marker(
+            br#"{"delta":{"content":[{"type":"text"}]}}"#
+        ));
+        // Whitespace between the tokens still counts.
+        assert!(super::content_array_marker(br#"{"content" :  [1]}"#));
+    }
+
+    #[test]
+    fn whole_body_rewrite_joins_message_content_parts() {
+        let body = Bytes::from_static(
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"whole "},{"type":"text","text":"answer"}]},"finish_reason":"stop"}]}"#,
+        );
+        let out = super::normalize_completion_body(body);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+
+        assert_eq!(
+            value["choices"][0]["message"]["content"], "whole answer",
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn whole_body_without_part_arrays_returns_the_same_bytes() {
+        let body = Bytes::from_static(
+            br#"{"choices":[{"message":{"role":"assistant","content":"plain"}}]}"#,
+        );
+        let out = super::normalize_completion_body(body.clone());
+
+        assert_eq!(out, body);
     }
 }
