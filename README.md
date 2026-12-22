@@ -4,6 +4,8 @@
 
 **One OpenAI-compatible endpoint over 276 providers — a static binary that idles at ~28 MiB serving the full catalog.** A minimal-RAM Rust port of the OmniRoute gateway core: same combos, strategies and dialects, none of the desktop. File YAML in, SSE out — no runtime dependencies. A small built-in control page at `/ui` edits the same YAML; the full OmniRoute dashboard is an optional extra.
 
+![Artificial Route control page](docs/audit/2026-10-19-ui-dashboard/loopback-1440.png)
+
 Every document in `docs/` is listed with the question it answers in [docs/PAGE-INDEX.md](docs/PAGE-INDEX.md).
 
 ## Install
