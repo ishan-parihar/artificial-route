@@ -35,8 +35,9 @@ use ar_exec::{DEFAULT_FRAME_CAP, SseDecoder, SseEvent};
 use ar_registry::WireFormat;
 use ar_route::ChunkStream;
 use ar_translate::{
-    AnthropicStream, GeminiStream, ResponsesStream, ToolNamespaces, claude_stop_reason,
-    openai_reply_to_anthropic, openai_reply_to_ollama, openai_reply_to_responses,
+    AnthropicStream, GeminiStream, GeminiSseEncoder, ResponsesStream, ToolNamespaces,
+    claude_stop_reason, openai_reply_to_anthropic, openai_reply_to_gemini,
+    openai_reply_to_ollama, openai_reply_to_responses, strip_gemini_carriers,
 };
 
 use crate::routes::Dialect;
@@ -58,10 +59,15 @@ pub(crate) fn completion(source: WireFormat, value: Value) -> Option<Value> {
 #[must_use]
 pub(crate) fn reply(dialect: Dialect, completion: Value) -> Value {
     match dialect {
-        Dialect::OpenAi => completion,
+        // The passthrough arm is also the strip arm: a Gemini-served reply
+        // carries its origin parts under a carrier key only
+        // `openai_reply_to_gemini` may read, so an OpenAI client gets the
+        // completion minus that key rather than the bytes as they arrived.
+        Dialect::OpenAi => strip_gemini_carriers(completion),
         Dialect::Anthropic => openai_reply_to_anthropic(&completion),
         Dialect::Ollama => openai_reply_to_ollama(&completion),
         Dialect::Responses => openai_reply_to_responses(&completion),
+        Dialect::Gemini => openai_reply_to_gemini(&completion),
     }
 }
 
@@ -209,6 +215,9 @@ struct Reframer {
     /// The request's own map of the flat tool names it declared under a
     /// namespace, so a `function_call` item can carry the namespace back.
     namespaces: ToolNamespaces,
+    /// The Gemini dialect's chunk converter: OpenAI chunks in, whole
+    /// `GenerateContentResponse` frames out. Idle for every other dialect.
+    gemini: GeminiSseEncoder,
 }
 
 /// A content block or output item left open.
@@ -254,6 +263,7 @@ impl Reframer {
             usage: None,
             lift: Lift::for_source(source),
             namespaces: namespaces.clone(),
+            gemini: GeminiSseEncoder::new(),
         }
     }
 
@@ -302,6 +312,24 @@ impl Reframer {
                 self.finish_reason = Some(reason.to_owned());
             }
             return vec![Bytes::from(format!("data: {chunk}\n\n"))];
+        }
+        // The Gemini dialect converts every chunk — usage-only `choices: []`
+        // frames included, because the encoder joins them into the terminal
+        // `usageMetadata`. The finish is recorded here as well, because `end()`
+        // gates the terminal frame on it.
+        if matches!(self.dialect, Dialect::Gemini) {
+            if let Some(reason) = chunk
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+            {
+                self.finish_reason = Some(reason.to_owned());
+            }
+            return self
+                .gemini
+                .push(chunk)
+                .into_iter()
+                .map(|frame| Bytes::from(format!("data: {frame}\n\n")))
+                .collect();
         }
         let Some(choice) = chunk.pointer("/choices/0") else {
             return out;
@@ -391,6 +419,13 @@ impl Reframer {
                 });
                 self.emit(json!({ "type": event, "response": response }), &mut out);
             }
+            Dialect::Gemini => {
+                // The encoder already holds the finish reason and the last
+                // usage; `finish` emits the one terminal frame that joins them.
+                for frame in self.gemini.finish(self.finish_reason.as_deref()) {
+                    out.push(Bytes::from(format!("data: {frame}\n\n")));
+                }
+            }
             Dialect::Ollama => {
                 let mut message = json!({ "role": "assistant", "content": "" });
                 if !self.tools.is_empty() {
@@ -451,7 +486,9 @@ impl Reframer {
                 }),
                 out,
             ),
-            Dialect::Ollama | Dialect::OpenAi => {}
+            // Gemini never reaches `open`: its chunks go to `GeminiSseEncoder`
+            // before this state machine, which has no opening frame to send.
+            Dialect::Ollama | Dialect::OpenAi | Dialect::Gemini => {}
         }
     }
 
@@ -621,7 +658,7 @@ impl Reframer {
                     "part": { "type": "output_text", "text": "", "annotations": [] },
                 })
             }
-            Dialect::Ollama | Dialect::OpenAi => return,
+            Dialect::Ollama | Dialect::OpenAi | Dialect::Gemini => return,
         };
         self.emit(data, out);
     }
@@ -677,7 +714,7 @@ impl Reframer {
                 "output_index": index,
                 "delta": arguments,
             }),
-            Dialect::Ollama | Dialect::OpenAi => return,
+            Dialect::Ollama | Dialect::OpenAi | Dialect::Gemini => return,
         };
         self.emit(data, out);
     }
@@ -723,7 +760,7 @@ impl Reframer {
                 "output_index": index,
                 "item": item,
             }),
-            Dialect::Ollama | Dialect::OpenAi => return,
+            Dialect::Ollama | Dialect::OpenAi | Dialect::Gemini => return,
         };
         self.emit(data, out);
     }
@@ -859,7 +896,7 @@ impl Reframer {
                 );
                 self.items.push(item);
             }
-            (Dialect::Ollama | Dialect::OpenAi, _) => {}
+            (Dialect::Ollama | Dialect::OpenAi | Dialect::Gemini, _) => {}
         }
     }
 

@@ -55,7 +55,8 @@ use crate::anthropic::{
     AnthropicBlock, AnthropicBlockContent, AnthropicContent, AnthropicMessages,
 };
 use crate::canonical::{
-    CanonicalChat, CanonicalResponse, FinishReason, MediaPart, Msg, Role, ToolCall, Usage,
+    CanonicalChat, CanonicalResponse, FinishReason, MediaPart, Msg, ReasoningBlock, ReasoningKind,
+    Role, ToolCall, Usage,
 };
 use crate::gemini::{GeminiChat, GeminiContent, GeminiPart};
 use crate::media::Modality;
@@ -105,6 +106,9 @@ pub enum Pair {
     CanonicalToClaudeResponse,
     /// canonical response -> OpenAI Responses response object.
     CanonicalToResponsesResponse,
+    /// canonical response -> Gemini `GenerateContentResponse` object, with the
+    /// `GenerateContentResponse` SSE framing for streams.
+    CanonicalToGeminiResponse,
 }
 
 impl Pair {
@@ -128,6 +132,7 @@ impl Pair {
         Self::CanonicalToGitlab,
         Self::CanonicalToClaudeResponse,
         Self::CanonicalToResponsesResponse,
+        Self::CanonicalToGeminiResponse,
     ];
 
     /// The stable `source-to-target` name, as it appears in
@@ -151,6 +156,7 @@ impl Pair {
             Self::CanonicalToGitlab => "canonical-to-gitlab",
             Self::CanonicalToClaudeResponse => "canonical-to-claude-response",
             Self::CanonicalToResponsesResponse => "canonical-to-responses-response",
+            Self::CanonicalToGeminiResponse => "canonical-to-gemini-response",
         }
     }
 }
@@ -223,7 +229,7 @@ pub struct MissingPair {
 ///
 /// Derived from the `register(...)` calls in
 /// `../OmniRoute/open-sse/translator/{request,response}/`, read against
-/// `formats.ts`, minus the fifteen in [`supported_pairs`]. Two adjustments to
+/// `formats.ts`, minus the seventeen in [`supported_pairs`]. Two adjustments to
 /// that raw list, both stated so the count is traceable rather than asserted:
 ///
 /// * `antigravity` is `gemini` under a second dialect name — the reference
@@ -237,12 +243,13 @@ pub struct MissingPair {
 /// # What is left, and why
 ///
 /// * Every cell whose reference mapper is a **chunk-level state machine**:
-///   `canonical-to-claude-response` and `canonical-to-gemini-response` need
-///   block-index allocation, incremental tool-call argument accumulation and
-///   deferred terminal emission, and this crate's response mapper is
-///   non-streaming so there is no cross-chunk state to accumulate into. The two
-///   non-streaming response mappers that *were* ported — the Claude and
-///   Responses envelopes — are ported as envelopes, not as state machines.
+///   `canonical-to-claude-response` needs block-index allocation, incremental
+///   tool-call argument accumulation and deferred terminal emission, and this
+///   crate's response mapper is non-streaming so there is no cross-chunk state
+///   to accumulate into. The non-streaming response mappers that *were* ported
+///   — the Claude, Responses and Gemini envelopes — are ported as envelopes;
+///   Gemini's streaming half is [`crate::GeminiSseEncoder`], which the
+///   `ar-server` re-framer drives chunk by chunk.
 /// * `canonical-to-responses-response`'s tool items, for the same reason:
 ///   canonical carries no tool registry to emit a `function_call` item from.
 /// * **Every remaining `*-to-openai` response cell.** These are the *response*
@@ -297,10 +304,6 @@ pub fn missing_pairs() -> &'static [MissingPair] {
         MissingPair {
             name: "canonical-to-claude-response-stream",
             reference: "OmniRoute/open-sse/translator/response/openai-to-claude.ts",
-        },
-        MissingPair {
-            name: "canonical-to-gemini-response",
-            reference: "OmniRoute/open-sse/translator/response/openai-to-antigravity.ts (re-registered by openai-to-gemini.ts; streaming SSE in openai-to-gemini-sse.ts)",
         },
         MissingPair {
             name: "canonical-to-responses-response-stream",
@@ -456,21 +459,28 @@ impl ArTranslate<AnthropicMessages> for AnthropicInbound {
                     text: text.clone(),
                     media: Vec::new(),
                     tool_calls: Vec::new(),
+                    reasoning: Vec::new(),
                 },
                 AnthropicContent::Blocks(blocks) => anthropic_blocks(blocks)?,
             };
             // `tool_result` blocks become their own turns, emitted before the
             // parent so the correlation reads in order. A parent left with no
             // text *and* no media after that is dropped rather than sent as an
-            // empty turn.
+            // empty turn — unless it carries reasoning, which is content the
+            // same-wire replay needs even when the turn said nothing visible.
             messages.extend(split.tool_msgs);
-            if !split.text.is_empty() || !split.media.is_empty() || !split.tool_calls.is_empty() {
+            if !split.text.is_empty()
+                || !split.media.is_empty()
+                || !split.tool_calls.is_empty()
+                || !split.reasoning.is_empty()
+            {
                 messages.push(Msg {
                     role,
                     content: split.text,
                     media: split.media,
                     tool_calls: split.tool_calls,
                     tool_call_id: None,
+                    reasoning: split.reasoning,
                 });
             }
         }
@@ -518,16 +528,19 @@ impl ArTranslate<ResponsesApi> for ResponsesInbound {
             ResponsesInput::Items(items) => {
                 for item in items {
                     let msg = responses_item(item)?;
-                    // A `reasoning` item normalises to an empty assistant
-                    // message *with no tool calls*; it is dropped here rather
-                    // than pushed, so the canonical conversation carries no
-                    // trace of prior thinking and the upstream never sees it.
+                    // A `reasoning` item normalises to an assistant message
+                    // with empty text but a non-empty `reasoning` carrier, so
+                    // the reasoning check keeps it; every other empty
+                    // assistant turn is dropped here rather than pushed, so
+                    // the canonical conversation carries no trace of prior
+                    // thinking beyond its opaque carriers.
                     // A `function_call` item also normalises to an assistant
                     // turn with empty text, but it carries a tool call, so the
                     // same test keeps it.
                     if !(msg.role == Role::Assistant
                         && msg.content.is_empty()
-                        && msg.tool_calls.is_empty())
+                        && msg.tool_calls.is_empty()
+                        && msg.reasoning.is_empty())
                     {
                         messages.push(msg);
                     }
@@ -597,6 +610,7 @@ impl ArTranslate<OllamaChat> for OllamaInbound {
                 media,
                 tool_calls,
                 tool_call_id,
+                reasoning: Vec::new(),
             });
         }
 
@@ -724,23 +738,22 @@ fn gemini_content(content: GeminiContent) -> Result<Vec<Msg>, TranslateError> {
     let mut media = Vec::new();
     let mut tool_msgs = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut reasoning: Vec<ReasoningBlock> = Vec::new();
 
     for part in parts {
-        // A thought part is the model's own reasoning from a prior turn. The
-        // reference splits it into `reasoning_content`; canonical has nowhere to
-        // put that, and folding it into `content` would leak private reasoning
-        // into the visible message. Reject it rather than misplace it.
-        if part.thought == Some(true) {
-            return Err(TranslateError::UnsupportedPart {
-                kind: "thought".to_owned(),
-            });
-        }
-
         if let Some(call) = part.function_call.as_ref() {
             // The call is canonical, so every dialect can answer it. A call with no
             // name cannot be answered by name later, so it crosses as a carried part.
             match gemini_tool_call(call) {
-                Some(canonical) => tool_calls.push(canonical),
+                Some(mut canonical) => {
+                    // The signature is a sibling of `functionCall` on the part,
+                    // so it sits in `part.rest`; `call.rest` covers a client
+                    // that nested it inside the call object instead.
+                    canonical.thought_signature = gemini_part_signature(&part)
+                        .map(str::to_owned)
+                        .or(canonical.thought_signature);
+                    tool_calls.push(canonical);
+                }
                 None => media.push(MediaPart::new("functionCall", json!(call))),
             }
             continue;
@@ -763,6 +776,36 @@ fn gemini_content(content: GeminiContent) -> Result<Vec<Msg>, TranslateError> {
             continue;
         }
 
+        // A `thought: true` part is the model's own reasoning from a prior
+        // turn. It is captured as an opaque carrier — the whole part,
+        // `thoughtSignature` included — rather than folded into `content`
+        // (which would leak private reasoning into the visible message) or
+        // dropped (which is what this adapter used to do by rejecting it).
+        // The Gemini renderer replays the payload verbatim; every other wire
+        // strips it.
+        if part.thought == Some(true) {
+            reasoning.push(ReasoningBlock {
+                source_wire: "gemini".to_owned(),
+                source_provider: None,
+                kind: ReasoningKind::Text,
+                payload: serde_json::to_value(&part).unwrap_or(serde_json::Value::Null),
+            });
+            continue;
+        }
+
+        // A `thoughtSignature` on a non-thought, non-call part signs that
+        // part for replay. The signature alone is carried — the part's own
+        // text already joined `content` — and the Gemini renderer re-attaches
+        // it to the turn's first unsigned part.
+        if let Some(signature) = gemini_part_signature(&part) {
+            reasoning.push(ReasoningBlock {
+                source_wire: "gemini".to_owned(),
+                source_provider: None,
+                kind: ReasoningKind::Signature,
+                payload: json!({ "thoughtSignature": signature }),
+            });
+        }
+
         if let Some(value) = part.text {
             text.push(value);
         }
@@ -770,16 +813,27 @@ fn gemini_content(content: GeminiContent) -> Result<Vec<Msg>, TranslateError> {
 
     // Tool results first, mirroring the reference, then the turn they shared.
     let mut out = tool_msgs;
-    if !text.is_empty() || !media.is_empty() || !tool_calls.is_empty() {
+    if !text.is_empty() || !media.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
         out.push(Msg {
             role,
             content: text.join("\n"),
             media,
             tool_calls,
             tool_call_id: None,
+            reasoning,
         });
     }
     Ok(out)
+}
+
+/// The `thoughtSignature` a Gemini part carries, under either spelling the
+/// wire has used. `rest` holds it because [`GeminiPart`] does not name the
+/// field — the signature is opaque to every consumer but the Gemini renderer.
+fn gemini_part_signature(part: &GeminiPart) -> Option<&str> {
+    part.rest
+        .get("thoughtSignature")
+        .or_else(|| part.rest.get("thought_signature"))
+        .and_then(serde_json::Value::as_str)
 }
 
 /// The canonical call a `functionCall` part makes, or `None` when it has no name.
@@ -794,11 +848,21 @@ pub(crate) fn gemini_tool_call(call: &crate::gemini::GeminiFunctionCall) -> Opti
         .get("id")
         .and_then(serde_json::Value::as_str)
         .map_or_else(|| name.clone(), str::to_owned);
+    // Gemini 3 signs each `functionCall` part; the signature rides in `rest`
+    // because [`crate::gemini::GeminiFunctionCall`] does not name it. It has
+    // to travel with the call — see [`crate::ToolCall::thought_signature`].
+    let thought_signature = call
+        .rest
+        .get("thoughtSignature")
+        .or_else(|| call.rest.get("thought_signature"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     Some(ToolCall {
         id,
         name,
         arguments: call.args.clone().unwrap_or_else(|| json!({})),
         namespace: None,
+        thought_signature,
     })
 }
 
@@ -878,9 +942,12 @@ pub fn to_openai(response: &CanonicalResponse) -> serde_json::Value {
 ///
 /// `None` when the body has no text candidate to render: a blocked prompt, or an
 /// error object. Those relay unchanged. Thought parts are the model's reasoning
-/// rather than its answer, so they stay out of the content. A function call is
-/// carried as a tool call, and an empty text reply is still rendered, so the
-/// caller's empty-completion check can judge it.
+/// rather than its answer, so they stay out of the content — but they are not
+/// lost: the reply's own `parts`, `usageMetadata` and `finishReason` ride the
+/// completion under the origin carrier, which is what lets
+/// [`crate::openai_reply_to_gemini`] hand a Gemini client back the reply it
+/// actually sent. A function call is carried as a tool call, and an empty text
+/// reply is still rendered, so the caller's empty-completion check can judge it.
 pub fn gemini_response_to_openai(
     body: &serde_json::Value,
     model: &str,
@@ -945,7 +1012,35 @@ pub fn gemini_response_to_openai(
             total_tokens: count("totalTokenCount"),
         },
     };
-    Some(to_openai(&response))
+    let mut value = to_openai(&response);
+    attach_gemini_origin(&mut value, body, candidate, parts);
+    Some(value)
+}
+
+/// Stores the Gemini reply's own `parts`, `usageMetadata` and `finishReason`
+/// on the OpenAI completion under [`crate::gemini_response::GEMINI_ORIGIN_KEY`],
+/// so [`crate::openai_reply_to_gemini`] can hand a Gemini client back exactly
+/// what the upstream said.
+///
+/// The OpenAI normalisation drops what it cannot spell: `thought: true`
+/// reasoning parts, the `thoughtSignature` siblings on text and
+/// `functionCall` parts, and the usage fields (`cachedContentTokenCount`,
+/// `thoughtsTokenCount`) the three-count usage map has no room for. The
+/// carrier is the whole-reply equivalent of what `gemini_to_canonical`
+/// already does for requests: keep the dialect's own bytes beside the
+/// canonical rendering rather than re-deriving them lossily on the way back.
+/// `ar-server` strips the key before the body reaches any non-Gemini client.
+fn attach_gemini_origin(
+    value: &mut serde_json::Value,
+    body: &serde_json::Value,
+    candidate: &serde_json::Value,
+    parts: &[serde_json::Value],
+) {
+    value[crate::gemini_response::GEMINI_ORIGIN_KEY] = serde_json::json!({
+        "parts": parts,
+        "usageMetadata": body.get("usageMetadata").cloned().unwrap_or(serde_json::Value::Null),
+        "finishReason": candidate.get("finishReason").cloned().unwrap_or(serde_json::Value::Null),
+    });
 }
 
 /// Rejects a blank model, shared by all three new adapters.
@@ -984,13 +1079,49 @@ fn msg_to_canonical(msg: crate::openai::OpenAIMessage) -> Result<Msg, TranslateE
         }
     };
 
+    // Prior-turn reasoning rides the message as opaque carriers: the OpenAI
+    // dialect's two spellings are `reasoning_content` (free text, DeepSeek /
+    // Z.ai / Moonshot style) and `reasoning_details` (structured entries,
+    // OpenRouter style). Both live in `rest` because the message struct does
+    // not name them; capturing them here is what lets a same-wire replay put
+    // them back and a cross-wire render strip them.
+    let reasoning = openai_reasoning(&msg.rest);
+
     Ok(Msg {
         role,
         content,
         media,
         tool_calls: crate::tools::openai_tool_calls(&msg.rest)?,
         tool_call_id: msg.tool_call_id,
+        reasoning,
     })
+}
+
+/// The reasoning carriers an OpenAI-dialect message carries in its `rest`.
+///
+/// `reasoning_content` maps to [`ReasoningKind::Text`] and `reasoning_details`
+/// to [`ReasoningKind::Details`], each payload verbatim — the value is stored
+/// untouched so the OpenAI renderer can put the same bytes back. A message
+/// carrying neither yields an empty vec, which is every ordinary turn.
+fn openai_reasoning(rest: &serde_json::Value) -> Vec<ReasoningBlock> {
+    let mut reasoning = Vec::new();
+    if let Some(payload) = rest.get("reasoning_content") {
+        reasoning.push(ReasoningBlock {
+            source_wire: "openai".to_owned(),
+            source_provider: None,
+            kind: ReasoningKind::Text,
+            payload: payload.clone(),
+        });
+    }
+    if let Some(payload) = rest.get("reasoning_details") {
+        reasoning.push(ReasoningBlock {
+            source_wire: "openai".to_owned(),
+            source_provider: None,
+            kind: ReasoningKind::Details,
+            payload: payload.clone(),
+        });
+    }
+    reasoning
 }
 
 /// Rejects a part that names no modality this build can route.
@@ -1031,10 +1162,31 @@ fn anthropic_blocks(blocks: &[AnthropicBlock]) -> Result<AnthropicSplit, Transla
     let mut text_parts: Vec<&str> = Vec::new();
     let mut media = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut reasoning: Vec<ReasoningBlock> = Vec::new();
 
     for block in blocks {
         match block.kind.as_str() {
             "text" => text_parts.push(block.text.as_deref().unwrap_or_default()),
+            // `thinking` and `redacted_thinking` are the model's own prior
+            // reasoning, replayed by the client on later turns. They are
+            // captured as opaque carriers — the whole block, signature
+            // included — rather than dropped: the Anthropic renderer puts the
+            // payload back verbatim, and every other wire strips it. This is
+            // also the privacy-correct answer the old drop comment described:
+            // the reasoning stays bound to its source wire and never leaks
+            // into a visible `content` field on any dialect.
+            "thinking" => reasoning.push(ReasoningBlock {
+                source_wire: "anthropic".to_owned(),
+                source_provider: None,
+                kind: ReasoningKind::Text,
+                payload: serde_json::to_value(block).unwrap_or(serde_json::Value::Null),
+            }),
+            "redacted_thinking" => reasoning.push(ReasoningBlock {
+                source_wire: "anthropic".to_owned(),
+                source_provider: None,
+                kind: ReasoningKind::Redacted,
+                payload: serde_json::to_value(block).unwrap_or(serde_json::Value::Null),
+            }),
             "tool_result" => {
                 let mut turn = Msg::new(
                     Role::Tool,
@@ -1093,6 +1245,7 @@ fn anthropic_blocks(blocks: &[AnthropicBlock]) -> Result<AnthropicSplit, Transla
         text: text_parts.join("\n"),
         media,
         tool_calls,
+        reasoning,
     })
 }
 
@@ -1111,6 +1264,7 @@ fn anthropic_tool_call(block: &AnthropicBlock) -> Option<ToolCall> {
         name: name.to_owned(),
         arguments,
         namespace: None,
+        thought_signature: None,
     })
 }
 
@@ -1124,6 +1278,8 @@ struct AnthropicSplit {
     media: Vec<MediaPart>,
     /// The calls the parent turn makes, in order.
     tool_calls: Vec<ToolCall>,
+    /// The thinking / redacted-thinking carriers the parent turn replays.
+    reasoning: Vec<ReasoningBlock>,
 }
 
 /// Flattens a `tool_result` payload to text, mirroring the reference: a string
@@ -1181,6 +1337,7 @@ fn ollama_tool_calls(rest: &serde_json::Value) -> Result<Vec<ToolCall>, Translat
                 name: name.to_owned(),
                 arguments,
                 namespace: None,
+                thought_signature: None,
             })
         })
         .collect()
@@ -1191,12 +1348,20 @@ fn responses_item(item: ResponsesItem) -> Result<Msg, TranslateError> {
     // A `reasoning` item is a prior turn's thinking, carried back as history.
     // Codex keeps it in its transcript and re-sends it on the next turn (it
     // only clears the *encrypted* blob for non-OpenAI providers, and a summary
-    // item carries none). Dropping it is the correct move: canonical has
-    // nowhere to put private reasoning, and folding it into the visible
-    // message would leak it. The item is bookkeeping, not a turn, so it
-    // normalises to an empty message that the caller filters out.
+    // item carries none). It is captured as an opaque carrier — the whole item,
+    // verbatim — rather than dropped: the Responses renderer replays it as a
+    // `reasoning` input item, and every other wire strips it. The turn it
+    // belonged to is empty, which is why it survives the caller's empty-turn
+    // filter only through its `reasoning` vec.
     if item.kind.as_deref() == Some("reasoning") {
-        return Ok(Msg::new(Role::Assistant, String::new()));
+        let mut turn = Msg::new(Role::Assistant, String::new());
+        turn.reasoning.push(ReasoningBlock {
+            source_wire: "responses".to_owned(),
+            source_provider: None,
+            kind: ReasoningKind::Details,
+            payload: serde_json::to_value(&item).unwrap_or(serde_json::Value::Null),
+        });
+        return Ok(turn);
     }
     // A `function_call` item is a tool call the model made in a PRIOR turn,
     // carried back as conversation history. It is not a message, and it is
@@ -1231,6 +1396,7 @@ fn responses_item(item: ResponsesItem) -> Result<Msg, TranslateError> {
         }
     };
 
+    let mut reasoning: Vec<ReasoningBlock> = Vec::new();
     let (content, media) = match item.content {
         None => (String::new(), Vec::new()),
         Some(ResponsesItemContent::Text(text)) => (text, Vec::new()),
@@ -1244,16 +1410,32 @@ fn responses_item(item: ResponsesItem) -> Result<Msg, TranslateError> {
                     "input_text" | "output_text" => text.push(part.text.unwrap_or_default()),
                     "refusal" => text.push(part.refusal.unwrap_or_default()),
                     // A part that names no modality is client-side bookkeeping,
-                    // not content the upstream has to see. `reasoning` is the
-                    // one Codex re-sends inside an assistant message's content
-                    // array on every later turn (the item form above is dropped,
-                    // but the part form reaches this arm), so rejecting it 400s
-                    // the whole request — same outage shape as the Anthropic
-                    // `thinking` block, fixed in 22c6413. Dropped, not carried:
-                    // a carried part is re-spelled verbatim for the upstream
-                    // wire, and an OpenAI-shaped upstream answers a Responses-
-                    // only part with its own 400, moving the failure downstream.
+                    // not content the upstream has to see — with one exception:
+                    // `reasoning` is the spelling Codex re-sends inside an
+                    // assistant message's content array on every later turn,
+                    // and rejecting it 400s the whole request (same outage
+                    // shape as the Anthropic `thinking` block). It is captured
+                    // as an opaque carrier instead: the Responses renderer
+                    // replays it, every other wire strips it. Dropped, not
+                    // carried as media: a carried part is re-spelled verbatim
+                    // for the upstream wire, and an OpenAI-shaped upstream
+                    // answers a Responses-only part with its own 400.
                     other => {
+                        if other == "reasoning" {
+                            // `Text` is the placement hint, not a shape claim:
+                            // this part lived *inside* the message's content
+                            // array, so the Responses renderer puts the payload
+                            // back there rather than emitting a top-level
+                            // `reasoning` item (that is what `Details` means).
+                            reasoning.push(ReasoningBlock {
+                                source_wire: "responses".to_owned(),
+                                source_provider: None,
+                                kind: ReasoningKind::Text,
+                                payload: serde_json::to_value(&part)
+                                    .unwrap_or(serde_json::Value::Null),
+                            });
+                            continue;
+                        }
                         if Modality::of_part(other).is_none() {
                             continue;
                         }
@@ -1271,6 +1453,7 @@ fn responses_item(item: ResponsesItem) -> Result<Msg, TranslateError> {
         media,
         tool_calls: Vec::new(),
         tool_call_id: None,
+        reasoning,
     })
 }
 
@@ -1326,6 +1509,7 @@ fn responses_function_call(item: ResponsesItem) -> Result<Msg, TranslateError> {
             .get("namespace")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        thought_signature: None,
     }];
     Ok(turn)
 }
@@ -1413,13 +1597,13 @@ mod tests {
     }
 
     #[test]
-    fn a_responses_reasoning_item_in_history_is_dropped_not_refused() {
+    fn a_responses_reasoning_item_in_history_is_carried_not_refused() {
         // Codex keeps a `reasoning` item in its transcript and re-sends it on
         // the next turn (it clears only the encrypted blob for non-OpenAI
         // providers, and a summary item carries none). Refusing it 400'd the
-        // whole conversation over bookkeeping; dropping it is the correct
-        // move, because canonical has nowhere to put private reasoning and
-        // folding it into the visible message would leak it.
+        // whole conversation over bookkeeping; Contract B captures it as an
+        // opaque carrier so the Responses wire can replay it and every other
+        // wire strips it — never folded into the visible message.
         let raw = r#"{"model":"m","input":[
             {"role":"user","content":"hi"},
             {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"prior thinking"}]},
@@ -1430,23 +1614,37 @@ mod tests {
         let canonical =
             responses_to_canonical(req).expect("a reasoning item must not 400 the request");
 
-        // The reasoning item leaves no message behind: the conversation is
-        // exactly the two user turns and the one assistant turn.
-        assert_eq!(canonical.messages.len(), 3, "{:?}", canonical.messages);
-        assert_eq!(canonical.messages[0].role, Role::User);
-        assert_eq!(canonical.messages[1].role, Role::Assistant);
-        assert_eq!(canonical.messages[2].role, Role::User);
+        // The reasoning item survives as its own carrier-bearing turn between
+        // the user turn and the assistant answer it produced.
+        assert_eq!(canonical.messages.len(), 4, "{:?}", canonical.messages);
+        let carrier_turn = &canonical.messages[1];
+        assert_eq!(carrier_turn.role, Role::Assistant);
+        assert!(carrier_turn.content.is_empty());
+        assert_eq!(carrier_turn.reasoning.len(), 1);
+        assert_eq!(carrier_turn.reasoning[0].source_wire, "responses");
+        assert_eq!(carrier_turn.reasoning[0].kind, ReasoningKind::Details);
+        assert_eq!(
+            carrier_turn.reasoning[0].payload["id"],
+            json!("rs_1"),
+            "{:?}",
+            carrier_turn.reasoning[0].payload
+        );
+        assert_eq!(canonical.messages[2].role, Role::Assistant);
+        assert_eq!(canonical.messages[2].content, "hello");
+        assert_eq!(canonical.messages[3].role, Role::User);
     }
 
     #[test]
-    fn a_responses_reasoning_part_inside_a_message_is_dropped_not_refused() {
+    fn a_responses_reasoning_part_inside_a_message_is_carried_not_refused() {
         // The part form of the same bookkeeping: Codex also re-sends a
         // `reasoning` part inside an assistant message's content array. It
         // names no routable modality, so the old `require_routable` arm 400'd
         // the whole request with `unsupported content part type "reasoning":
-        // not a routed modality`. Dropped like the item form, and not carried:
-        // a carried part is re-spelled verbatim for an OpenAI-shaped upstream,
-        // which answers it with its own 400.
+        // not a routed modality`. Carried as a `Text`-kind block now — the
+        // placement hint that puts it back inside `content` on the Responses
+        // wire — and still never carried as media, because a carried part is
+        // re-spelled verbatim for an OpenAI-shaped upstream, which answers it
+        // with its own 400.
         let raw = r#"{"model":"m","input":[
             {"type":"message","role":"assistant","content":[
                 {"type":"reasoning","text":"prior thought"},
@@ -1457,7 +1655,8 @@ mod tests {
         let canonical =
             responses_to_canonical(req).expect("a reasoning part must not 400 the request");
 
-        // The assistant turn survives with its text and no carried media.
+        // The assistant turn survives with its text, no carried media, and the
+        // reasoning part riding as a carrier.
         assert_eq!(canonical.messages.len(), 2, "{:?}", canonical.messages);
         assert_eq!(canonical.messages[0].role, Role::Assistant);
         assert_eq!(canonical.messages[0].content, "hello");
@@ -1465,6 +1664,12 @@ mod tests {
             canonical.messages[0].media.is_empty(),
             "{:?}",
             canonical.messages[0].media
+        );
+        assert_eq!(canonical.messages[0].reasoning.len(), 1);
+        assert_eq!(canonical.messages[0].reasoning[0].kind, ReasoningKind::Text);
+        assert_eq!(
+            canonical.messages[0].reasoning[0].payload["text"],
+            json!("prior thought")
         );
     }
 
@@ -2040,19 +2245,60 @@ mod tests {
         assert_eq!(canonical.messages[0].tool_calls[0].id, "add");
     }
 
-    /// Thought parts are the model's own reasoning from a prior turn. Folding them
-    /// into `content` would leak it into the visible message, which is the reason
-    /// the reference routes them to `reasoning_content` — a field canonical does
-    /// not have.
+    /// Thought parts are the model's own reasoning from a prior turn. They are
+    /// captured as opaque [`ReasoningBlock`] carriers — never folded into
+    /// `content`, which would leak private reasoning into the visible message.
     #[test]
-    fn rejects_gemini_thought_when_modality_none() {
-        assert!(matches!(
-            gemini(
-                r#"{"contents":[{"role":"model","parts":[
-                      {"text":"hmm","thought":true}]}]}"#
-            ),
-            Err(TranslateError::UnsupportedPart { kind }) if kind == "thought"
-        ));
+    fn captures_gemini_thought_as_a_reasoning_carrier() {
+        let canonical = gemini(
+            r#"{"contents":[{"role":"model","parts":[
+                  {"text":"hmm","thought":true},
+                  {"text":"the answer"}]}]}"#,
+        )
+        .expect("a thought part is carried, not rejected");
+
+        let msg = &canonical.messages[0];
+        assert_eq!(msg.content, "the answer");
+        assert_eq!(msg.reasoning.len(), 1);
+        assert_eq!(msg.reasoning[0].source_wire, "gemini");
+        assert_eq!(msg.reasoning[0].kind, ReasoningKind::Text);
+        assert_eq!(msg.reasoning[0].payload["thought"], json!(true));
+        assert_eq!(msg.reasoning[0].payload["text"], json!("hmm"));
+    }
+
+    /// A `thoughtSignature` on a `functionCall` part binds the signature to
+    /// the call, so it travels on the [`ToolCall`] — the only canonical
+    /// place that can say *which* call it belongs to.
+    #[test]
+    fn captures_gemini_function_call_signature_on_the_call() {
+        let canonical = gemini(
+            r#"{"contents":[{"role":"model","parts":[
+                  {"functionCall":{"name":"add","args":{"a":1}},
+                   "thoughtSignature":"sig-abc"}]}]}"#,
+        )
+        .expect("fixture is translatable");
+
+        assert_eq!(
+            canonical.messages[0].tool_calls[0].thought_signature.as_deref(),
+            Some("sig-abc")
+        );
+    }
+
+    /// A `thoughtSignature` on a plain part becomes a `Signature` carrier;
+    /// the part's own text still joins `content`.
+    #[test]
+    fn captures_gemini_part_signature_as_a_signature_carrier() {
+        let canonical = gemini(
+            r#"{"contents":[{"role":"model","parts":[
+                  {"text":"visible","thoughtSignature":"sig-xyz"}]}]}"#,
+        )
+        .expect("fixture is translatable");
+
+        let msg = &canonical.messages[0];
+        assert_eq!(msg.content, "visible");
+        assert_eq!(msg.reasoning.len(), 1);
+        assert_eq!(msg.reasoning[0].kind, ReasoningKind::Signature);
+        assert_eq!(msg.reasoning[0].payload["thoughtSignature"], json!("sig-xyz"));
     }
 
     #[test]
@@ -2298,5 +2544,79 @@ mod tests {
         let chat: CanonicalChat =
             serde_json::from_str(r#"{"model":"m","messages":[]}"#).expect("a chat body");
         assert!(!chat.stream);
+    }
+
+    // ── Reasoning carriers (Contract B) ──
+
+    #[test]
+    fn captures_openai_reasoning_content_and_details_as_carriers() {
+        let canonical = to_canonical(openai(
+            r#"{"model":"m","messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":"answer",
+                 "reasoning_content":"thinking",
+                 "reasoning_details":[{"type":"reasoning.text","text":"thinking"}]}]}"#,
+        ))
+        .expect("fixture is translatable");
+
+        let msg = &canonical.messages[1];
+        assert_eq!(msg.content, "answer");
+        assert_eq!(msg.reasoning.len(), 2);
+        assert_eq!(msg.reasoning[0].source_wire, "openai");
+        assert_eq!(msg.reasoning[0].kind, ReasoningKind::Text);
+        assert_eq!(msg.reasoning[0].payload, json!("thinking"));
+        assert_eq!(msg.reasoning[1].kind, ReasoningKind::Details);
+        assert_eq!(
+            msg.reasoning[1].payload,
+            json!([{"type":"reasoning.text","text":"thinking"}])
+        );
+    }
+
+    #[test]
+    fn captures_anthropic_thinking_and_redacted_blocks_as_carriers() {
+        let req: AnthropicMessages = serde_json::from_str(
+            r#"{"model":"claude","max_tokens":64,"messages":[
+                {"role":"assistant","content":[
+                    {"type":"thinking","thinking":"hmm","signature":"sig-1"},
+                    {"type":"redacted_thinking","data":"blob"},
+                    {"type":"text","text":"answer"}]}]}"#,
+        )
+        .expect("fixture is valid Anthropic Messages");
+
+        let canonical = anthropic_to_canonical(req).expect("fixture is translatable");
+        let msg = &canonical.messages[0];
+
+        assert_eq!(msg.content, "answer");
+        assert_eq!(msg.reasoning.len(), 2);
+        assert_eq!(msg.reasoning[0].source_wire, "anthropic");
+        assert_eq!(msg.reasoning[0].kind, ReasoningKind::Text);
+        assert_eq!(msg.reasoning[0].payload["type"], json!("thinking"));
+        assert_eq!(msg.reasoning[0].payload["signature"], json!("sig-1"));
+        assert_eq!(msg.reasoning[1].kind, ReasoningKind::Redacted);
+        assert_eq!(msg.reasoning[1].payload["data"], json!("blob"));
+    }
+
+    #[test]
+    fn captures_a_responses_reasoning_item_as_a_carrier() {
+        let req: ResponsesApi = serde_json::from_str(
+            r#"{"model":"m","input":[
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"hmm"}]},
+                {"type":"message","role":"agent_message",
+                 "content":[{"type":"output_text","text":"answer"}]}]}"#,
+        )
+        .expect("fixture is valid Responses");
+
+        let canonical = responses_to_canonical(req).expect("fixture is translatable");
+
+        // The reasoning item survives as its own carrier-bearing turn rather
+        // than being filtered out as an empty message.
+        let reasoning_turn = canonical
+            .messages
+            .iter()
+            .find(|m| !m.reasoning.is_empty())
+            .expect("the reasoning item is carried");
+        assert_eq!(reasoning_turn.reasoning[0].source_wire, "responses");
+        assert_eq!(reasoning_turn.reasoning[0].kind, ReasoningKind::Details);
+        assert_eq!(reasoning_turn.reasoning[0].payload["type"], json!("reasoning"));
     }
 }

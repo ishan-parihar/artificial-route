@@ -16,7 +16,7 @@ drifts from it is a row that lies.
 | `docs/audit/2026-11-29-402-chain-throttled-diagnosis.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/audit/2026-11-29-ar8-relay-heal.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/plans/2026-10-19-provider-native-discovery.md` | open | — | — | 2026-12-04T21:44 |
-| `docs/plans/2026-10-19-edge-node-public-endpoint.md` | open | — | — | 2026-12-04T21:44 |
+| `docs/plans/2026-10-19-edge-public-endpoint.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/plans/2026-10-19-ui-dashboard-upgrade.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/plans/2026-10-24-config-write-surface-plan.md` | open | — | — | 2026-12-04T21:44 |
 | `docs/plans/2026-10-29-openai-request-transmutation-and-400-failover.md` | open | — | — | 2026-12-04T21:44 |

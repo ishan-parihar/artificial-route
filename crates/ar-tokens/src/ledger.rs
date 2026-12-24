@@ -1525,7 +1525,7 @@ mod tests {
             .record_failure_with_diagnostic(super::FailureRecord {
                 key_id: "k1",
                 provider: "nvidia",
-                model: "large-stack",
+                model: "deep-stack",
                 status: 502,
                 error: "upstream request rejected",
                 created_at: 1_700_000_100,
@@ -2048,7 +2048,7 @@ mod tests {
                     key_id: "k1",
                     provider: "openai",
                     model: "gpt-4o",
-                    combo: "large-stack",
+                    combo: "deep-stack",
                 },
                 &upstream_usage(),
                 1_700_000_000,
@@ -2059,7 +2059,7 @@ mod tests {
             .expect("record");
         let analytics = ledger.analytics_range(30, 10).expect("analytics");
         assert_eq!(analytics.combos.len(), 1);
-        assert_eq!(analytics.combos[0].name, "large-stack");
+        assert_eq!(analytics.combos[0].name, "deep-stack");
     }
 
     #[test]
@@ -2068,7 +2068,7 @@ mod tests {
         // target, two combo names, and each row charged to the name it was
         // asked for under.
         let ledger = Ledger::open_in_memory().expect("open");
-        for combo in ["large-stack", "small-stack"] {
+        for combo in ["deep-stack", "quick-stack"] {
             ledger
                 .record_response(
                     &Who {

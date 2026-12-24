@@ -51,7 +51,7 @@ Every phase, in full:
 5. `python3 ~/.agents/skills/website-design/scripts/contrast.py --css
    crates/ar-cli/src/webui/page/app.css` — **0 failing pairs**.
 6. A behaviour script in a real browser (Playwright) over the **scratch** instance at
-   `/var/tmp/redacted-agentic/opencode/ar-webui-demo`, not against prod.
+   `/var/tmp/user-agentic/opencode/ar-webui-demo`, not against prod.
 
 **Never** run a write-path test against the prod config. `POST /ui/api/combos` is a
 whole-section replace and the YAML renderer normalises list style, so a "no-op" save still

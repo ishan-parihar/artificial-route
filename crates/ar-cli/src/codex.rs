@@ -6,7 +6,7 @@
 //! *recognise* a model it has no metadata for. Every startup then prints:
 //!
 //! ```text
-//! warning: Model metadata for `large-stack` not found. Defaulting to
+//! warning: Model metadata for `alpha-lane` not found. Defaulting to
 //! fallback metadata; this can degrade performance and cause issues.
 //! ```
 //!
@@ -65,11 +65,11 @@
 //!
 //! A catalog entry alone is not enough. Codex sends the request to whichever
 //! `model_provider` is active, and the default is OpenAI's own backend. That
-//! backend has never heard of `large-stack`, and it answers any slug it does
+//! backend has never heard of `alpha-lane`, and it answers any slug it does
 //! not know with
 //!
 //! ```text
-//! ERROR: The 'large-stack' model is not supported when using Codex with a
+//! ERROR: The 'alpha-lane' model is not supported when using Codex with a
 //! ChatGPT account.
 //! ```
 //!
@@ -165,7 +165,8 @@ pub struct CodexArgs {
     #[arg(long, value_name = "URL")]
     pub base_url: Option<String>,
 
-    /// The combo to configure as the profile's model. Defaults to `large-stack`.
+    /// The combo to configure as the profile's model. Defaults to `auto`,
+    /// which resolves to the lane with the largest declared window.
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
 
@@ -252,8 +253,12 @@ const DEFAULT_REASONING_EFFORT: &str = "medium";
 /// `config.toml` wins, because that is where they pointed Codex on purpose.
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:20128/v1";
 
-/// The combo a profile uses when the operator names none.
-const DEFAULT_MODEL: &str = "large-stack";
+/// The model a profile uses when the operator names none.
+///
+/// `auto` is deliberately not a lane id: [`pick_lane`] falls back to the
+/// lane with the largest declared window, so the default works on any
+/// config without naming one deployment's lanes.
+const DEFAULT_MODEL: &str = "auto";
 
 /// The share of a lane's window Codex compacts at, in percent.
 ///
@@ -301,7 +306,7 @@ pub fn codex(cli: &crate::cli::Cli, args: &CodexArgs) -> Result<()> {
         .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
     // The lane the profile uses. A named lane that the config does not have
     // falls back to the lane with the largest declared window, so a config
-    // that has renamed `large-stack` still yields a working profile instead
+    // that has renamed its lanes still yields a working profile instead
     // of an error. The choice is reported, because a fallback that is not
     // announced is a silent substitution.
     let (lane, fallback) = pick_lane(&lanes, &model)?;
@@ -418,7 +423,7 @@ pub fn codex(cli: &crate::cli::Cli, args: &CodexArgs) -> Result<()> {
 ///
 /// A named lane the config does not have falls back to the lane with the
 /// largest declared window, and the second element of the pair says so. A
-/// config that has renamed `large-stack` still yields a working profile, and
+/// config that has renamed its lanes still yields a working profile, and
 /// the operator is told which lane was chosen rather than discovering it by
 /// looking at the file.
 fn pick_lane<'a>(lanes: &'a [Lane], model: &str) -> Result<(&'a Lane, bool)> {
@@ -1926,21 +1931,21 @@ mod tests {
 
     #[test]
     fn clones_the_template_so_the_system_prompt_survives() {
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
         let entry = &catalog["models"][0];
 
         assert_eq!(
             entry["base_instructions"], "the prompt",
             "the prompt must be cloned, not invented"
         );
-        assert_eq!(entry["slug"], "large-stack");
-        assert_eq!(entry["display_name"], "large-stack");
+        assert_eq!(entry["slug"], "alpha-lane");
+        assert_eq!(entry["display_name"], "alpha-lane");
         assert_eq!(entry["visibility"], "list");
     }
 
     #[test]
     fn carries_the_lanes_own_context_window() {
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
 
         assert_eq!(catalog["models"][0]["context_window"], 1_048_576);
         assert_eq!(catalog["models"][0]["max_context_window"], 1_048_576);
@@ -1948,7 +1953,7 @@ mod tests {
 
     #[test]
     fn turns_off_the_hosted_search_tool_the_router_cannot_run() {
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
 
         assert_eq!(catalog["models"][0]["supports_search_tool"], false);
         // The type is *removed*, not nulled: Codex's schema types it as a
@@ -1966,7 +1971,7 @@ mod tests {
         // or a map. A `null` there makes Codex refuse the whole catalog with
         // `invalid type: null, expected string or map`, so the entry is worth
         // nothing however correct it looks.
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
         let entry = &catalog["models"][0];
 
         for field in REMOVED_OVERRIDES {
@@ -1989,7 +1994,7 @@ mod tests {
         // `custom` declaration outright — `unsupported tool type "custom":
         // this build does not run it` — and that refusal is a 400 for the
         // whole request, so the MCP tools in the same request never run.
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
 
         assert!(
             catalog["models"][0].get("apply_patch_tool_type").is_none(),
@@ -2003,7 +2008,7 @@ mod tests {
         // Codex resolves by slug, and one that declares the hosted search tool
         // or the freeform apply_patch tool draws the same refusal a listed
         // entry draws.
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
         let rows = catalog["models"].as_array().expect("an array");
 
         for row in rows {
@@ -2118,7 +2123,7 @@ mod tests {
     #[test]
     fn keeps_an_existing_base_url() {
         let (edited, _) = edit_config(
-            "[model_providers.aroute]\nbase_url = \"https://aroute.redacted-user.com/v1\"\nenv_key = \"AROUTE_API_KEY\"\nwire_api = \"responses\"\n",
+            "[model_providers.aroute]\nbase_url = \"https://gateway.example.test/v1\"\nenv_key = \"AROUTE_API_KEY\"\nwire_api = \"responses\"\n",
             Path::new("/home/x/.codex/aroute-models.json"),
             &EditOptions {
                 base_url: "http://127.0.0.1:20128/v1".to_owned(),
@@ -2129,7 +2134,7 @@ mod tests {
         );
 
         assert!(
-            edited.contains("base_url = \"https://aroute.redacted-user.com/v1\""),
+            edited.contains("base_url = \"https://gateway.example.test/v1\""),
             "the operator's own base URL must survive, got: {edited}"
         );
         assert!(
@@ -2162,7 +2167,7 @@ mod tests {
     #[test]
     fn adds_the_missing_provider_keys_inside_the_block() {
         let (edited, notes) = edit_config(
-            "[model_providers.aroute]\nbase_url = \"https://aroute.redacted-user.com/v1\"\n\n[profiles.work]\nmodel = \"gpt-5.5\"\n",
+            "[model_providers.aroute]\nbase_url = \"https://gateway.example.test/v1\"\n\n[profiles.work]\nmodel = \"gpt-5.5\"\n",
             Path::new("/home/x/.codex/aroute-models.json"),
             &EditOptions {
                 base_url: "http://127.0.0.1:20128/v1".to_owned(),
@@ -2235,11 +2240,11 @@ mod tests {
     #[test]
     fn writes_the_profile_with_the_lane_window_and_no_hosted_search() {
         let body = profile_body(&Lane {
-            id: "large-stack".to_owned(),
+            id: "alpha-lane".to_owned(),
             context_length: Some(1_048_576),
         });
 
-        assert!(body.contains("model                          = \"large-stack\""));
+        assert!(body.contains("model                          = \"alpha-lane\""));
         assert!(body.contains("model_context_window           = 1048576"));
         assert!(body.contains("model_provider                 = \"aroute\""));
         assert!(body.contains("web_search                     = \"disabled\""));
@@ -2248,7 +2253,7 @@ mod tests {
     #[test]
     fn compacts_below_the_window_so_the_answer_still_fits() {
         let body = profile_body(&Lane {
-            id: "large-stack".to_owned(),
+            id: "alpha-lane".to_owned(),
             context_length: Some(1_048_576),
         });
 
@@ -2421,7 +2426,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_the_largest_window_when_the_named_lane_is_absent() {
-        // A config that has renamed `large-stack` still has to yield a
+        // A config that has renamed `alpha-lane` still has to yield a
         // working profile, and the operator has to be told which lane was
         // chosen.
         let lanes = vec![
@@ -2435,7 +2440,7 @@ mod tests {
             },
         ];
 
-        let (lane, fallback) = pick_lane(&lanes, "large-stack").expect("a lane");
+        let (lane, fallback) = pick_lane(&lanes, "alpha-lane").expect("a lane");
         assert_eq!(lane.id, "wide");
         assert!(fallback, "the substitution must be reported");
     }
@@ -2461,7 +2466,7 @@ mod tests {
     #[test]
     fn fails_when_the_config_has_no_lane_at_all() {
         let lanes: Vec<Lane> = Vec::new();
-        assert!(pick_lane(&lanes, "large-stack").is_err());
+        assert!(pick_lane(&lanes, "alpha-lane").is_err());
     }
 
     #[test]
@@ -2493,12 +2498,12 @@ mod tests {
         // A combo with no context window is not a chat lane. It cannot be
         // offered in a model picker, because a client that picks it gets a
         // request the endpoint refuses.
-        let doc = "combos:\n  - id: large-stack\n    strategy: priority\n    context_length: 1048576\n    targets:\n      - nvidia/minimaxai/minimax-m3.1-flash\n  - id: span-01-lite\n    strategy: priority\n    targets:\n      - decisions/span-01-lite\n";
+        let doc = "combos:\n  - id: alpha-lane\n    strategy: priority\n    context_length: 1048576\n    targets:\n      - nvidia/minimaxai/minimax-m3.1-flash\n  - id: decision-lane-a\n    strategy: priority\n    targets:\n      - test-provider/decision-model\n";
         let cfg = ar_config::Config::parse(doc, |_| Ok(None)).expect("a loadable config");
 
         let lanes = lanes(&cfg);
         assert_eq!(lanes.len(), 1, "only the chat lane belongs in the catalog");
-        assert_eq!(lanes[0].id, "large-stack");
+        assert_eq!(lanes[0].id, "alpha-lane");
     }
 
     #[test]
@@ -2534,7 +2539,7 @@ mod tests {
         // with a 400 that fails the whole turn, so the catalog must not
         // promise one. A level the picker offers and the router refuses is
         // a request that cannot work.
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
         let rows = catalog["models"].as_array().expect("an array");
 
         for row in rows {
@@ -2563,7 +2568,7 @@ mod tests {
         // The template's default is `xhigh`. Left as it is, Codex would send
         // it on every turn that names no effort, and the router would refuse
         // each one.
-        let catalog = build(&bundled(), &[lane("large-stack")]).expect("built");
+        let catalog = build(&bundled(), &[lane("alpha-lane")]).expect("built");
         let rows = catalog["models"].as_array().expect("an array");
 
         for row in rows {
@@ -2846,7 +2851,7 @@ mod tests {
         // The profile layers over the base config. Without the pin, the base
         // config's own `xhigh` would reach the router on the `--profile`
         // path too.
-        let body = profile_body(&lane("large-stack"));
+        let body = profile_body(&lane("alpha-lane"));
 
         assert!(
             body.contains("model_reasoning_effort         = \"medium\""),

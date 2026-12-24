@@ -1,0 +1,89 @@
+# config.example.yaml — a $0 cold-start configuration for Artificial Route.
+#
+# Copy to ~/.config/ar/config.yaml (or pass --config), fill in the env vars,
+# and `aroute doctor` tells you what is missing. Secrets NEVER live in this
+# file: every `keys:` entry is a `$VAR` reference resolved from the environment
+# (systemd EnvironmentFile, direnv, or your shell).
+#
+#   cp config.example.yaml ~/.config/ar/config.yaml
+#   # put real keys in ~/.config/ar/ar.env (mode 600), one per line:
+#   #   AR_KEY_GEMINI=...
+#   #   AR_KEY_NVIDIA=...
+#   #   AR_KEY_GROQ=...
+#   export $(grep -v '^#' ~/.config/ar/ar.env | xargs)   # or use scripts/bootstrap.sh
+#   aroute --config ~/.config/ar/config.yaml doctor
+#   aroute --config ~/.config/ar/config.yaml serve
+#
+# NOTE: `$VAR` expansion covers the whole file, comments included — a literal
+# dollar-sign followed by a name is treated as an env reference even in a
+# comment. Spell such things out in prose.
+
+server:
+  host: 127.0.0.1        # loopback by default; front it with your own TLS/edge
+  port: 20128
+
+# Declared credentials. `keys:` maps a name to an env var; `providers:` and
+# `combos:` reference the NAME, never the value.
+keys:
+  gemini: $AR_KEY_GEMINI
+  nvidia: $AR_KEY_NVIDIA
+  groq: $AR_KEY_GROQ
+  # openrouter: $AR_KEY_OPENROUTER    # optional — only :free model ids are $0
+
+# Providers. `id` must exist in the compiled-in registry (276 providers);
+# `key` names a row under `keys:`. `keys:` (plural) adds rotating credentials.
+providers:
+  - id: gemini
+    key: gemini
+  - id: nvidia
+    key: nvidia
+  - id: groq
+    key: groq
+  # - id: openrouter
+  #   key: openrouter
+
+# Combos are what clients actually request: the combo id IS the `model` field.
+#
+# `free_only: true` is the $0 guarantee: before ranking, every leg whose
+# (provider, model) pair cannot prove a free tier is dropped from the chain —
+# a paid or unpriced leg can never serve this combo, and if nothing free
+# survives the answer is an honest 503, not a silent spend.
+combos:
+  - id: free-lane
+    strategy: priority
+    free_only: true
+    targets:
+      - gemini/gemini-2.5-flash
+      - groq/openai/gpt-oss-120b
+      - nvidia/stepfun-ai/step-5-preview
+    # `pool:` is the failover bench: appended after `targets`, never eligible
+    # to win a healthy request, reachable only when the chain in front of it
+    # fails. Pool legs are gated by free_only too.
+    # pool:
+    #   - gemini/gemini-3.1-flash-lite
+
+  # A second combo id lets clients pin a single provider without losing the
+  # stack — one combo per lane is the house pattern.
+  - id: gemini-only
+    strategy: priority
+    free_only: true
+    targets: [gemini/gemini-2.5-flash]
+
+  # ── Optional: a paid lane, deliberately NOT free_only ──────────────────
+  # Uncomment only if you accept real spend on this combo. Paid legs are
+  # labelled honestly on /v1/models (cost_class: "paid", no privacy_tier),
+  # and free_only stays off so the paid leg can actually serve.
+  #
+  # keys:
+  #   mistral: $AR_KEY_MISTRAL
+  # providers:
+  #   - id: mistral
+  #     key: mistral
+  # combos:
+  #   - id: paid-flash
+  #     strategy: priority
+  #     targets: [mistral/mistral-small-latest]
+
+# Optional per-request policy layer — see README "Guardrails".
+# limits:
+#   default: { rpm: 60 }

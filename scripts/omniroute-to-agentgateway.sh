@@ -4,7 +4,7 @@
 # SOURCE OF TRUTH: the RUNNING OmniRoute instance (systemd user service, :20129), whose state
 # lives in its sqlite database — NOT the aroute config, NOT the stale source checkout.
 #   ${OMNIROUTE_DATA_DIR:-~/.local/share/omniroute-data}/storage.sqlite
-#     - combos                  — every combo (free-stack, small-stack, paper-stack, ...) with its
+#     - combos                  — every combo with its
 #                                 ordered model targets and strategy
 #     - provider_connections    — the ACTIVE API-KEY POOL per provider (omniroute rotates these;
 #                                 the port fans out one agentgateway entry per key, so the gateway
@@ -13,21 +13,30 @@
 #   BASE table below — upstream baseUrls, verified against the live service responses
 #                       (zenmux-free from the omniroute dist itself).
 #
-# TARGET: <ssh-target>:~/.config/agentgateway/config.yaml
-#   llm.models        — one entry per (provider, model, api key), name = provider__model__<sha8(key)>
-#   llm.virtualModels — one per combo; targets ordered by combo model order, then key priority.
-#   config:, llm.port and llm.policies preserved verbatim. Restarted via `systemctl --user`.
+# TARGET: <ssh-target>:~/.config/agentgateway/config.yaml — pass it as the
+#   first argument or set AR_GATEWAY_SSH_TARGET (e.g. via the ops overlay).
+#   --dry-run prints the plan and ships nothing.
 #
 # Usage:
-#   scripts/omniroute-to-agentgateway.sh [ssh-target] [--dry-run]
-#   Default target: edge-node. --dry-run prints the plan and ships nothing.
+#   scripts/omniroute-to-agentgateway.sh <ssh-target> [--dry-run]
+#   AR_GATEWAY_VERIFY_MODELS="combo-a combo-b" scripts/omniroute-to-agentgateway.sh <target>
 #
 # Safety: backs up the remote config; auto-restores if the gateway rejects the new config.
 # Deterministic names → idempotent reruns.
 
 set -euo pipefail
-TARGET="edge-node"; DRY=0
+TARGET="${AR_GATEWAY_SSH_TARGET:-}"; DRY=0
 for a in "$@"; do case "$a" in --dry-run) DRY=1 ;; *) TARGET="$a" ;; esac; done
+[ -n "$TARGET" ] || { echo "usage: $0 <ssh-target> [--dry-run]  (or AR_GATEWAY_SSH_TARGET)" >&2; exit 2; }
+# Combo names are deployment-private; the post-deploy smoke list comes from
+# AR_GATEWAY_VERIFY_MODELS. Empty means skip the smoke loop.
+VERIFY_MODELS="${AR_GATEWAY_VERIFY_MODELS:-}"
+# $1 = local env file the key may be defined in (pre-deploy key resolution);
+# the remote verify reads the same-style file on the target unless
+# AR_GATEWAY_REMOTE_ENV_FILE overrides it.
+GATEWAY_ENV_FILE="${AR_GATEWAY_ENV_FILE:-$HOME/.hermes/.env}"
+REMOTE_ENV_FILE="${AR_GATEWAY_REMOTE_ENV_FILE:-$HOME/.hermes/.env}"
+export AR_GATEWAY_ENV_FILE
 
 DB="${OMNIROUTE_DATA_DIR:-$HOME/.local/share/omniroute-data}/storage.sqlite"
 [ -f "$DB" ] || { echo "no omniroute storage at $DB (is the omniroute service running?)" >&2; exit 2; }
@@ -65,8 +74,8 @@ def slug(s):
 # lives in the omniroute service .env (same lookup order as omniroute itself).
 import hashlib as _hl, os as _os
 _secret = None
-for _p in (_os.path.join(_os.path.dirname(db_path), ".env"), _os.path.expanduser("~/.hermes/.env")):
-    if _os.path.exists(_p):
+for _p in (_os.path.join(_os.path.dirname(db_path), ".env"), _os.environ.get("AR_GATEWAY_ENV_FILE", "")):
+    if _p and _os.path.exists(_p):
         for _line in open(_p):
             if _line.startswith("STORAGE_ENCRYPTION_KEY="):
                 _secret = _line.split("=", 1)[1].strip().strip('"').strip("'"); break
@@ -155,7 +164,7 @@ if [ "$DRY" = 1 ]; then echo "(dry-run: nothing shipped)"; exit 0; fi
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 ssh "$TARGET" "cp ~/.config/agentgateway/config.yaml ~/.config/agentgateway/config.yaml.bak-$TS"
 scp -q "$NEW" "$TARGET:.config/agentgateway/config.yaml"
-ssh "$TARGET" bash -s "$TS" <<'REMOTE' 1>&2
+ssh "$TARGET" bash -s "$TS" "$VERIFY_MODELS" "$REMOTE_ENV_FILE" <<'REMOTE' 1>&2
 set -e
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 chmod 600 ~/.config/agentgateway/config.yaml
@@ -169,14 +178,16 @@ if ! systemctl --user is-active --quiet agentgateway; then
   exit 5
 fi
 echo 'gateway restarted OK'
+VERIFY_MODELS="$2"
+REMOTE_ENV_FILE="$3"
 RAW=$(grep -m1 -oE 'key: [^ ]+' ~/.config/agentgateway/config.yaml | cut -d' ' -f2)
 if [ "${RAW#$}" != "$RAW" ]; then
-  KEY=$(sed -n "s/^${RAW#$}=//p" ~/.hermes/.env | head -1)
+  KEY=$(sed -n "s/^${RAW#$}=//p" "$REMOTE_ENV_FILE" | head -1)
 else
   KEY="$RAW"
 fi
-[ -n "$KEY" ] || { echo 'verify: cannot resolve client key (check ~/.hermes/.env)' >&2; exit 6; }
-for M in free-stack small-stack paper-stack; do
+[ -n "$KEY" ] || { echo "verify: cannot resolve client key (check $REMOTE_ENV_FILE)" >&2; exit 6; }
+for M in $VERIFY_MODELS; do
   grep -q "name: $M" ~/.config/agentgateway/config.yaml || continue
   R=$(curl -s -m 120 http://127.0.0.1:20129/v1/chat/completions \
       -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" \

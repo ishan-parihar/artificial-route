@@ -300,6 +300,8 @@ fn assemble(rows: Vec<Row>) -> anyhow::Result<Imported> {
                 // invented: the reduction over this combo's targets resolves one
                 // at serve time.
                 max_ttft_ms: None,
+                free_only: false,
+                privacy_tier: None,
                 context_length: None,
             })
         })
@@ -802,6 +804,8 @@ model_list:
 
             max_attempts: None,
             max_ttft_ms: None,
+            free_only: false,
+            privacy_tier: None,
             context_length: Some(200_000),
         };
         let yaml =
@@ -828,6 +832,8 @@ model_list:
             context_length: Some(128_000),
             max_attempts: None,
             max_ttft_ms: None,
+            free_only: false,
+            privacy_tier: None,
         };
         let yaml =
             render_yaml(&BTreeMap::new(), std::slice::from_ref(&combo), &[]).expect("renders");

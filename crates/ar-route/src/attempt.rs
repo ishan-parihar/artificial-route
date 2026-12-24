@@ -27,8 +27,9 @@ use crate::Strng;
 use crate::contract::{CanonicalRequest, ExecError, Executor, ProviderId, Upstream};
 use crate::error::RouteError;
 use crate::resilience::{
-    BreakerClass, DEFAULT_BASE_BACKOFF, LOCKOUT_BASE_COOLDOWN, LockReason, Resilience,
-    quota_cooldown,
+    BreakerClass, DEFAULT_BASE_BACKOFF, FORBIDDEN, Fault, LOCKOUT_BASE_COOLDOWN, LockReason,
+    RATE_LIMITED, Resilience, Terminal, UNAUTHORIZED, breaker_fault, classify_fault,
+    is_capacity_refusal, is_credential_refusal, quota_boundary_for_target,
 };
 use crate::simulate::ChainTarget;
 use crate::telemetry::{
@@ -422,106 +423,11 @@ const REQUEST_VERDICT_422_ROWS: &[&str] = &[
     "blocked by policy",
 ];
 
-/// 402 is a payment-required status: a spent allowance, never a rate limit.
-/// Upstream reads the same way (`combo/quotaExhaustion.ts`'s status arm), and
-/// getting it wrong is expensive — a payment failure re-selected on a 3s
-/// backoff is a hot loop against a provider that cannot serve anyone until
-/// someone is paid.
-const PAYMENT_REQUIRED: u16 = 402;
-/// A refused credential: one key's token is bad, not the endpoint's health.
-const UNAUTHORIZED: u16 = 401;
-const FORBIDDEN: u16 = 403;
-
-/// Rate limit. Also the status that *carries* the quota-vs-throttle split, so
-/// it gets a dedicated constant rather than a bare literal at four sites.
-const RATE_LIMITED: u16 = 429;
-
-/// The endpoint stopped answering in time — provider-side, like a 5xx.
-const REQUEST_TIMEOUT: u16 = 408;
-
-/// 429 bodies that mean the *allowance* is gone, not that the window is full.
-///
-/// A compact slice of upstream's `CREDITS_EXHAUSTED_SIGNALS`. The one that
-/// cannot be dropped is the anchored `"tier has been exhausted"`: a bare
-/// `"has been exhausted"` also appears in Gemini's transient 429 body
-/// ("Resource has been exhausted (e.g. check quota)."), and matching that turns
-/// an RPM blip into a day-long lockout.
-const QUOTA_EXHAUSTED_SIGNALS: &[&str] = &[
-    "insufficient_quota",
-    "insufficient_credits",
-    "billing_hard_limit_reached",
-    "credit balance is too low",
-    "credits exhausted",
-    "insufficient credit",
-    "insufficient balance",
-    "insufficient account balance",
-    "payment required",
-    "exceeded your current quota",
-    "tier has been exhausted",
-    "exhausted all your credits",
-];
-
-/// 4xx bodies meaning the *account* is permanently gone. A compact slice of
-/// upstream's `ACCOUNT_DEACTIVATED_SIGNALS`. Retires the provider: the
-/// credential behind the key is dead, so the provider's other models have
-/// nothing left to fall back to.
-const ACCOUNT_DEACTIVATED_SIGNALS: &[&str] = &[
-    "account_deactivated",
-    "account has been deactivated",
-    "account has been disabled",
-    "account has been suspended",
-    "this service has been disabled",
-    // Groq's own restriction. The account is barred from *every* model on the
-    // provider, and the message says so — the same permanent shape as the
-    // rows above, which is why it belongs here rather than in its own arm.
-    // Measured live 2026-11-29 on 4 of groq's 10 keys: 400
-    // `organization_restricted`, "Organization has been restricted. Please
-    // reach out to support if you believe this was in error."
-    //
-    // Unrecognised, it fell through to `Fault::Transient` and the loop
-    // re-dispatched the same dead key on a 3 s/6 s escalating cooldown, which
-    // is how a chain whose head target is permanently barred reads as
-    // `chain_throttled` rather than "this account needs support".
-    "organization_restricted",
-    "organization has been restricted",
-];
-
-/// 404/410 bodies meaning the *model* is retired. A compact slice of upstream's
-/// `MODEL_PERMANENTLY_UNAVAILABLE_PATTERNS`, as substrings. Such a model fails
-/// on every future request, so a cooldown is just one wasted upstream call per
-/// window — and at volume that reads as abuse to the provider.
-const MODEL_RETIRED_SIGNALS: &[&str] = &[
-    "no longer available",
-    "no longer supported",
-    "end of life",
-    "deprecated",
-    "discontinued",
-];
-
-/// What one failed attempt means for the resilience layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fault {
-    /// 5xx, transport, or an auth refusal: the key's cooldown, plus a tick on
-    /// the provider breaker.
-    Transient,
-    /// 429 with no quota language: seconds, not days. Both the key and the
-    /// model take a lockout, at their own widths.
-    Throttled,
-    /// 402, or a 429 whose body says the allowance is gone: a day-boundary
-    /// lockout, and the client is told to come back then.
-    QuotaExhausted,
-    /// Nothing recovers on a timer.
-    Terminal(Terminal),
-}
-
-/// Which scope a terminal body retires.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Terminal {
-    /// The account is gone.
-    Provider,
-    /// The model is gone.
-    Model,
-}
+// The status constants, body-signal tables and fault classifiers this file
+// used to own now live in [`crate::resilience`] — the single authoritative
+// scope classifier, beside the tables it charges. `classify_status_detailed`
+// below still decides the *step* (retry / fail over / abort); the resilience
+// module decides the *scope* (key, model, provider, retirement).
 
 /// Classifies one upstream status into the loop's next move.
 ///
@@ -807,24 +713,30 @@ fn is_empty_completion(body: &str) -> bool {
     let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) else {
         return false;
     };
-    let Some(message) = choices.first().and_then(|c| c.get("message")) else {
-        return true;
-    };
-    let has_tool = message
-        .get("tool_calls")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|calls| !calls.is_empty())
-        || message.get("function_call").is_some_and(|f| !f.is_null());
-    if has_tool {
-        return false;
-    }
-    match message.get("content") {
-        None | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::String(text)) => is_degenerate_text(text),
-        // Structured content (a parts array) is an answer shape this check does
-        // not read; it is not claimed as empty.
-        Some(_) => false,
-    }
+    // `n > 1` answers carry one choice per completion: the body is empty only
+    // when *every* choice is empty. Reading `choices[0]` alone called a
+    // `[empty, substantive]` reply empty and failed it over — or worse,
+    // relayed the gap as the whole answer.
+    choices.iter().all(|choice| {
+        let Some(message) = choice.get("message") else {
+            return true;
+        };
+        let has_tool = message
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+            || message.get("function_call").is_some_and(|f| !f.is_null());
+        if has_tool {
+            return false;
+        }
+        match message.get("content") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(text)) => is_degenerate_text(text),
+            // Structured content (a parts array) is an answer shape this check does
+            // not read; it is not claimed as empty.
+            Some(_) => false,
+        }
+    })
 }
 
 /// Blank, or nothing but `<|…|>` special tokens and punctuation of at most
@@ -866,100 +778,6 @@ fn error_code(error: Option<&serde_json::Value>) -> Option<u16> {
         // No usable code: the error's presence is the verdict, 502 is the shape.
         _ => Some(502),
     }
-}
-
-/// Splits a failover into the scope it has to be charged to, and says whether
-/// the *client* should come back.
-///
-/// Order is load-bearing. Terminal is tested first, because a 401 carrying
-/// `"account has been deactivated"` would otherwise be charged to the key as an
-/// auth refusal and re-probed for the next thirty minutes on a credential that
-/// is gone forever. Then 402, which is unconditionally a spent allowance. Then
-/// the 429 body split, which is the only place the two throttles diverge.
-#[must_use]
-fn classify_fault(status: u16, body: &str) -> Fault {
-    let lower = body.to_ascii_lowercase();
-    if let Some(scope) = classify_terminal(&lower) {
-        return Fault::Terminal(scope);
-    }
-    if status == PAYMENT_REQUIRED
-        || (status == RATE_LIMITED && QUOTA_EXHAUSTED_SIGNALS.iter().any(|s| lower.contains(s)))
-    {
-        return Fault::QuotaExhausted;
-    }
-    if status == RATE_LIMITED {
-        return Fault::Throttled;
-    }
-    Fault::Transient
-}
-
-/// Whether `status` is evidence about the endpoint rather than the request —
-/// the only failures allowed to tick the provider breaker.
-///
-/// The set is OmniRoute's provider-breaker statuses (408 and 5xx) plus the
-/// two auth refusals, which aroute keeps because it has no per-credential
-/// cooldown at this layer: for a single-credential provider a revoked key
-/// takes the whole endpoint down, and the breaker is what stops every model
-/// on it paying one upstream call per request forever. Every other 4xx —
-/// 404, 405, 409, 413, 415, 422 — is a verdict on *this request*: the model
-/// lockout already scopes it, and a breaker that counted it would open on a
-/// client's bad input rather than a sick provider.
-#[must_use]
-fn breaker_fault(status: u16) -> bool {
-    status == UNAUTHORIZED || status == FORBIDDEN || status == REQUEST_TIMEOUT || status >= 500
-}
-
-/// Whether `status` is a refusal of *one credential* rather than of the
-/// request or the endpoint — the set the executor's per-key cooldowns
-/// already charge (401/403 auth strikes, 429 throttle backoff) plus 402,
-/// whose spent allowance is likewise per-account. The attempt loop re-asks
-/// the same target on these while a sibling credential can still serve —
-/// OmniRoute's per-connection retry inside `executeTargetAttempt.ts`, which
-/// is what "try every key, then the next model" means. 5xx joins them via
-/// [`is_capacity_refusal`]; every other status convicts the request (other
-/// 4xx), the endpoint (408, transport), or is terminal, and rotating keys
-/// would only re-spend it.
-#[must_use]
-fn is_credential_refusal(status: u16) -> bool {
-    matches!(
-        status,
-        UNAUTHORIZED | PAYMENT_REQUIRED | FORBIDDEN | RATE_LIMITED
-    )
-}
-
-/// Whether `status` is a 5xx a *sibling credential* might survive — the
-/// capacity half of the credential-rollback set. A per-account queue-full
-/// (nvidia's 503 `queue max_wait_ms limit reached`) or a flaky upstream
-/// 500/502 is exactly what another key on the same provider can answer, so
-/// the loop re-asks the same target on these too, bounded by the same pool
-/// budget. The provider breaker still ticks (`breaker_fault` is unchanged):
-/// rotation absorbs per-account capacity first, and a genuinely
-/// endpoint-wide outage opens the circuit as before. Request-shaped 4xx —
-/// including 422 — stay out: they convict the request, and rotating keys
-/// would only re-spend the verdict. Transport-synthesized 502s never reach
-/// this check: their verdict is marked `from_upstream: false`, because a
-/// dead socket is the endpoint's problem and no credential can fix it.
-#[must_use]
-fn is_capacity_refusal(status: u16) -> bool {
-    status >= 500
-}
-
-/// Which scope a terminal body retires, if it is terminal at all.
-///
-/// The account check runs first and wins: an account that has been deactivated
-/// takes its models with it, so retiring one model would leave the rest
-/// dispatching into the same wall.
-fn classify_terminal(lower: &str) -> Option<Terminal> {
-    if ACCOUNT_DEACTIVATED_SIGNALS
-        .iter()
-        .any(|s| lower.contains(s))
-    {
-        return Some(Terminal::Provider);
-    }
-    MODEL_RETIRED_SIGNALS
-        .iter()
-        .any(|s| lower.contains(s))
-        .then_some(Terminal::Model)
 }
 
 /// Charges the failed attempt to the scope that owns it.
@@ -1082,10 +900,23 @@ fn charge_failure(
                     true,
                 );
             }
+            // The provider's declared `quotaReset` picks the wall clock the
+            // allowance comes back on: gemini resets at Pacific midnight
+            // (DST-aware), groq's `rpm_daily` at the UTC-midnight daily leg,
+            // nvidia's `rolling_24h` a flat day. A `custom_providers` node
+            // the table does not name inherits its dispatch host's boundary
+            // through the recorded base URL; unconfigured providers and
+            // `Unknown` spellings keep the historical UTC-midnight default —
+            // see `resilience::quota_boundary_for_target`.
+            let cooldown = quota_boundary_for_target(
+                provider,
+                resilience.dispatch_url_for(provider).as_deref(),
+            )
+            .cooldown();
             if multi {
-                (quota_cooldown(), true)
+                (cooldown, true)
             } else {
-                (lock(quota_cooldown()), true)
+                (lock(cooldown), true)
             }
         }
         // A throttle answers to both scopes at their own widths: the key takes
@@ -1792,12 +1623,21 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                 call = observed.result;
             }
             // Field-downgrade recovery (OmniRoute `applyFieldDowngradeRecovery`):
-            // a 400 that names a request field the target does not accept is
+            // a 400 — or a 422 whose body verdicts a strippable request field —
+            // that names a request field the target does not accept is
             // re-asked on the *same* target with the field removed, before the
             // response is classified. Failing over with the poison intact just
-            // moves the same 400 down the chain — every sibling reads the same
-            // field and refuses it the same way, which is how one `reasoning`
-            // object became "all providers failed; last was nvidia".
+            // moves the same refusal down the chain — every sibling reads the
+            // same field and refuses it the same way, which is how one
+            // `reasoning` object became "all providers failed; last was nvidia".
+            //
+            // The 422 arm is the Mistral/pydantic shape (`extra_forbidden` on
+            // `messages[N].reasoning_content`) and the NIM/Groq variants that
+            // spell their field rejection at 422. It is gated twice: the body
+            // must not be a `global_request_422` (a malformed request aborts
+            // anyway — stripping cannot fix it), and `plan_field_downgrade`
+            // must actually find a strippable field, so a content-policy or
+            // capability 422 that names no field still fails over untouched.
             //
             // Chained like the reference's `strippedFields`: each round must
             // strip a field not already stripped, capped at
@@ -1809,7 +1649,14 @@ async fn attempt_sweep<E: Executor + ?Sized>(
             let mut dispatched_body = canonical.body.clone();
             for _ in 0..FIELD_DOWNGRADE_LIMIT {
                 let Ok(ref resp) = call else { break };
-                if resp.status != StatusCode::BAD_REQUEST {
+                let eligible = match resp.status {
+                    StatusCode::BAD_REQUEST => true,
+                    StatusCode::UNPROCESSABLE_ENTITY => {
+                        classify_422(&body_text(resp)) != "global_request_422"
+                    }
+                    _ => false,
+                };
+                if !eligible {
                     break;
                 }
                 let Some((top, msg)) = plan_field_downgrade(
@@ -1842,9 +1689,10 @@ async fn attempt_sweep<E: Executor + ?Sized>(
                 tracing::info!(
                     provider = %target_provider,
                     model = target_model,
+                    status = resp.status.as_u16(),
                     stripped_top = ?top,
                     stripped_msg = ?msg,
-                    "upstream 400 named unsupported field(s); retrying without them"
+                    "upstream refusal named unsupported field(s); retrying without them"
                 );
                 if let Some(ticket) = &call_ticket {
                     ticket.superseded();
@@ -3037,7 +2885,7 @@ mod tests {
     use super::{
         AttemptDiagnostic, AttemptResilience, Fault, MAX_ATTEMPTS, Step, Terminal, attempt_loop,
         attempt_loop_with_pins, classify_400, classify_fault, classify_status_detailed,
-        error_status_in_body, is_degenerate_text,
+        error_status_in_body, is_degenerate_text, is_empty_completion,
     };
     use crate::AttemptOutcome;
     use crate::contract::{CanonicalRequest, ExecError, Executor, ProviderId, Strng, Upstream};
@@ -3898,8 +3746,35 @@ mod tests {
     }
 
     #[test]
+    fn empty_completion_reads_every_choice_not_just_the_first() {
+        // `n: 2` bodies carry one choice per completion. `[empty,
+        // substantive]` is a real answer — the second choice has content —
+        // and must not be failed over as an empty completion.
+        let mixed = r#"{"choices":[
+            {"message":{"role":"assistant","content":null}},
+            {"message":{"role":"assistant","content":"real answer"}}
+        ]}"#;
+        assert!(!is_empty_completion(mixed), "[empty, non-empty] is not empty");
+
+        let all_empty = r#"{"choices":[
+            {"message":{"role":"assistant","content":null}},
+            {"message":{"role":"assistant","content":"   "}}
+        ]}"#;
+        assert!(is_empty_completion(all_empty), "[empty, empty] is empty");
+
+        // A tool call in *any* choice is an answer, wherever it sits.
+        let tool_second = r#"{"choices":[
+            {"message":{"role":"assistant","content":null}},
+            {"message":{"role":"assistant","content":null,
+                "tool_calls":[{"id":"c1","type":"function",
+                    "function":{"name":"f","arguments":"{}"}}]}}
+        ]}"#;
+        assert!(!is_empty_completion(tool_second), "a tool call is substantive");
+    }
+
+    #[test]
     fn a_transient_stall_on_one_model_leaves_its_sibling_serving() {
-        // free-stack's shape: one provider, two models. The first model stalls
+        // primary-free's shape: one provider, two models. The first model stalls
         // (no headers inside the start budget); the sibling is tried in the same
         // request rather than skipped as "cooling" (docs/22, B1).
         let exec = Scripted::new(vec![
@@ -4175,11 +4050,12 @@ mod tests {
         assert_eq!(exec.bodies().len(), 1, "no downgrade retry was spent");
     }
 
-    /// A 422 is not a 400: the recovery only fires on the status the
-    /// reference gates on, so an upstream's content-safety quirk still fails
-    /// over rather than burning retries on a field it never named.
+    /// A 422 that names a field the request does not carry has nothing to
+    /// strip: `plan_field_downgrade` answers `None` and the refusal fails
+    /// over exactly as before — the 422 arm only fires when a strippable
+    /// field is actually present.
     #[test]
-    fn does_not_retry_a_422_even_when_it_names_a_field() {
+    fn does_not_retry_a_422_that_names_no_strippable_field() {
         let exec = Scripted::new(vec![Verdict::Status(
             422,
             r#"{"error":{"message":"Unsupported parameter(s): 'reasoning'"}}"#,
@@ -4197,7 +4073,105 @@ mod tests {
             matches!(got, Ok(AttemptOutcome::Failover { status: 422, .. })),
             "{got:?}"
         );
-        assert_eq!(exec.bodies().len(), 1, "a 422 earns no downgrade retry");
+        assert_eq!(exec.bodies().len(), 1, "nothing strippable was named");
+    }
+
+    /// The Mistral shape EXEC-03A exists for: a pydantic `extra_forbidden`
+    /// 422 indicting `messages[N].reasoning_content` is re-asked on the same
+    /// target with the field removed — before classification, so the refusal
+    /// itself never charges the model.
+    #[test]
+    fn retries_the_same_target_on_a_422_extra_forbidden_message_field() {
+        let exec = Scripted::new(vec![
+            Verdict::Status(
+                422,
+                r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",1,"reasoning_content"],"msg":"Extra inputs are not permitted"}]}"#,
+            ),
+            Verdict::Ok,
+        ]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"assistant","content":"hi","reasoning_content":"secret"},{"role":"user","content":"next"}]}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Succeeded { .. })),
+            "the stripped retry must succeed: {got:?}"
+        );
+        let bodies = exec.bodies();
+        assert_eq!(bodies.len(), 2, "one dispatch, one downgrade retry");
+        assert_eq!(exec.seen(), ["p1", "p1"], "the retry stays on the target");
+        let retry: serde_json::Value =
+            serde_json::from_str(&bodies[1]).expect("retry body is json");
+        assert!(
+            retry["messages"][0].get("reasoning_content").is_none(),
+            "{retry}"
+        );
+        assert_eq!(retry["messages"][0]["content"], "hi", "{retry}");
+        assert_eq!(retry["messages"][1]["content"], "next", "{retry}");
+    }
+
+    /// A 422 whose body convicts the request's *shape* — not a field — still
+    /// aborts without spending a downgrade retry: stripping cannot fix a
+    /// malformed request, and the classifier's `global_request_422` verdict
+    /// must reach it untouched.
+    #[test]
+    fn does_not_retry_a_global_request_422() {
+        let exec = Scripted::new(vec![Verdict::Status(
+            422,
+            r#"{"error":{"type":"invalid_json","message":"request body is not valid JSON"}}"#,
+        )]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"assistant","content":"hi","reasoning_content":"x"}]}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Abort(_))),
+            "a global request verdict aborts: {got:?}"
+        );
+        assert_eq!(exec.bodies().len(), 1, "no field was indicted");
+    }
+
+    /// Groq's 422 variant of the same refusal: the prose
+    /// `'messages.N' : property 'X' is unsupported` strips `X` from every
+    /// message at 422 exactly as it does at 400.
+    #[test]
+    fn retries_on_a_422_message_property_rejection() {
+        let exec = Scripted::new(vec![
+            Verdict::Status(
+                422,
+                r#"{"error":{"message":"'messages.1' : property 'thought_signature' is unsupported"}}"#,
+            ),
+            Verdict::Ok,
+        ]);
+        let mut request = req();
+        request.body = Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"assistant","content":"hi","thought_signature":"sig"}]}"#,
+        );
+        let got = block(attempt_loop(
+            &request,
+            &chain(&["p1"]),
+            &exec,
+            &Resilience::new(),
+        ));
+        assert!(
+            matches!(got, Ok(AttemptOutcome::Succeeded { .. })),
+            "{got:?}"
+        );
+        let retry: serde_json::Value =
+            serde_json::from_str(&exec.bodies()[1]).expect("retry body is json");
+        assert!(retry["messages"][0].get("thought_signature").is_none(), "{retry}");
     }
 
     /// The thinking-by-model-name shape: the error indicts no field, so the
@@ -4816,7 +4790,7 @@ mod tests {
     /// `400` with `{"error":{"code":"organization_restricted",…}}`. Before
     /// the signal was recognised this fell to `Fault::Transient`, so the loop
     /// re-dispatched the same permanently-barred key on a 3 s/6 s escalating
-    /// cooldown — measured live on edge-node as a run of
+    /// cooldown — measured live on Edge as a run of
     /// `status=400 classifier_rule="unclassified_400"` lines that took
     /// `gpt-6-luna` and `deepseek-v4.1-flash` to `chain_throttled` while four
     /// of ten groq keys answered 200.
@@ -5046,7 +5020,7 @@ mod tests {
     #[test]
     fn an_upstream_window_still_cools_the_whole_shared_pool() {
         let r = Resilience::new();
-        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
+        r.mark_pool(&["experiential-labs", "exp-alpha", "exp-beta"]);
         let refusal = Verdict::StatusWithRetryAfter(
             429,
             r#"{"error":{"code":"insufficient_quota"}}"#,
@@ -5054,11 +5028,11 @@ mod tests {
         );
         let _ = block(attempt_loop(
             &req(),
-            &chain(&["exp-decisions"]),
+            &chain(&["exp-beta"]),
             &Scripted::new(vec![refusal]),
             &r,
         ));
-        for alias in ["experiential-labs", "exp-systemone", "exp-decisions"] {
+        for alias in ["experiential-labs", "exp-alpha", "exp-beta"] {
             assert!(
                 r.is_cooling_for(alias, "m"),
                 "{alias} shares the exhausted pool and must not be dispatched"
@@ -5235,7 +5209,7 @@ mod tests {
 
     #[test]
     fn multi_credential_keys_isolate_a_throttle_end_to_end() {
-        // The free-stack shape: one provider, two models, many keys. Marked
+        // The primary-free shape: one provider, two models, many keys. Marked
         // multi, a 429 on the first model is the refused *key's* cooldown —
         // the sibling model dispatches, in the same request.
         let r = Resilience::new();
@@ -5298,7 +5272,7 @@ mod tests {
 
     #[test]
     fn throttle_on_one_model_does_not_cascade_and_fails_over_to_sibling_models() {
-        // Three models on one single-credential provider (e.g. large-stack):
+        // Three models on one single-credential provider (e.g. deep-stack):
         // minimax -> step-5-preview -> mistral-large.
         // minimax throttles (429), step-5-preview answers 200 clean.
         // The first request succeeds on step-5-preview.
@@ -5424,6 +5398,83 @@ mod tests {
             !r.is_cooling_for("p", "m"),
             "one spent key must not lock the model for its siblings"
         );
+    }
+
+    /// EXEC-04: the quota lockout lands on the provider's declared
+    /// `quotaReset`, not the UTC-midnight default for everyone.
+    ///
+    /// `gemini` declares `pacific_midnight` — at the pinned noon-UTC
+    /// instant (a January day, so PST = UTC-8) the Pacific boundary is
+    /// 20h out while UTC midnight is 12h out, which is what makes the two
+    /// answers distinguishable in one assertion.
+    #[test]
+    fn gemini_quota_exhaustion_waits_for_pacific_midnight() {
+        use crate::resilience::QuotaBoundary;
+        let _clock = QuotaClockGuard::fixed(NOON);
+        let r = Resilience::new();
+        let mut quota = false;
+        let (cooldown, retry) = super::charge_failure(
+            &r,
+            &ProviderId::new("gemini"),
+            "gemini-2.5-flash",
+            402,
+            "payment required",
+            None,
+            &mut quota,
+        );
+        assert!(quota && retry);
+        let expected = QuotaBoundary::PacificMidnight.cooldown_at(NOON);
+        assert_eq!(cooldown, expected, "gemini resets at Pacific midnight");
+        assert_ne!(
+            cooldown,
+            QuotaBoundary::UtcMidnight.cooldown_at(NOON),
+            "the DST-aware boundary must not collapse to UTC midnight"
+        );
+        assert!(r.is_cooling_for("gemini", "gemini-2.5-flash"));
+    }
+
+    /// `groq` declares `rpm_daily`: the quota verdict waits for the
+    /// UTC-midnight daily leg (the per-minute leg is a throttle's
+    /// business), and `nvidia`'s `rolling_24h` is a flat day.
+    #[test]
+    fn groq_and_nvidia_quota_boundaries_follow_their_quirks() {
+        use crate::resilience::QuotaBoundary;
+        let _clock = QuotaClockGuard::fixed(NOON);
+        for (provider, boundary) in [
+            ("groq", QuotaBoundary::RpmDaily),
+            ("nvidia", QuotaBoundary::Rolling24h),
+        ] {
+            let r = Resilience::new();
+            let mut quota = false;
+            let (cooldown, _) = super::charge_failure(
+                &r,
+                &ProviderId::new(provider),
+                "m",
+                402,
+                "payment required",
+                None,
+                &mut quota,
+            );
+            assert!(quota, "{provider} 402 is a spent allowance");
+            assert_eq!(
+                cooldown,
+                boundary.cooldown_at(NOON),
+                "{provider} takes its declared quotaReset boundary"
+            );
+        }
+        // And an unconfigured provider keeps the historical default.
+        let r = Resilience::new();
+        let mut quota = false;
+        let (cooldown, _) = super::charge_failure(
+            &r,
+            &ProviderId::new("no-such-provider"),
+            "m",
+            402,
+            "payment required",
+            None,
+            &mut quota,
+        );
+        assert_eq!(cooldown, QuotaBoundary::UtcMidnight.cooldown_at(NOON));
     }
 
     #[test]

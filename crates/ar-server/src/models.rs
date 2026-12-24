@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ar_registry::discovery::{self, DiscoveryError, LiveCatalog};
+use ar_registry::free::{self, CostClass, ModelLifecycleState, PrivacyTier};
 
 /// One provider row the native-catalog poll targets.
 struct NativeProviderRef<'a> {
@@ -69,6 +70,36 @@ pub struct ModelCard {
     /// rather than on a name list, so whatever combos the router gains, the
     /// split is always right.
     pub lane: Lane,
+    /// Where this `(provider, upstream_model)` sits in the dynamic
+    /// lifecycle machine (`candidate → smoke_probe → active →
+    /// deprecated`, ARCH-01 D.2 / INV-2), read from
+    /// [`free::lifecycle_table`].
+    ///
+    /// `None` when discovery has never named the pair — untracked is
+    /// *absent*, not `candidate`, and a combo card (whose `provider` is a
+    /// combo id, not an upstream one) is absent by construction. Omitted
+    /// from the JSON when `None` so existing clients see no new key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<ModelLifecycleState>,
+    /// The strongest privacy tier this card's provider can serve (D5):
+    /// `zdr` only when `providerQuirks.json` declares
+    /// `dataPolicy: "zero_training"`, else `free_open`. A capability
+    /// advertisement — what the provider *may* see, not what a given
+    /// request requires.
+    ///
+    /// `None` on a combo card whose legs are not uniformly free or
+    /// zero-training: `free_open` names the *free* open lane, so emitting
+    /// it on a chain that can spend money (or whose cost is unproven)
+    /// would mislabel the row. `cost_class` carries the honest aggregate
+    /// verdict there, and the field is omitted rather than guessed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_tier: Option<PrivacyTier>,
+    /// The strict-$0 verdict for this card's `(provider,
+    /// upstream_model)` (D6/D7): `free`, `paid`, or `unknown`. `unknown`
+    /// is the fail-closed answer — a `$0`-gated stack must not treat it
+    /// as spendable, and `paid` covers the D10 case (`mistral`) as well
+    /// as every metered OpenRouter SKU.
+    pub cost_class: CostClass,
 }
 
 /// What a published model answers.
@@ -164,6 +195,16 @@ impl ModelCard {
             |d| d.context_length,
         );
         let known = known.unwrap_or_default();
+        // The routing-metadata triple, read at card-build time so a card
+        // always advertises the tables' current verdicts rather than a
+        // snapshot taken at boot. All three fail closed on their own:
+        // `state` answers `None` for a pair discovery never named,
+        // `capability` answers `free_open` for anything not declared
+        // `zero_training`, and `cost_class` answers `unknown` — never
+        // `free` — when nothing proves $0.
+        let lifecycle = free::lifecycle_table().state(&provider, &upstream_model);
+        let privacy_tier = Some(PrivacyTier::capability(&provider));
+        let cost_class = free::cost_class(&provider, &upstream_model);
         Self {
             id,
             provider,
@@ -176,6 +217,9 @@ impl ModelCard {
             // can be a decision lane, and combos set it in
             // `ServerConfig::model_cards_with`.
             lane: Lane::Chat,
+            lifecycle,
+            privacy_tier,
+            cost_class,
         }
     }
 
@@ -454,7 +498,16 @@ impl DiscoveredCatalog {
             match outcome {
                 Ok(body) => match discovery::parse_native_catalog(provider.id, &body) {
                     Ok(entry) if !entry.models.is_empty() => {
+                        // The provider's own `/models` answer is the
+                        // authoritative upstream listing for this id:
+                        // feed it to the lifecycle table before it is
+                        // consumed, so a model that vanishes upstream
+                        // ages toward `deprecated` on the same clock.
+                        let names: Vec<_> =
+                            entry.models.iter().map(|(name, _)| name.clone()).collect();
                         discovery::publish_native(provider.id, entry);
+                        free::lifecycle_table()
+                            .sync_listing(provider.id, &names, discovery::unix_now());
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -501,10 +554,38 @@ impl DiscoveredCatalog {
         {
             return Ok(self.inner.providers());
         }
-        self.inner
+        let providers = self
+            .inner
             .refresh_async(discovery::unix_now(), fetch)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.sync_lifecycle();
+        Ok(providers)
+    }
+
+    /// Feeds the just-installed models.dev listing into the dynamic
+    /// lifecycle table (ARCH-01 D.2, INV-2).
+    ///
+    /// Every `(provider, model)` the document names enters as
+    /// [`ModelLifecycleState::Candidate`] — seen upstream, never probed —
+    /// and a tracked model the document stops naming ages toward
+    /// `deprecated` on [`free::LIFECYCLE_DEPRECATE_AFTER_SECS`]'s clock.
+    /// The keys are whatever ids the document reports; no model list
+    /// lives in code. Providers the sync never names keep their entries:
+    /// their clocks do not run on another provider's listing.
+    ///
+    /// Runs only after a *successful* refresh — a failed fetch keeps the
+    /// previous catalog and must not re-age its sightings.
+    fn sync_lifecycle(&self) {
+        let Some(view) = self.inner.catalog_snapshot() else {
+            return;
+        };
+        let now = discovery::unix_now();
+        let table = free::lifecycle_table();
+        for (provider, entry) in view.iter() {
+            let names: Vec<_> = entry.models.iter().map(|(name, _)| name.clone()).collect();
+            table.sync_listing(provider.as_ref(), &names, now);
+        }
     }
 
     /// One HTTP GET of the models.dev document.
@@ -1100,5 +1181,83 @@ mod tests {
         }
         assert!(m.render().contains("ar_models_refresh_total 1"));
         assert_eq!(cat.calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod exec04_tests {
+    use std::time::Duration;
+
+    use ar_registry::free::{self, CostClass, ModelLifecycleState, PrivacyTier};
+
+    use super::{DiscoveredCatalog, ModelCard};
+
+    /// A models.dev document under a provider id no other test uses, so
+    /// the process-global lifecycle table cannot leak state between tests.
+    const UPSTREAM: &str = r#"{
+      "exec04-lifecycle-prov": {"api":"https://example.invalid/v1","env":["X"],
+        "models":{"m-a":{"limit":{"context":64000,"output":8192}},
+                  "m-b":{"limit":{"context":32000,"output":4096}}}}
+    }"#;
+
+    #[tokio::test]
+    async fn discovery_classifies_new_models_as_lifecycle_candidates() {
+        let cat = DiscoveredCatalog::with_bounds(
+            vec![ModelCard::new("exec04-lifecycle-prov", "m-a")],
+            Duration::from_nanos(1),
+            5,
+        );
+        cat.prefetch_with(|| async { Ok(UPSTREAM.to_owned()) })
+            .await
+            .expect("prefetch installs");
+
+        let table = free::lifecycle_table();
+        assert_eq!(
+            table.state("exec04-lifecycle-prov", "m-a"),
+            Some(ModelLifecycleState::Candidate),
+            "a newly discovered model is a candidate, never active"
+        );
+        assert_eq!(
+            table.state("exec04-lifecycle-prov", "m-b"),
+            Some(ModelLifecycleState::Candidate)
+        );
+
+        // The card built after the sync advertises the state; one built
+        // for a pair discovery never named stays absent.
+        let card = ModelCard::new("exec04-lifecycle-prov", "m-a");
+        assert_eq!(card.lifecycle, Some(ModelLifecycleState::Candidate));
+        let untracked = ModelCard::new("exec04-lifecycle-prov", "never-seen");
+        assert_eq!(untracked.lifecycle, None, "untracked is absent, not candidate");
+    }
+
+    #[tokio::test]
+    async fn card_metadata_carries_privacy_and_cost_verdicts() {
+        // `mistral` is the D10 paid provider: its stale freeBudgets rows
+        // must not make a card claim `free`.
+        let paid = ModelCard::new("mistral", "mistral-small-latest");
+        assert_eq!(paid.cost_class, CostClass::Paid);
+        assert_eq!(paid.privacy_tier, Some(PrivacyTier::FreeOpen));
+
+        // A verified-free provider row reads `free`.
+        let gemini = ModelCard::new("gemini", "gemini-2.5-flash");
+        assert_eq!(gemini.cost_class, CostClass::Free);
+
+        // Nothing proves $0 for an unknown provider: `unknown`, the
+        // fail-closed verdict — never `free`.
+        let unknown = ModelCard::new("exec04-no-such-provider", "m");
+        assert_eq!(unknown.cost_class, CostClass::Unknown);
+        assert_eq!(unknown.privacy_tier, Some(PrivacyTier::FreeOpen));
+        assert_eq!(unknown.lifecycle, None);
+    }
+
+    #[test]
+    fn lifecycle_field_is_omitted_from_serialized_card_when_absent() {
+        // Additive/optional: a card with no lifecycle entry serializes
+        // exactly the keys it always did — no `lifecycle: null`.
+        let card = ModelCard::new("exec04-no-such-provider", "m");
+        let json = serde_json::to_value(&card).expect("card serializes");
+        assert!(json.get("lifecycle").is_none(), "{json}");
+        assert!(json.get("privacy_tier").is_some(), "{json}");
+        assert!(json.get("cost_class").is_some(), "{json}");
     }
 }

@@ -453,6 +453,7 @@ mod tests {
             name: "add".to_owned(),
             arguments: json!({ "a": 1 }),
             namespace: None,
+            thought_signature: None,
         }];
         let mut result = Msg::new(Role::Tool, "3");
         result.tool_call_id = Some("tu_1".to_owned());

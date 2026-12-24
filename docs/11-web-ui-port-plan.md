@@ -2,7 +2,7 @@
 
 Read-only recon of OmniRoute's web UI, to decide whether (and how) it ports into
 `artificial-route`. Source of truth is the OmniRoute checkout at
-`/home/user/Documents/github/my-projects/agentic-utility/proxy/OmniRoute`;
+`$HOME/Documents/github/my-projects/agentic-utility/proxy/OmniRoute`;
 every claim below carries a path + line so it can be re-checked.
 
 **Standing scope conflict, stated up front.** `docs/00-overview.md:3` already

@@ -60,3 +60,7 @@ __pycache__/
 # provider, key alias and routing decision in production, so only the sanitized
 # extract under research/audits/ is committed.
 live/
+
+# graphify knowledge-graph build output: a generated per-machine artifact
+# (absolute paths, host names), not source. Regenerate locally.
+/redacted-dir/

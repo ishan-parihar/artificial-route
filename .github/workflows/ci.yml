@@ -48,3 +48,14 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+
+  # Personal-infrastructure strings (hostnames, domains, IPs, lane names,
+  # secret-shaped values) must never reach the public tree. Historical docs
+  # and out-of-scope crates warn; the public surface hard-fails.
+  leak-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Leak check
+        run: scripts/leak-check.sh

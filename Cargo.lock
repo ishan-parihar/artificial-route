@@ -312,6 +312,7 @@ name = "ar-route"
 version = "0.1.43"
 dependencies = [
  "ar-cache",
+ "ar-registry",
  "ar-translate",
  "bytes",
  "futures",

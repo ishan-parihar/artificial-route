@@ -1,11 +1,11 @@
 # Audit: the spend-cap surfaces on the VPS, and why the `limits:` block was there
 
 **Date: 2026-10-20.** Auditor: the agent that deployed v0.1.20.
-Scope: every surface on `edge-node` that can refuse a request because of
+Scope: every surface on `edge` that can refuse a request because of
 *how much has been spent*, as opposed to *who is asking*.
 
 **Outcome: the `limits:` block is removed from the VPS config. No spend cap
-remains anywhere on the box.** The key `edge-node-harness` now has no ceiling
+remains anywhere on the box.** The key `edge-harness` now has no ceiling
 of any kind, and the request path confirms it: a request that was refused
 `402 token_cap` at 08:13 UTC now answers `200`.
 
@@ -21,7 +21,7 @@ the file byte-for-byte):
 # REMOVED
 limits:
   keys:
-    edge-node-harness:
+    edge-harness:
       tokens: 6000000000
       model_tokens:
         "kilocode/minimax/minimax-m3.1-flash:free": 5000000000
@@ -65,7 +65,7 @@ The same request was refused `402` before the block was removed.
 
 1. **The `limits:` block did not exist before 2026-10-19 23:11.** Every
    earlier config on the box — `config.yaml.orig-20261017`,
-   `bak-pre-vps-free-stack-0.1.16`, `bak-pre-large-stack-20261019`,
+   `bak-pre-vps-primary-free-0.1.16`, `bak-pre-deep-stack-20261019`,
    `bak-pre-9keys-20261019`, `bak-audit-20261019` — has **no `limits:`
    block at all**. The block first appears in
    `config.yaml.bak-capfix-20261019-234115`.
@@ -82,13 +82,13 @@ The same request was refused `402` before the block was removed.
          tokens: 1
        AUDIT-PROOF-3:
          tokens: 1
-       edge-node-harness:
+       edge-harness:
          tokens: 1000000000
    ```
 
    Three `AUDIT-PROOF-*` keys at `tokens: 1` are **proof that the 402 path
    works** — a one-token ceiling on a key that has spent more than one token
-   must refuse. The `edge-node-harness: 1000000000` row was the same probe
+   must refuse. The `edge-harness: 1000000000` row was the same probe
    aimed at the live key.
 
 3. **The number was then raised to 5 000 000 000** — five times the probe

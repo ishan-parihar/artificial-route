@@ -81,8 +81,8 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use crate::canonical::{
-    CanonicalChat, CanonicalResponse, CanonicalTool, FinishReason, MediaPart, Msg, Role, ToolCall,
-    ToolChoice, openai_tool, openai_tool_choice,
+    CanonicalChat, CanonicalResponse, CanonicalTool, FinishReason, MediaPart, Msg, ReasoningKind,
+    Role, ToolCall, ToolChoice, openai_tool, openai_tool_choice,
 };
 
 /// Which provider wire a dispatch must render into.
@@ -302,6 +302,23 @@ pub fn render_claude_body(chat: &CanonicalChat) -> Vec<u8> {
         };
         let mut content: Vec<Value> =
             Vec::with_capacity(msg.tool_calls.len() + msg.media.len() + 1);
+        // Anthropic-sourced reasoning replays verbatim, ahead of the visible
+        // text — the position `thinking` blocks occupy in a real assistant
+        // turn. Every other `source_wire` is stripped by not being read.
+        if msg.role == Role::Assistant {
+            content.extend(
+                msg.reasoning
+                    .iter()
+                    .filter(|block| {
+                        block.source_wire == "anthropic"
+                            && matches!(
+                                block.kind,
+                                ReasoningKind::Text | ReasoningKind::Redacted
+                            )
+                    })
+                    .map(|block| block.payload.clone()),
+            );
+        }
         if msg.role == Role::Tool {
             // A result with no id has nothing to answer, so it goes out as the bare
             // block the wire has always taken for one.
@@ -375,6 +392,20 @@ pub fn render_openai_responses_body(chat: &CanonicalChat) -> Vec<u8> {
             }
             continue;
         }
+        // Responses-sourced reasoning replays in the two positions it can
+        // occupy: a top-level `reasoning` item ahead of its turn (`Details`),
+        // emitted here, and an in-content `reasoning` part inside the
+        // message's `content` (`Text`, handled with the parts below). The
+        // payloads are verbatim; every other `source_wire` is stripped by
+        // not being read.
+        input.extend(
+            msg.reasoning
+                .iter()
+                .filter(|block| {
+                    block.source_wire == "responses" && block.kind == ReasoningKind::Details
+                })
+                .map(|block| block.payload.clone()),
+        );
         // A tool result is a `function_call_output` item correlated by `call_id`,
         // not a message.
         if let Some(call_id) = msg
@@ -394,7 +425,18 @@ pub fn render_openai_responses_body(chat: &CanonicalChat) -> Vec<u8> {
         } else {
             "input_text"
         };
-        let mut parts: Vec<Value> = Vec::with_capacity(msg.media.len() + 1);
+        let mut parts: Vec<Value> =
+            Vec::with_capacity(msg.media.len() + msg.reasoning.len() + 1);
+        // An in-content `reasoning` part goes back inside `content`, ahead of
+        // the text it preceded — the position the client sent it in.
+        parts.extend(
+            msg.reasoning
+                .iter()
+                .filter(|block| {
+                    block.source_wire == "responses" && block.kind == ReasoningKind::Text
+                })
+                .map(|block| block.payload.clone()),
+        );
         if !msg.content.is_empty() {
             parts.push(json!({ "type": part_type, "text": msg.content }));
         }
@@ -499,7 +541,19 @@ pub fn render_gemini_body(chat: &CanonicalChat) -> Vec<u8> {
         } else {
             "user"
         };
-        let mut parts: Vec<Value> = Vec::with_capacity(msg.tool_calls.len() + msg.media.len() + 1);
+        let mut parts: Vec<Value> = Vec::with_capacity(
+            msg.tool_calls.len() + msg.media.len() + msg.reasoning.len() + 1,
+        );
+        // Gemini-sourced reasoning replays first — a `thought: true` part
+        // precedes the answer it produced, which is the order the wire
+        // expects. The payload is the whole original part, so the replay is
+        // byte-faithful including any `thoughtSignature` it carried.
+        parts.extend(
+            msg.reasoning
+                .iter()
+                .filter(|block| block.source_wire == "gemini" && block.kind == ReasoningKind::Text)
+                .map(|block| block.payload.clone()),
+        );
         match msg.tool_call_id.as_deref() {
             Some(id) if msg.role == Role::Tool => {
                 parts.push(gemini_function_response(id, &names, &msg.content));
@@ -509,6 +563,30 @@ pub fn render_gemini_body(chat: &CanonicalChat) -> Vec<u8> {
         }
         parts.extend(msg.tool_calls.iter().map(gemini_function_call));
         parts.extend(msg.media.iter().map(gemini_part));
+        // Signature blocks carry only a `thoughtSignature`; it belongs on a
+        // part, and the inbound side recorded no stronger association than
+        // "this turn", so each signature lands on the first part still
+        // unsigned. Best-effort by design — see `ReasoningBlock`.
+        for block in msg
+            .reasoning
+            .iter()
+            .filter(|block| block.source_wire == "gemini" && block.kind == ReasoningKind::Signature)
+        {
+            let Some(signature) = block
+                .payload
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if let Some(part) = parts
+                .iter_mut()
+                .find(|part| part.get("thoughtSignature").is_none())
+                && let Some(object) = part.as_object_mut()
+            {
+                object.insert("thoughtSignature".to_owned(), signature.into());
+            }
+        }
         if parts.is_empty() {
             continue;
         }
@@ -560,8 +638,16 @@ pub fn render_gemini_body(chat: &CanonicalChat) -> Vec<u8> {
 /// differently: an `image_url`. Gemini takes `fileData` for a URI or `inlineData`
 /// for bytes, and rejects the OpenAI wrapper around it.
 /// The Gemini `functionCall` part a canonical call renders to.
+///
+/// A call that arrived signed carries its `thoughtSignature` as a sibling of
+/// `functionCall` — the position Gemini 3 issued it in and the one it checks
+/// on replay.
 fn gemini_function_call(call: &ToolCall) -> Value {
-    json!({ "functionCall": { "name": call.flat_name(), "args": call.arguments } })
+    let mut part = json!({ "functionCall": { "name": call.flat_name(), "args": call.arguments } });
+    if let Some(signature) = call.thought_signature.as_deref() {
+        part["thoughtSignature"] = signature.into();
+    }
+    part
 }
 
 /// The Gemini `functionResponse` part answering the call `id`.
@@ -1528,7 +1614,8 @@ mod tests {
     use crate::anthropic::AnthropicMessages;
     use crate::canonical::render_openai_body;
     use crate::canonical::{
-        CanonicalChat, CanonicalResponse, FinishReason, MediaPart, Msg, Role, Usage,
+        CanonicalChat, CanonicalResponse, FinishReason, MediaPart, Msg, ReasoningBlock,
+        ReasoningKind, Role, Usage,
     };
     use crate::gemini::GeminiChat;
     use crate::ollama::OllamaChat;
@@ -1564,6 +1651,7 @@ mod tests {
             name: "add".to_owned(),
             arguments: json!({ "a": 1 }),
             namespace: None,
+            thought_signature: None,
         }];
         let mut answer = Msg::new(Role::Tool, "5");
         answer.tool_call_id = Some("c1".to_owned());
@@ -2432,5 +2520,169 @@ mod tests {
         )
         .expect("canonicalises back");
         assert_eq!(back.messages[0], user("hi"));
+    }
+
+    // ── Reasoning carriers (Contract B) ──
+
+    /// One carrier, spelled the way an inbound adapter would have built it.
+    fn carrier(source_wire: &str, kind: ReasoningKind, payload: Value) -> ReasoningBlock {
+        ReasoningBlock {
+            source_wire: source_wire.to_owned(),
+            source_provider: None,
+            kind,
+            payload,
+        }
+    }
+
+    /// An assistant turn carrying `reasoning` beside its visible answer.
+    fn thinking_turn(reasoning: Vec<ReasoningBlock>) -> Msg {
+        let mut msg = Msg::new(Role::Assistant, "the answer");
+        msg.reasoning = reasoning;
+        msg
+    }
+
+    #[test]
+    fn openai_body_should_replay_openai_reasoning_and_strip_foreign() {
+        let msg = thinking_turn(vec![
+            carrier("openai", ReasoningKind::Text, json!("thinking")),
+            carrier(
+                "openai",
+                ReasoningKind::Details,
+                json!([{"type": "reasoning.text", "text": "thinking"}]),
+            ),
+            carrier("anthropic", ReasoningKind::Text, json!({"type": "thinking"})),
+        ]);
+        let body = parsed(render_openai_body(&chat(vec![user("hi"), msg])));
+        let message = &body["messages"][1];
+
+        assert_eq!(message["reasoning_content"], json!("thinking"));
+        assert_eq!(
+            message["reasoning_details"],
+            json!([{"type": "reasoning.text", "text": "thinking"}])
+        );
+        assert!(message.get("thinking").is_none(), "{message}");
+    }
+
+    #[test]
+    fn claude_body_should_replay_anthropic_thinking_verbatim_and_strip_foreign() {
+        let thinking = json!({"type": "thinking", "thinking": "hmm", "signature": "sig-1"});
+        let redacted = json!({"type": "redacted_thinking", "data": "blob"});
+        let msg = thinking_turn(vec![
+            carrier("anthropic", ReasoningKind::Text, thinking.clone()),
+            carrier("anthropic", ReasoningKind::Redacted, redacted.clone()),
+            carrier("openai", ReasoningKind::Text, json!("not claude's")),
+        ]);
+        let body = parsed(super::render_claude_body(&chat(vec![user("hi"), msg])));
+        let content = &body["messages"][1]["content"];
+
+        // Thinking blocks lead the turn, ahead of the visible text block.
+        assert_eq!(content[0], thinking);
+        assert_eq!(content[1], redacted);
+        assert_eq!(content[2]["type"], json!("text"));
+        assert_eq!(content[2]["text"], json!("the answer"));
+        assert_eq!(content.as_array().map(Vec::len), Some(3), "{content}");
+    }
+
+    #[test]
+    fn gemini_body_should_replay_thought_parts_and_signed_calls() {
+        let mut asked = Msg::new(Role::Assistant, "");
+        asked.reasoning = vec![
+            carrier(
+                "gemini",
+                ReasoningKind::Text,
+                json!({"text": "hmm", "thought": true}),
+            ),
+            carrier(
+                "gemini",
+                ReasoningKind::Signature,
+                json!({"thoughtSignature": "sig-part"}),
+            ),
+        ];
+        asked.tool_calls = vec![crate::canonical::ToolCall {
+            id: "add".to_owned(),
+            name: "add".to_owned(),
+            arguments: json!({ "a": 1 }),
+            namespace: None,
+            thought_signature: Some("sig-call".to_owned()),
+        }];
+        let body = parsed(super::render_gemini_body(&chat(vec![user("hi"), asked])));
+        let parts = body["contents"][1]["parts"].as_array().expect("parts");
+
+        // The part-level signature lands on the first part still unsigned —
+        // here the thought part, merged into the payload the carrier held.
+        assert_eq!(
+            parts[0],
+            json!({"text": "hmm", "thought": true, "thoughtSignature": "sig-part"}),
+            "{parts:?}"
+        );
+        assert_eq!(
+            parts[1],
+            json!({
+                "functionCall": { "name": "add", "args": { "a": 1 } },
+                "thoughtSignature": "sig-call",
+            }),
+            "{parts:?}"
+        );
+    }
+
+    #[test]
+    fn gemini_body_should_strip_non_gemini_reasoning() {
+        let msg = thinking_turn(vec![carrier(
+            "openai",
+            ReasoningKind::Text,
+            json!("thinking"),
+        )]);
+        let body = parsed(super::render_gemini_body(&chat(vec![user("hi"), msg])));
+        let parts = body["contents"][1]["parts"].as_array().expect("parts");
+
+        assert_eq!(parts.len(), 1, "only the visible text survives: {parts:?}");
+        assert_eq!(parts[0], json!({"text": "the answer"}));
+    }
+
+    #[test]
+    fn responses_body_should_replay_reasoning_items_and_parts() {
+        let mut item_turn = Msg::new(Role::Assistant, "");
+        item_turn.reasoning = vec![carrier(
+            "responses",
+            ReasoningKind::Details,
+            json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "hmm"}]}),
+        )];
+        let mut part_turn = Msg::new(Role::Assistant, "the answer");
+        part_turn.reasoning = vec![carrier(
+            "responses",
+            ReasoningKind::Text,
+            json!({"type": "reasoning", "text": "hmm"}),
+        )];
+        let body = parsed(super::render_openai_responses_body(&chat(vec![
+            user("hi"),
+            item_turn,
+            part_turn,
+        ])));
+        let input = body["input"].as_array().expect("input");
+
+        // The item form is a top-level `reasoning` item; the part form sits
+        // inside its message's `content`, ahead of the text it preceded.
+        assert_eq!(input[1]["type"], json!("reasoning"), "{input:?}");
+        assert_eq!(input[2]["content"][0]["type"], json!("reasoning"), "{input:?}");
+        assert_eq!(input[2]["content"][1]["type"], json!("output_text"), "{input:?}");
+    }
+
+    #[test]
+    fn gemini_round_trip_preserves_thought_signature_on_a_call() {
+        let inbound: GeminiChat = serde_json::from_str(
+            r#"{"contents":[{"role":"model","parts":[
+                {"functionCall":{"name":"add","args":{"a":1}},"thoughtSignature":"sig-1"}]}],
+                "generationConfig":{}}"#,
+        )
+        .expect("fixture is valid Gemini");
+        let mut inbound = inbound;
+        inbound.model = "gemini-3-pro".to_owned();
+        let canonical = gemini_to_canonical(inbound).expect("canonicalises");
+
+        let body = parsed(render_for_wire(&canonical, OutboundWire::Gemini));
+        let part = &body["contents"][0]["parts"][0];
+
+        assert_eq!(part["functionCall"]["name"], json!("add"), "{part}");
+        assert_eq!(part["thoughtSignature"], json!("sig-1"), "{part}");
     }
 }

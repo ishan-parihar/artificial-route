@@ -28,7 +28,7 @@ for the decision record and the deliberate divergences.
 ## Live inventory (OmniRoute, this machine — counts only)
 
 - 3 combos, all `compressionMode: lite`; 1 compression combo ("Standard
-  Savings"), 0 assignments. Candidate pools: free-stack 7 providers for
+  Savings"), 0 assignments. Candidate pools: primary-free 7 providers for
   2 targets (pool ≠ targets — the pool is the fallback bench).
 - OAuth sessions active with stored refresh: cline ×2, codex ×2, grok-cli ×1.
   **Mechanism (was an anomaly — red-team R1, now resolved):** kilocode ×2 OAuth
@@ -154,7 +154,7 @@ Mirror coverage: the config's own mirror template carries three `lite` combos an
 `ar-config/src/lib.rs:1682` asserts it.
 
 ### F-HIGH-2: No candidate-pool bench — **FIXED**
-free-stack lists 2 targets but 7 candidate providers. `ar` had no pool
+primary-free lists 2 targets but 7 candidate providers. `ar` had no pool
 concept — targets were the whole universe.
 **Fix, as built:** optional `pool:` per combo, appended after the target chain
 and excluded from `pick`, so pool feeds failover without touching strategy

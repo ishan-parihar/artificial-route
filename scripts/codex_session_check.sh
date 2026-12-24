@@ -22,8 +22,14 @@
 # with no key in the environment at all.
 set -uo pipefail
 
-REPO=/home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-route
-BIN="$REPO/target/release/aroute"
+# Environment:
+#   AR_REPO_ROOT   repo checkout            (default: parent of this script)
+#   AROUTE_BIN     built aroute binary      (default: $AR_REPO_ROOT/target/release/aroute)
+#   AR_E2E_MODEL   combo id the turn should land on
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${AR_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+BIN="${AROUTE_BIN:-$REPO/target/release/aroute}"
+MODEL="${AR_E2E_MODEL:?set AR_E2E_MODEL to the combo id the turn should land on}"
 
 fail=0
 ok()  { echo "PASS: $1"; }
@@ -74,7 +80,7 @@ else
   bad "the auth command printed no token with no key in the environment"
 fi
 
-out=$(env -u AROUTE_API_KEY timeout 600 codex exec -m large-stack \
+out=$(env -u AROUTE_API_KEY timeout 600 codex exec -m "$MODEL" \
   'Reply with exactly: aroute-ok' < /dev/null 2>&1)
 rc=$?
 

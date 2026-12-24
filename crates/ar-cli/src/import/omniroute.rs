@@ -2021,6 +2021,8 @@ fn combos(defs: &BTreeMap<Strng, ProviderDef>) -> Vec<Combo> {
                 // combo file, so it has no per-combo window to carry — the
                 // reduction over the single target resolves one at serve time.
                 max_ttft_ms: None,
+                free_only: false,
+                privacy_tier: None,
                 context_length: None,
             });
         }

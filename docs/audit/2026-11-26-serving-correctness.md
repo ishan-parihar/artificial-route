@@ -13,7 +13,7 @@ reference below: `origin/main` at `06eb8d2` (workspace `0.1.35`), which is the
 revision the installed `aroute 0.1.35` binary was built from. The local
 checkout is older (`ec5f089`, `0.1.26`); do not cite its line numbers when
 patching. The 0.1.35 files were fetched read-only from `origin/main` into
-`/var/tmp/redacted-agentic/opencode/ar-audit/aroute-main/`.
+`/var/tmp/user-agentic/opencode/ar-audit/aroute-main/`.
 
 Operator rules are binding: router-ops §0 (no model enters, leaves, or is
 reordered in a lane without explicit approval), §0b (every report carries all
@@ -29,7 +29,7 @@ only on `or-*`/`kilocode`/`cline`, and `kimi-k3.1-pro` only from
 |---|---|---|---|---|
 | **AR-1** | **P0** | non-stream completion | A 2xx with `content: null` and non-empty `reasoning_content` is accepted as an answer. `step-5` returned exactly this shape and the harness got HTTP 200 with no answer. | Small, local |
 | **AR-2** | **P1** | error contract | A 402 "insufficient credits" is locked as `QuotaExhausted` but every `Retry` outcome is returned to the client as **429**. Clients retry for hours against an account that cannot recover without payment. | Small, local |
-| **AR-3** | **P1** | attempt loop | `MAX_ATTEMPTS = 3` while `large-stack` and `fast-quality` each declare 5 targets. If the first three dispatch and fail, targets 4 and 5 are never tried. | Small, schema + loop |
+| **AR-3** | **P1** | attempt loop | `MAX_ATTEMPTS = 3` while `deep-stack` and `fast-quality` each declare 5 targets. If the first three dispatch and fail, targets 4 and 5 are never tried. | Small, schema + loop |
 | **AR-4** | P2 | observability | `x-ar-decision` prints `model=-` on every failed request; the model is already in the diagnostic header, but the decision header does not use it. | Small, local |
 | **AR-5** | **P1** | config truth | `max_ttft_ms` and `lane` on a combo are silently dropped by the hand-written `Combo` deserializer. `fast-quality` declares 5 000 ms and served step-5 at 63.9 s. | Small, schema |
 | **AR-6** | **P1** | config truth | `models:` on a provider is silently dropped: `ProviderCfg` has only `id`, `key`, `keys`. The allowlists the operator wrote do not constrain advertising or dispatch. | Small, schema + routing |
@@ -152,10 +152,10 @@ intent. Announce it in the release notes.
 
 ### AR-3 — `MAX_ATTEMPTS = 3` truncates five-target lanes (P1)
 
-**Evidence.** `large-stack` and `fast-quality` each have five targets. In the
+**Evidence.** `deep-stack` and `fast-quality` each have five targets. In the
 loop, a target that dispatches and fails increments `tried`; after three, the
 loop breaks (`:927`). The 4th and 5th targets are unreachable in a single
-request, even when healthy. With `large-stack`'s first two targets in quota
+request, even when healthy. With `deep-stack`'s first two targets in quota
 cool-down and the third dead, the serving head is really target 4; if the
 first three dispatch and fail, target 4 is never tried.
 
@@ -176,7 +176,7 @@ smaller move.
 - Unit: default 3 still spends exactly 3.
 - Integration: a mock upstream scripted `fail, fail, fail, ok`; assert
   `attempts=4` with the new field and `attempts=3` without it.
-- Live: `large-stack` with the field set to 5; check the trace `attempts`.
+- Live: `deep-stack` with the field set to 5; check the trace `attempts`.
 
 **Acceptance:** a five-target lane can reach target 5 when the operator asks;
 the default remains 3.
@@ -218,12 +218,12 @@ the diagnostic JSON.
 ### AR-5 — `max_ttft_ms` and `lane` are silently dropped (P1)
 
 **Evidence.** The live `combos:` block declares
-`max_ttft_ms: 10000 / 3000 / 5000` and `lane: large-stack` etc. A
+`max_ttft_ms: 10000 / 3000 / 5000` and `lane: deep-stack` etc. A
 `grep` of the 0.1.35 source finds **no** `max_ttft`; the hand-written
 `Combo` `Wire` struct (`crates/ar-config/src/lib.rs:606-622`) has no `lane`
 and no `max_ttft_ms`, and no `deny_unknown_fields`. Both keys are accepted and
 discarded. `fast-quality` declares 5 000 ms and served step-5 at **63.9 s**
-TTFT; `small-stack` declares 3 000 ms and served at 6.2–76.7 s.
+TTFT; `quick-stack` declares 3 000 ms and served at 6.2–76.7 s.
 
 **Fix (recommended, small).** Remove both fields from the router config and
 keep them only in `scripts/stack-lanes.json`, where `max_ttft_ms` is already a
@@ -443,7 +443,7 @@ These are real, but they are config, credential, or skill-tooling issues, not
 | Dead kilocode JWTs | All 11 present `AR_KEY_KILOCODE*` return 401 `INVALID_TOKEN`; the keys are 265-char JWTs; `AR_MASTER_KEY` is absent, so the credential store is unreadable; `oauth/kilocode` is red. | Add `AR_MASTER_KEY`/`AR_HTTP_MASTER_KEY` and run `aroute auth login --provider kilocode`, or replace the JWT slots. Re-probe before trusting any lane that names kilocode. |
 | `beam-free` mislabeled | Combo `beam-free` targets `kilocode/nvidia/nemotron-3.5-super-vl:free`, not `reflection/beam-free`. A caller asking for beam gets nemotron (AA 14). The real `reflection/beam-free` is free on bazaarlink. | Retarget to `bazaarlink/reflection/beam-free:free` or rename to `nemotron-free` and add a separate beam combo. **§0 approval** because it changes a published id. |
 | Single-target quota combos | `gpt-6-luna` and `deepseek-v4.1-flash` are one-target combos; a daily quota cool-down makes the published id unservable (`429`, `attempts=0`, retry-after ~24 787 s). | Add a second target/pool, or stop publishing them as standalone ids. **§0 approval.** |
-| `stack-lanes.json` stale + validator deadlock | `large-stack` head is `or-agentic/moonshotai/kimi-k3.1-pro` (provider removed); `validate` exits 1 because the validator treats "eligible for all three lanes" as mandatory ernie presence in every lane, and `kilocode/baidu/ernie-5.5-flash-preview:free` has no registry entry. `apply` always refuses. `status` prints "last bench: never" because `bench_age` is assigned only inside `if not quality:`. | Rebuild the table from the live combos; fix the validator to parse `eligible` as permission, not obligation; compute `bench_age` unconditionally. **Router-ops skill, not `aroute`.** Do not run `apply` until valid and approved. |
+| `stack-lanes.json` stale + validator deadlock | `deep-stack` head is `or-agentic/moonshotai/kimi-k3.1-pro` (provider removed); `validate` exits 1 because the validator treats "eligible for all three lanes" as mandatory ernie presence in every lane, and `kilocode/baidu/ernie-5.5-flash-preview:free` has no registry entry. `apply` always refuses. `status` prints "last bench: never" because `bench_age` is assigned only inside `if not quality:`. | Rebuild the table from the live combos; fix the validator to parse `eligible` as permission, not obligation; compute `bench_age` unconditionally. **Router-ops skill, not `aroute`.** Do not run `apply` until valid and approved. |
 | Bench method | `lanes.latest.json` uses a 25-number prompt; step-5 477 ms vs production 48.7 s median (n=2 996 traces). | Add a harness-sized prompt (100 KB or the captured omp body) and rank on that; keep the tiny prompt as a "warm" metric. **Skill/tooling.** |
 | Harness-sync green ordering | `harness-models-sync --check` prints "no drift: every harness list matches the gateway" **before** "prime-agent: 4 not on the gateway"; rc is 1. | Move the green print after all checks. **Skill/tooling.** |
 | `AR_MASTER_KEY` absent | `aroute doctor --status fail` reports 12/619: store unreadable, 6 oauth providers, 5 combos targets not in registry. | Provision the master key, add `oauth:` blocks or remove OAuth-only providers, import missing registry targets. **Ops/credential.** |
@@ -462,13 +462,13 @@ These are real, but they are config, credential, or skill-tooling issues, not
 4. **No config deployment in this plan.** The remote `provider_settings`
    deployment is a config write and needs its own approval.
 5. **A named target is a specific target.** "Approve AR-1" is not "add
-   `bazaarlink/reflection/beam-free:free` to `small-stack`". The latter needs
+   `bazaarlink/reflection/beam-free:free` to `quick-stack`". The latter needs
    the target named in the approval.
 
 **Approvable units:**
 
 - `Approve AR-1 + AR-2 for 0.1.36` (code + tests + release notes).
-- `Approve AR-3 with max_attempts: 5 on large-stack and fast-quality` (code +
+- `Approve AR-3 with max_attempts: 5 on deep-stack and fast-quality` (code +
   config; the config part is a lane-adjacent write).
 - `Approve AR-5a` (remove advisory fields; no routing change).
 - `Approve AR-6 allowlist semantics` (explicit: restrict, not additive).
@@ -502,7 +502,7 @@ is not production-grade under load.
 **Consequence for lanes:** do not add `ernie`/`ling`/`inkling`/`kimi-k3.1-pro`
 to a lane on the strength of a provider listing. The only currently working
 free endpoint in this set is `bazaarlink/reflection/beam-free:free`, and it
-allows one in-flight request per account, so it belongs in `small-stack` only
+allows one in-flight request per account, so it belongs in `quick-stack` only
 if the lane's failover serializes it. `beam-free` is already mislabeled in the
 live config (§4); fix the label before adding the real target.
 
@@ -510,18 +510,18 @@ live config (§4); fix the label before adding the real target.
 
 ## 7. Evidence index
 
-- Live config: `~/.config/ar/config.yaml` (local), `/home/user/.config/ar/config.yaml`
+- Live config: `~/.config/ar/config.yaml` (local), `$HOME/.config/ar/config.yaml`
   (remote; captured read-only). Remote/local shas and the `provider_settings`
   diff are in §4.
 - Traces: `~/.local/state/ar/obs/ar-trace-*.jsonl` — 24 722 rows, ~87 %
   failover overall; step-5 n=2 996, 89 % failover.
-- Lane probes: `/var/tmp/redacted-agentic/opencode/ar-audit/lane_probe.json`;
+- Lane probes: `/var/tmp/user-agentic/opencode/ar-audit/lane_probe.json`;
   streamed TTFT/TPS in the 2026-11-26 audit notes.
-- Free probes: `/var/tmp/redacted-agentic/opencode/ar-audit/free-probe.json`,
+- Free probes: `/var/tmp/user-agentic/opencode/ar-audit/free-probe.json`,
   `free-probe2.json`, `probe_free.py`, `probe_free2.py`,
   `openrouter-models.json`, `nvidia-kimi-stream.log`.
 - Source: `origin/main` `06eb8d2` (0.1.35), files under
-  `/var/tmp/redacted-agentic/opencode/ar-audit/aroute-main/`.
+  `/var/tmp/user-agentic/opencode/ar-audit/aroute-main/`.
 - No secret, key, or token was printed in this document or the probe output.
 
 ---
@@ -548,9 +548,9 @@ words, so every harness was producing empty answers. This is AR-1, observed
 live on `127.0.0.1:20128` before any change:
 
 ```
-large-stack  200 850ms served=stepfun-ai/step-5-preview c=0 r=140
+deep-stack  200 850ms served=stepfun-ai/step-5-preview c=0 r=140
 fast-quality 200 ...  served=stepfun-ai/step-5-preview c=0 r=140
-small-stack  200 ...  served=stepfun-ai/step-5-preview c=0 r=140
+quick-stack  200 ...  served=stepfun-ai/step-5-preview c=0 r=140
 ```
 
 ## What landed
@@ -560,7 +560,7 @@ small-stack  200 ...  served=stepfun-ai/step-5-preview c=0 r=140
 | **AR-1** | `ar-route/src/attempt.rs` `is_empty_completion` | 3 new tests (the live body, the `\u007fcontent: ""\u007f` + reasoning shape, a real content 200 still relays). Live: all three lanes now return `c=2`. |
 | **AR-2** | `ar-route/src/attempt.rs` + `ar-server/src/routes.rs` | `AttemptOutcome::Retry` carries `quota`; `charge_failure` reports it through a new `AttemptVerdict` struct; the server answers 402 + `reason=chain_quota_exhausted` when the whole chain is out of quota. 6 tests. |
 | **AR-3** | `ar-config` `Combo::max_attempts`, `ar-route` `attempt_loop_capped*`, `ar-server` `RoutePlan` | 4 tests (a 5-cap reaches target 4; 0 keeps the default 3; a 9-cap against a 2-chain is clamped; a pool entry is held to the same allowlist test). |
-| **AR-4** | `ar-server/src/routes.rs` `decorate` | `last_model=` from the diagnostic. Live: `small-stack` now shows `last_model=nvidia/nemotron-3.5-super-vl:free;attempts=2`, naming the dead kilocode target it skipped. |
+| **AR-4** | `ar-server/src/routes.rs` `decorate` | `last_model=` from the diagnostic. Live: `quick-stack` now shows `last_model=nvidia/nemotron-3.5-super-vl:free;attempts=2`, naming the dead kilocode target it skipped. |
 | **AR-5a** | `~/.config/ar/config.yaml` | `max_ttft_ms`/`lane` removed from the three lane combos. `stack-lanes.json` still carries them for ranking. 16 combos still load. |
 | **AR-6** | `ar-config` `ProviderCfg::models`, `ar-server` `resolve_target` | Allowlist enforced at load for `targets:` **and** `pool:`; a new `Config::provider()` lookup; `ComboError::ModelNotAdmitted` names the model. 4 tests. Live allowlists unchanged, so routing is unchanged. |
 | **AR-7** | `ar-cli/src/harness.rs` | `aroute harness check --strict` reports 15 unpublished codex ids; the default stays missing-only and green. 1 test. |
@@ -570,7 +570,7 @@ small-stack  200 ...  served=stepfun-ai/step-5-preview c=0 r=140
 | Host | Build | Notes |
 |---|---|---|
 | local | `cargo build --release` | installed to `~/.local/bin/aroute`; backup `aroute.bak-20261127-prefix` |
-| edge-node (public) | `cargo build --release` in a `debian:bookworm` container | local build needs GLIBC 2.39; the VPS has 2.36. The container build needs 2.34. Backup `aroute.bak-20261127-prefix-fix` |
+| edge (public) | `cargo build --release` in a `debian:bookworm` container | local build needs GLIBC 2.39; the VPS has 2.36. The container build needs 2.34. Backup `aroute.bak-20261127-prefix-fix` |
 
 Also on the VPS: the `provider_settings:` block was missing entirely (local
 sha `c1d26989…` vs remote `fa9f50e1…`), which was the root cause of the omp
@@ -581,8 +581,8 @@ over with a backup, and omp now answers "OK".
 
 | Surface | Result |
 |---|---|
-| local `large-stack` / `fast-quality` / `small-stack` / `step-5-preview` | 200, content present |
-| public `large-stack` / `fast-quality` / `small-stack` / `step-5-preview` | 200, content present |
+| local `deep-stack` / `fast-quality` / `quick-stack` / `step-5-preview` | 200, content present |
+| public `deep-stack` / `fast-quality` / `quick-stack` / `step-5-preview` | 200, content present |
 | opencode, jcode, pi, codex, omp | exit 0 / "OK" |
 | `aroute harness check` | "no drift: every harness list matches the router's combos" |
 | `cargo test --workspace` | 45 suites green |
@@ -635,12 +635,12 @@ measuring. Both were wrong in the direction that mattered:
 ## What the harness bench changed
 
 `stack-lanes rank --from bench-harness.json --dry-run` proposes moving
-`nvidia/stepfun-ai/step-5-preview` to slot 1 of `large-stack`. That is a
+`nvidia/stepfun-ai/step-5-preview` to slot 1 of `deep-stack`. That is a
 lane reorder and needs a named-target approval under §0, so the dry run
 is as far as this went.
 
 The bench also surfaced, for free, that `or-agentic/moonshotai/kimi-k3.1-pro`
-(the lane table's `large-stack` head) returns **402 on every sample** —
+(the lane table's `deep-stack` head) returns **402 on every sample** —
 the provider was removed from the live config. The table's head is a
 target that cannot dispatch.
 
@@ -666,7 +666,7 @@ target that cannot dispatch.
 **1. `fast-quality` membership, per the extended rule 0c.**
 `kilocode/nvidia/nemotron-3.5-super-vl` (AA 14) and `groq/qwen/qwen3.8-27b`
 (AA 28) removed. Neither is a quality-reasoning model. The declared preference
-for nemotron was **already** `small-stack only; never large or fast` — the live
+for nemotron was **already** `quick-stack only; never large or fast` — the live
 config was violating its own rule. `groq/qwen/qwen3.8-27b` gained the same rule.
 Rule 0c extended: *an objective is a membership rule, not only an order rule.*
 
@@ -674,15 +674,15 @@ Rule 0c extended: *an objective is a membership rule, not only an order rule.*
 Measured at 100k-token prefill: 4 262 ms median over 3 samples, answering
 correctly. `aroute`'s cline path unwraps `{"data":{…}}` before the router sees
 it (`exec.rs:889`), so the model serves through the router, not just direct.
-- `small-stack` position 3 — behind groq, ahead of step-5.
-- `large-stack` position 6 (last) — and `max_attempts` raised 5 → 6, because a
+- `quick-stack` position 3 — behind groq, ahead of step-5.
+- `deep-stack` position 6 (last) — and `max_attempts` raised 5 → 6, because a
   sixth target at a five-attempt cap is unreachable. This is the AR-3 defect
   caught in the wild: without the raise the added entry would be dead config.
 
 **3. `fast-quality` rebuilt, 3 → 5 targets.**
 `tokenharbor/deepseek-v4.1-flash:free` (AA 32, free, 4 958 ms) at position 1,
 ahead of the paid `experiential-labs/deepseek-v4.1-flash` route to the **same
-model**. That model is large-stack's head and fast-quality's AA-32 member, and
+model**. That model is deep-stack's head and fast-quality's AA-32 member, and
 its only route was a paid EL model on a daily quota — when the quota cooled,
 both lanes lost their head. The free route is billed only when it fails.
 `max_attempts: 5` restored for the five-target chain.
@@ -692,7 +692,7 @@ Final `fast-quality`:
 `nvidia/step-5-preview` (29) → `EL/deepseek-v4.1-flash` (32, paid) →
 `cline/ernie-5.5-flash-preview:free` (29, free).
 
-**`max_attempts` summary:** `large-stack` 6, `fast-quality` 5, `small-stack`
+**`max_attempts` summary:** `deep-stack` 6, `fast-quality` 5, `quick-stack`
 default 3. Every chain is now at least as long as its cap.
 
 ## Two things the refactor exposed
@@ -704,7 +704,7 @@ list was extended. This is the first time that gate caught a genuine error
 instead of a hypothetical one.
 
 **`groq/qwen3.8-27b` returns 413 at harness size.** It is position 2 of
-`small-stack` (speed-first), and a 100k-token prefill is refused with
+`quick-stack` (speed-first), and a 100k-token prefill is refused with
 `Request too large for model`. A speed lane whose number-two target cannot
 accept the workload is a membership problem, not an ordering one. Left at
 position 2 pending the operator's ruling, and flagged rather than silently
@@ -714,15 +714,15 @@ reordered.
 
 `AR_MASTER_KEY` (blocks the credential store and kilocode's OAuth login), the
 dashboard's 3-vs-16 combo divergence (`combos-guard` red by design), the lane
-table's `large-stack` head still naming `or-agentic/…kimi-k3.1-pro` (402 on
+table's `deep-stack` head still naming `or-agentic/…kimi-k3.1-pro` (402 on
 every sample), and trace retention.
 
 ---
 
 # Context-floor enforcement — 2026-11-27 (operator directive)
 
-Rule: **`large-stack` and `fast-quality` members must support 1M context;
-`small-stack` members must support 256k.** A lane's declared `context_length`
+Rule: **`deep-stack` and `fast-quality` members must support 1M context;
+`quick-stack` members must support 256k.** A lane's declared `context_length`
 is a claim about *every* member, so a member that cannot take it makes the
 whole lane's advertised number false.
 
@@ -731,19 +731,19 @@ carries no per-model windows, so the router's own attempt log is the evidence:
 
 | Target | Evidence | Verdict |
 |---|---|---|
-| `nvidia/minimaxai/minimax-m3.1-flash` | combo declares **262144** | removed from `large-stack` |
-| `groq/qwen/qwen3.8-27b` | **413 below 58k** (router log: `status=413` at a 58k prefill) | removed from `small-stack` |
-| `cline/baidu/ernie-5.5-flash-preview:free` | **500 above ~58k** on the cline gateway | removed from `small-stack` |
+| `nvidia/minimaxai/minimax-m3.1-flash` | combo declares **262144** | removed from `deep-stack` |
+| `groq/qwen/qwen3.8-27b` | **413 below 58k** (router log: `status=413` at a 58k prefill) | removed from `quick-stack` |
+| `cline/baidu/ernie-5.5-flash-preview:free` | **500 above ~58k** on the cline gateway | removed from `quick-stack` |
 | `tokenharbor/deepseek-v4.1-flash:free` | provider `/models`: **1048576** | passes |
 | `nvidia/stepfun-ai/step-5-preview`, EL models, `pgsgrove` | 1048576 | pass |
 
 Result:
-- `large-stack` 6 → 5 members (`max_attempts` back to 5), all 1M.
+- `deep-stack` 6 → 5 members (`max_attempts` back to 5), all 1M.
 - `fast-quality` unchanged — all five members are 1M already.
-- `small-stack` 5 → 3 members: `kilocode/nemotron-3.5-super-vl:free`,
+- `quick-stack` 5 → 3 members: `kilocode/nemotron-3.5-super-vl:free`,
   `nvidia/step-5-preview`, `EL/gpt-6-luna`.
 
-**The consequence, stated plainly:** `small-stack` has now lost its only
+**The consequence, stated plainly:** `quick-stack` has now lost its only
 genuinely fast target. groq served short prompts in ~0.4 s and ernie in ~4 s;
 what remains is step-5 and gpt-6-luna, which are the same models the other
 two lanes hold. The lane still satisfies the context rule and still carries
@@ -754,8 +754,8 @@ floor — the two rules pull in opposite directions for this lane.
 ## Also in this pass
 
 The lane table now mirrors the live config exactly for all three lanes. It had
-been drifting for days: `large-stack`'s head was `or-agentic/…kimi-k3.1-pro`
-(a provider removed from the config, 402 on every sample), and `small-stack`
+been drifting for days: `deep-stack`'s head was `or-agentic/…kimi-k3.1-pro`
+(a provider removed from the config, 402 on every sample), and `quick-stack`
 carried `laguna-xs-2.1`, `mistral-1t` and `pgspgrove` entries the live config
 does not. With the table and the config in agreement, `stack-lanes apply` would
 now be a no-op instead of a revert.

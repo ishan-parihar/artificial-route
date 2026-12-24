@@ -4,7 +4,7 @@ Status: implemented 2026-10-18 (B1, B2, B3, B5, B6, T3, T5). B4, B7, T2 and
 the operator rows are open, with reasons below. Owner of each decision is this
 file; `21-remaining-gaps.md` points here for the rows it closes.
 
-Trigger: `free-stack` returned `502 all providers failed; last was nvidia`
+Trigger: `primary-free` returned `502 all providers failed; last was nvidia`
 after a 110s silence, and streamed answers ended with
 `the upstream stream ended before it was complete` even when the answer was
 complete. Reproduced against a mock upstream (one behaviour per model) and
@@ -15,7 +15,7 @@ this date; the mock harness lives outside the repo.
 
 | ID | Defect | Repair | Decision |
 |---|---|---|---|
-| B1 | A transient failure (5xx, stall, transport, empty 2xx) cooled the **provider**, so a healthy sibling model on the same provider was skipped as "cooling". `free-stack` has two targets on one provider, so one hang left one target. | Transient failures lock `provider:model` (`LockReason::Unavailable`). The provider breaker still ticks and stays the endpoint-wide guard. | D1 |
+| B1 | A transient failure (5xx, stall, transport, empty 2xx) cooled the **provider**, so a healthy sibling model on the same provider was skipped as "cooling". `primary-free` has two targets on one provider, so one hang left one target. | Transient failures lock `provider:model` (`LockReason::Unavailable`). The provider breaker still ticks and stays the endpoint-wide guard. | D1 |
 | B2 | A stream that carried `finish_reason` but no `data: [DONE]` got an in-band `stream_error` after a complete answer. | Completion is `data: [DONE]` **or** a non-null `finish_reason` string (OpenAI dialect). | D2 |
 | B3 | `[DONE]` split across two chunks was missed, so `stream_error` followed `[DONE]`. | Terminator detection runs over a carry window spanning chunk boundaries. | D2 |
 | B4 | Pre-commit silence: headers wait for the first upstream byte, up to 110s per attempt. | **Not changed here.** Early commit changes the status contract (see below). | D8 |
@@ -166,16 +166,16 @@ budget is the option that gives the fallback a budget of its own.
 
 **Measured on 2026-10-18, direct to nvidia, three samples each, streamed:**
 `z-ai/glm-5.3` sent headers in 1.37–2.09s and its first byte in 1.47–4.01s.
-`z-ai/glm-5.3-flash` sent headers in 19.51–28.93s. `free-stack` lists glm-5.3
+`z-ai/glm-5.3-flash` sent headers in 19.51–28.93s. `primary-free` lists glm-5.3
 first and glm-5.3-flash second. One 110s stall on glm leaves flash 10s, which is
-short of its 19–29s, so `free-stack` cannot recover from a first-target stall
+short of its 19–29s, so `primary-free` cannot recover from a first-target stall
 under the 120s deadline. Two live probes on 2026-10-18 both returned 504 after
 120s; the journal shows one glm stall at 110s.
 
 The fix shipped for the ordering (B10). The budget is still open. **Ruling (Q4,
-2026-10-18): keep the per-combo 150s for `free-stack`, and do not raise the global
+2026-10-18): keep the per-combo 150s for `primary-free`, and do not raise the global
 120s.** The cheapest
-fix with the current code is a per-combo entry in `timeouts:` for `free-stack`
+fix with the current code is a per-combo entry in `timeouts:` for `primary-free`
 (110 + 29 = 139s, so 150s covers it). The per-combo entry changes only that
 combo's deadline. A lower start cap would change every provider and could cut
 slow first bytes, so it needs more samples first.
@@ -232,9 +232,9 @@ what a model-not-found on the last target should look like to a client.
 
 - Not run: a 12-hour soak (T1). The live gateway on :20128 runs this tree
   (0.1.16, sha `af7f6c4e`) since 2026-10-18 05:22:03. Its `ar.env` sets
-  `AR_STREAM_TIMEOUT_SECS=free-stack=150` (D10). The weekly updater timer is
+  `AR_STREAM_TIMEOUT_SECS=primary-free=150` (D10). The weekly updater timer is
   disabled, so the installer cannot replace this build. :21199 was not touched.
-- Live verification after deploy: `free-stack` non-stream and stream each
+- Live verification after deploy: `primary-free` non-stream and stream each
   answered from `z-ai/glm-5.3` in about 1.6s. Streamed frames ended at `[DONE]`.
   Trace rows carry latency for both the streamed and non-streamed paths.
 - Repo hygiene: the rustfmt drift in `ar-cli` and in the pre-existing hunks of
@@ -243,7 +243,7 @@ what a model-not-found on the last target should look like to a client.
 
 ## D4 corpus (2026-10-18, live)
 
-Four requests through the running gateway to `free-stack`: two streamed, two
+Four requests through the running gateway to `primary-free`: two streamed, two
 not, `max_tokens` 16, the prompt "Reply with the word OK and nothing else."
 
 | # | stream | status | elapsed | frames | chars | decision |

@@ -52,8 +52,9 @@
 
 use ar_route::CanonicalRequest;
 use ar_translate::{
-    AnthropicMessages, OllamaChat, ResponsesApi, ToolNamespaces, anthropic_to_canonical,
-    ollama_to_canonical, render_openai_body, responses_to_canonical,
+    AnthropicMessages, GeminiChat, OllamaChat, ResponsesApi, ToolNamespaces,
+    anthropic_to_canonical, gemini_to_canonical, ollama_to_canonical, render_openai_body,
+    responses_to_canonical,
 };
 use bytes::Bytes;
 use serde::Deserialize;
@@ -178,6 +179,38 @@ pub fn to_canonical_for_route(route: &str, inbound: &[u8]) -> Result<CanonicalRe
         }),
         other => Err(format!("no inbound dialect is registered for {other}")),
     }
+}
+
+/// Turns a Gemini `generateContent` body into the canonical request.
+///
+/// `model` and `stream` come from the URL's `{model}:{action}` pair, not the
+/// body: the Gemini wire carries the model in the path and has no `stream`
+/// field, so [`crate::gemini_inbound`] lifts both off the route and hands them
+/// here. The body itself is a [`GeminiChat`] whose `model` is assigned from
+/// the path before conversion, exactly as `gemini_to_canonical` documents.
+///
+/// # Errors
+///
+/// A client-facing message naming what the body failed to be — the same
+/// contract [`to_canonical_for_route`] keeps, so the caller maps both to the
+/// same 400.
+pub fn to_canonical_for_gemini(
+    model: &str,
+    stream: bool,
+    inbound: &[u8],
+) -> Result<CanonicalRequest, String> {
+    let mut chat: GeminiChat = serde_json::from_slice(inbound)
+        .map_err(|e| format!("invalid generateContent body: {e}"))?;
+    chat.model = model.to_owned();
+    let mut canonical = gemini_to_canonical(chat).map_err(|e| e.to_string())?;
+    // `gemini_to_canonical` cannot see the action suffix, so it always answers
+    // `stream: false`; the path is the authority on which Gemini method ran.
+    canonical.stream = stream;
+    let namespaces = ToolNamespaces::from_declarations(&canonical.tools);
+    let body = Bytes::from(render_openai_body(&canonical));
+    Ok(CanonicalRequest::new(canonical.model, body)
+        .with_stream(stream)
+        .with_tool_namespaces(namespaces))
 }
 
 /// Refuses a body that lacks the one field its route's dialect requires.

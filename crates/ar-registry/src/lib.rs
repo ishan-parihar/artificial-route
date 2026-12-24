@@ -37,6 +37,7 @@ pub mod free;
 pub mod lifecycle;
 pub mod meta;
 pub mod order;
+pub mod quirks;
 pub mod vector;
 
 use ar_core::Strng;
@@ -716,6 +717,10 @@ pub fn check_embedded() -> Result<(), EmbeddedError> {
     })?;
     meta::parse().map_err(|source| EmbeddedError::Malformed {
         table: "providerMeta.json",
+        source,
+    })?;
+    quirks::parse().map_err(|source| EmbeddedError::Malformed {
+        table: "providerQuirks.json",
         source,
     })?;
     Ok(())

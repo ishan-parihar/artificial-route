@@ -702,7 +702,7 @@ Every step ships as a **GitHub release**, never as a copied binary
 (`Cargo.toml:7`, currently `0.1.20`) and refresh `Cargo.lock` → a
 `chore(release): vN` commit → an annotated tag `vN` → push `origin main` and
 the tag → `.github/workflows/release.yml` builds and publishes → install on the
-VPS via `ssh edge-node`.
+VPS via `ssh edge`.
 
 ### Step 1 — Fix the hyphen-section data loss (B-1) — **DONE 2026-11-30**
 

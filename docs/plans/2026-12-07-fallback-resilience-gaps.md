@@ -1,7 +1,7 @@
 # Fallback resilience gaps: plan
 
 **Status: planned 2026-12-07; no code changed.**
-Measured against the live `large-stack` lane on local + edge-node while
+Measured against the live `deep-stack` lane on local + edge while
 investigating the 2026-12-06 `422 all providers failed` incident (v0.1.39
 deployed). The chain itself worked — all five targets were tried and the
 credential rollback rotated cline's keys — but four structural gaps decided
@@ -34,7 +34,7 @@ how much of the lane's real capacity was reachable.
 
 ### G1 — capacity failures never reach the credential pool (ROUTE-12)
 
-`large-stack`'s nvidia targets failed on **503 queue-full, 502
+`deep-stack`'s nvidia targets failed on **503 queue-full, 502
 empty-completion, and a transient 422** — none of which is in
 `is_credential_refusal`, so the 7-key nvidia pool was never rolled. This is
 the lane's biggest measured waste: positions 1 and 5 carry 14 key-slots of
@@ -134,7 +134,7 @@ procedure as any lane edit. Needs the operator to supply accounts.
 - nvidia occupies positions 1 **and** 5 — one provider bad window brackets
   the chain (observed 2026-12-06: kimi 503s while inkling flapped 422).
 - Every target is free-tier quota-bound; there is no paid floor.
-- Candidate reinforcement already proven in `small-stack`:
+- Candidate reinforcement already proven in `quick-stack`:
   `experiential-labs/gpt-6-luna` and `experiential-labs/deepseek-v4.1-flash`
   (healthy 200s in 1–5 s, different provider family). The operator declined
   this on 2026-12-06; it stays available.
@@ -149,8 +149,8 @@ procedure as any lane edit. Needs the operator to supply accounts.
 2. **ROUTE-13** (code): `max_ttft_ms` field end-to-end + `objective` strip +
    doctor unknown-key warning; config edits on both hosts + canonical
    snapshot.
-3. One release (v0.1.40) carrying both, deployed to local + edge-node with
-   the usual checksum-verified path; live probes on `large-stack`.
+3. One release (v0.1.40) carrying both, deployed to local + edge with
+   the usual checksum-verified path; live probes on `deep-stack`.
 4. **ROUTE-14 / ROUTE-15** (ops, operator): tokenharbor accounts or demotion;
    lane decorrelation ruling. Independent of the release — config-only.
 
@@ -162,6 +162,6 @@ procedure as any lane edit. Needs the operator to supply accounts.
   and a sub-10s value fails a stalled stream over.
 - Gates: `cargo test --release --locked`, `cargo clippy --all-targets
   --all-features --locked -- -D warnings`.
-- Live: `large-stack` probe during an nvidia bad window should show
+- Live: `deep-stack` probe during an nvidia bad window should show
   `attempt=2` on a credential retry rather than an immediate model hop;
   `x-ar-decision` attempts count unchanged for healthy lanes.

@@ -104,7 +104,7 @@ when they do the disagreement is silent.
 | `harness-model-select` | Python | Claude Code and Codex fixed model slots | live aroute streaming routes |
 | `combos-guard` | Bash | the `combos:` block in `config.yaml` | a canonical snapshot beside the config |
 | `router-ops-doctor` | Bash | "can I work on the router here" | five config files |
-| `gate-token.sh` | Bash | the gate JWT in five harness configs | `~/.config/ar/edge-node-gate-token.jwt` |
+| `gate-token.sh` | Bash | the gate JWT in five harness configs | `~/.config/ar/edge-gate-token.jwt` |
 | `endpoint-bench` | Python | latency/TTFT measurement | the live endpoint |
 
 Verified 2026-11-08: `router-ops-doctor` 13/13, `harness-models-sync --check`
@@ -119,7 +119,7 @@ restart. Nothing does the equivalent for opencode, jcode, pi, omp, claude or
 omo. The other five are configured by a vendored Python script.
 
 **G2 — `/v1/models` publishes no `max_output_tokens`.**
-Measured live 2026-11-08 against `https://aroute.redacted-user.com/v1/models`:
+Measured live 2026-11-08 against `https://aroute.example.test/v1/models`:
 18 cards, and **every one has `max_output_tokens: None`**. The field exists in
 the code (`crates/ar-server/src/routes.rs:4323`, `ModelCard::max_output_tokens`)
 and is written when it is known, but no card knows it. The harnesses therefore
@@ -160,7 +160,7 @@ drift is invisible.
 `aroute sync` rewrites the `combos:` and `custom_providers:` sections of
 `config.yaml` from the dashboard's own SQLite, which holds only the 3 combos
 the web UI knows about. The routing config holds 18. Running it therefore
-destroys 15, including `large-stack`, which every harness is pinned to.
+destroys 15, including `deep-stack`, which every harness is pinned to.
 Nothing in the repo warns you; the proxy just serves 3 lanes afterwards. This
 happened during the 2026-10-23 minimax migration and cost several restore
 cycles. `combos-guard` is the only thing standing between an operator and a
@@ -222,13 +222,13 @@ already uses internally, so neither needs new configuration.
 
 ```json
 {
-  "id": "large-stack",
+  "id": "deep-stack",
   "object": "model",
   "context_length": 1048576,
   "max_output_tokens": 128000,
   "lane": "chat",
   "input_image": true,
-  "owned_by": "large-stack",
+  "owned_by": "deep-stack",
   "ar_upstream_model": "nvidia/minimaxai/minimax-m3.1-flash"
 }
 ```
@@ -274,8 +274,8 @@ own:
 
 | Key | What happens without it |
 |---|---|
-| `model_catalog_json` | Codex does not recognise the lane: `Model metadata for 'large-stack' not found` |
-| `model_provider = "aroute"` | the request goes to OpenAI's own backend, which answers every router model name with `The 'large-stack' model is not supported when using Codex with a ChatGPT account` |
+| `model_catalog_json` | Codex does not recognise the lane: `Model metadata for 'deep-stack' not found` |
+| `model_provider = "aroute"` | the request goes to OpenAI's own backend, which answers every router model name with `The 'deep-stack' model is not supported when using Codex with a ChatGPT account` |
 | `web_search = "disabled"` | the router refuses the whole request: `unsupported tool type "web_search": this build does not run it` |
 
 The second and third are the dangerous ones, because each error names
@@ -359,7 +359,7 @@ the time of writing and must stay green:
    windows aroute publishes and zero decision lanes.
 4. `aroute sync` against the dashboard DB is **refused**, naming the lanes it
    would have lost.
-5. A real MCP tool dispatch through Codex against `large-stack` — the
+5. A real MCP tool dispatch through Codex against `deep-stack` — the
    acceptance this repo already uses, and the one that catches a catalog or
    provider regression that a config diff cannot.
 6. `cargo test --release --workspace` and

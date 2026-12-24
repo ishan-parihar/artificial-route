@@ -1,0 +1,108 @@
+{
+  "cloudflare-ai": {
+    "baseUrl": "api.cloudflare.com",
+    "quotaReset": "utc_midnight",
+    "errorOverrides": [
+      { "status": 0, "bodyMatch": "5035", "class": "entitlement", "scope": "model", "reason": "model_not_entitled" },
+      { "status": 0, "bodyMatch": "3040", "class": "throttle", "scope": "model", "reason": "capacity_short" },
+      { "status": 403, "bodyMatch": "paid", "class": "entitlement", "scope": "model", "reason": "paid_plan_required" }
+    ]
+  },
+  "cohere": {
+    "baseUrl": "api.cohere.com",
+    "tosTier": "eval_only"
+  },
+  "deepseek": {
+    "baseUrl": "api.deepseek.com",
+    "reasoningMessagePolicy": "preserve_reasoning_content"
+  },
+  "gemini": {
+    "baseUrl": "generativelanguage.googleapis.com",
+    "quotaReset": "pacific_midnight",
+    "dataPolicy": "logs_or_trains",
+    "tosTier": "prod"
+  },
+  "groq": {
+    "baseUrl": "api.groq.com",
+    "reasoningMessagePolicy": "strip_all",
+    "quotaReset": "rpm_daily",
+    "rpmBudget": 10,
+    "rpdBudget": 100,
+    "tpmBudget": 8000,
+    "tpdBudget": 200000,
+    "dataPolicy": "logs_or_trains",
+    "tosTier": "prod",
+    "toolUseSalvage": true
+  },
+  "minimax": {
+    "baseUrl": "api.minimax.io",
+    "reasoningMessagePolicy": "preserve_reasoning_content"
+  },
+  "minimax-cn": {
+    "baseUrl": "api.minimaxi.com",
+    "reasoningMessagePolicy": "preserve_reasoning_content"
+  },
+  "mistral": {
+    "baseUrl": "api.mistral.ai",
+    "reasoningMessagePolicy": "strip_all",
+    "tosTier": "dead"
+  },
+  "moonshot": {
+    "baseUrl": "api.moonshot.ai",
+    "reasoningMessagePolicy": "preserve_reasoning_content"
+  },
+  "nvidia": {
+    "baseUrl": "integrate.api.nvidia.com",
+    "reasoningMessagePolicy": "preserve_reasoning_content",
+    "paramAllowlist": ["model", "messages", "stream", "temperature", "max_tokens", "top_p", "stop", "tools", "tool_choice", "reasoning_effort", "chat_template_kwargs"],
+    "thinkingMode": "chat_template_kwargs",
+    "quotaReset": "rolling_24h",
+    "rpmBudget": 40,
+    "dataPolicy": "logs_or_trains",
+    "tosTier": "eval_only",
+    "errorOverrides": [
+      { "status": 451, "class": "terminal", "scope": "provider", "reason": "geo_block" }
+    ]
+  },
+  "ollama-cloud": {
+    "baseUrl": "ollama.com",
+    "tosTier": "dead"
+  },
+  "openrouter": {
+    "baseUrl": "openrouter.ai",
+    "reasoningMessagePolicy": "preserve_reasoning_details",
+    "rpmBudget": 20,
+    "rpdBudget": 50,
+    "tosTier": "prod",
+    "errorOverrides": [
+      { "status": 402, "class": "account", "scope": "credential", "reason": "negative_balance" }
+    ]
+  },
+  "opencode-zen": {
+    "baseUrl": "opencode.ai",
+    "tosTier": "prohibited"
+  },
+  "requesty": {
+    "baseUrl": "router.requesty.ai",
+    "rpmBudget": 20,
+    "rpdBudget": 200,
+    "tosTier": "prod"
+  },
+  "sambanova": {
+    "baseUrl": "api.sambanova.ai",
+    "rpmBudget": 20,
+    "rpdBudget": 20,
+    "tpdBudget": 200000,
+    "tosTier": "eval_only"
+  },
+  "siliconflow": {
+    "baseUrl": "api.siliconflow.com",
+    "tosTier": "dead"
+  },
+  "zai": {
+    "baseUrl": "api.z.ai",
+    "reasoningMessagePolicy": "preserve_reasoning_content",
+    "thinkingMode": "adaptive",
+    "clearThinking": true
+  }
+}

@@ -9,8 +9,8 @@ covers: "config/**,config.yaml"
 *configuration* the VPS runs. The design and the engine behind it are
 [`docs/32-per-model-token-budgets.md`](32-per-model-token-budgets.md).
 
-Measured 2026-10-20 from `~/.config/ar/usage.sqlite` on `edge-node`, the
-`edge-node-harness` key, all time:
+Measured 2026-10-20 from `~/.config/ar/usage.sqlite` on `edge`, the
+`edge-harness` key, all time:
 
 | target | requests | tokens | last 24h |
 |---|---:|---:|---:|
@@ -31,7 +31,7 @@ on one model while the other three sit nearly idle.
 ```yaml
 limits:
   keys:
-    edge-node-harness:
+    edge-harness:
       tokens: 6000000000
       model_tokens:
         "kilocode/minimax/minimax-m3.1-flash:free": 5000000000
@@ -76,7 +76,7 @@ flow.
 
 ## What this does to the current incident
 
-**Today**: `edge-node-harness` has spent 5 002 339 805 tokens against a
+**Today**: `edge-harness` has spent 5 002 339 805 tokens against a
 5 000 000 000 ceiling, so **every** request through the key is refused `402`
 `token_cap`. All three harnesses (omp, opencode, jcode) are dead on this
 key.

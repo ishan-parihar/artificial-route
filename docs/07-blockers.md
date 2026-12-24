@@ -5,7 +5,7 @@
 > steps. The ledger's §E carries the probe-shaped ones (E3 = B2 below, E4 = the known
 > `glm-5.3` trait).
 
-Written 2026-10-05 against the ported `free-stack` / `small-stack` on `origin/main`
+Written 2026-10-05 against the ported `primary-free` / `quick-stack` on `origin/main`
 (`daddb0b`). Every number below was measured on this machine, not inherited from
 a doc.
 
@@ -14,14 +14,14 @@ a doc.
 | measurement | result |
 |---|---|
 | combo targets answering | 16 of 17 |
-| free-stack under load | 144 req / 3 min, 12 distinct models, RSS +2.2 MB |
-| small-stack correct answers | 18 / 24 (75%) |
+| primary-free under load | 144 req / 3 min, 12 distinct models, RSS +2.2 MB |
+| quick-stack correct answers | 18 / 24 (75%) |
 | load failures: guardrail answer | 4 / 24 |
 | load failures: empty content | 2 / 24 |
 | load failures: degenerate output | 1 / 24 |
-| `opencode run --model hermes-router/small-stack` | answers end to end |
+| `opencode run --model hermes-router/quick-stack` | answers end to end |
 
-## B1 — a guardrail model answers ~17% of small-stack requests
+## B1 — a guardrail model answers ~17% of quick-stack requests
 
 `nvidia/nemotron-3.5-content-safety:free` replies `"User Safety: safe"` to
 everything. It is a real entry in the KiloCode catalog, described there as
@@ -38,9 +38,9 @@ id is rejected rather than silently substituted.
 
 | condition | result |
 |---|---|
-| small-stack, concurrency 1, 12 requests | **12/12 correct**, zero guardrail |
-| small-stack, concurrency 4, 12 requests | 10/12 correct, **2 guardrail** |
-| small-stack, concurrency 4, 56 requests | 4 guardrail + 3 empty, **all `provider=kilocode`, `attempts=1`** |
+| quick-stack, concurrency 1, 12 requests | **12/12 correct**, zero guardrail |
+| quick-stack, concurrency 4, 12 requests | 10/12 correct, **2 guardrail** |
+| quick-stack, concurrency 4, 56 requests | 4 guardrail + 3 empty, **all `provider=kilocode`, `attempts=1`** |
 | KiloCode direct, concurrency 4, 72 requests | **72/72 clean** |
 
 So the substitution is **load-correlated and needs `ar` in the loop**. KiloCode
@@ -79,7 +79,7 @@ so option (b) below — stop asking for the alias — is the only config-level l
 2. **Pin by name**: drop `*/stealth/space-bunny-alpha` targets and name concrete
    models (`kilocode/poolside/laguna-s-2.1:free` was clean throughout). Loses the
    alias's capacity, so it is second.
-3. **Drop kilocode** from small-stack. Cline served 6/6 at concurrency 1 and never
+3. **Drop kilocode** from quick-stack. Cline served 6/6 at concurrency 1 and never
    appeared as a failure source, so this is a viable simplification — at the cost
    of half the free-tier capacity.
 
@@ -87,12 +87,12 @@ so option (b) below — stop asking for the alias — is the only config-level l
 
 Measured 10/10 for `z-ai/glm-5.3` against **5/10** for `moonshotai/kimi-k3`
 (3 empty, 2 degenerate, e.g. `'<|close|>!'`). Note NVIDIA serves `z-ai/glm-5.3`
-when asked for `moonshotai/kimi-k3`, so free-stack's two targets largely resolve
+when asked for `moonshotai/kimi-k3`, so primary-free's two targets largely resolve
 to the same upstream model.
 
 **This one is fixable in `ar` and is the highest-value item here.** An empty or
 degenerate completion is a failed attempt wearing a 200, and `ar` currently
-treats it as success — so `least-used` keeps selecting it and half of free-stack's
+treats it as success — so `least-used` keeps selecting it and half of primary-free's
 answers reach an agent blank. The load test showed the same class on other
 targets.
 
@@ -114,7 +114,7 @@ targets.
 ## B3 — `stealth/space-bunny-alpha` is labelled "retires Oct 5"
 
 The KiloCode catalog describes it as *"Space Bunny Alpha (retires Oct 5)"* —
-today. 12 of small-stack's 15 targets and both free-stack pool entries resolve
+today. 12 of quick-stack's 15 targets and both primary-free pool entries resolve
 through it. Whatever replaces it is unknown, and it is the single largest
 dependency in the ported config.
 
@@ -165,7 +165,7 @@ layer, not routing, and it is the one defect I fixed only halfway.
 ## Memory-wire defect sweep (2026-10-13)
 
 Source: downstream memory-wire soak (`AROUTE_BUGS.md` in memory-wire docs),
-3,282 LLM calls through `small-stack` on 2026-10-12. Four defects, all in-repo,
+3,282 LLM calls through `quick-stack` on 2026-10-12. Four defects, all in-repo,
 fixed here in MW1 → MW4 order. (MW labels, not B: B1–B4 above are this file's
 own blockers.)
 

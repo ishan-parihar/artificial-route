@@ -17,13 +17,13 @@ the register rows `SEC-01`…`SEC-04` and `UI-00`…`UI-08`.
 - The subject: `crates/ar-cli/src/webui.rs`, `crates/ar-cli/src/webui/page/{index.html,app.js,app.css}`.
 - The reference: `../OmniRoute/src/app/(dashboard)/**` and `../OmniRoute/src/shared/**`
   (Next.js 16 / React 19; 124 route files, 750 API handlers, 985 files in the dashboard tree).
-- The deployment under audit: the **public** endpoint `https://aroute.redacted-user.com/ui/`
-  (cloudflared tunnel → `http://127.0.0.1:20128` on `edge-node`), and the same binary served
+- The deployment under audit: the **public** endpoint `https://aroute.example.test/ui/`
+  (cloudflared tunnel → `http://127.0.0.1:20128` on `edge`), and the same binary served
   on loopback.
 - Method: `curl` and a real browser (Playwright/Chromium) against the public URL; the same
   against a scratch instance on `127.0.0.1:20199` with a copy of the real config + env;
   `probe.mjs` at 1440/1024/390 in both theme bands; `contrast.py` on the token file; the
-  VPS inspected read-only over `ssh edge-node`.
+  VPS inspected read-only over `ssh edge`.
 
 **Not in scope**: the `/v1` proxy surface, the harness configs, the model stack. One
 prod-state finding (§F3) is reported here because it was found through the dashboard and
@@ -70,7 +70,7 @@ it gates the dashboard's future auth, but it is not a dashboard defect.
   2026-10-19 incident, one layer down, and it is currently in that state.**
 
 - **[verified] F4 — the panel works in full over an SSH port-forward.** `ssh -L
-  20199:127.0.0.1:20128 edge-node` gives the browser a loopback `Origin`
+  20199:127.0.0.1:20128 edge` gives the browser a loopback `Origin`
   (`http://127.0.0.1:20199`), which `loopback_only` accepts. Measured in a real browser
   through that forward: both font faces load (200), `POST /ui/api/provider-custom` → 200
   with `{"ok":true}`, and the computed body font is `Inter, ui-sans-serif, system-ui,

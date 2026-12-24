@@ -271,7 +271,7 @@ does not read `reasoning` answers:
 ```
 
 and the whole request fails with `upstream_request_rejected`. In the
-`large-stack` chain the two nvidia targets (`minimaxai/minimax-m3.1-flash` and
+`deep-stack` chain the two nvidia targets (`minimaxai/minimax-m3.1-flash` and
 `stepfun-ai/step-5-preview`) reject it; pgsgrove accepts it.
 
 The repo already has the right seam: `omit_optional_parameters` in
@@ -329,7 +329,7 @@ which is the acceptance criterion that matters: the namespace expansion and
 the namespace restoration both hold, end to end, through the public tunnel.
 
 Deployed to the local host (`127.0.0.1:20128`) and to the edge-node host
-behind `aroute.redacted-user.com` (a static musl build, the same artifact
+behind `aroute.example.test` (a static musl build, the same artifact
 shape the release workflow publishes, because the VPS runs glibc 2.36 and
 cannot run the host-linked binary).
 

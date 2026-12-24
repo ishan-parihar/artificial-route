@@ -8,6 +8,70 @@
 
 Every document in `docs/` is listed with the question it answers in [docs/PAGE-INDEX.md](docs/PAGE-INDEX.md).
 
+## Quick start (60 seconds, from source)
+
+```sh
+git clone https://github.com/ishan-parihar/artificial-route && cd artificial-route
+cargo build --release -p ar-cli --features mcp
+AROUTE=$PWD/target/release/aroute scripts/bootstrap.sh --init-env
+# add provider keys to ~/.config/ar/ar.env (AR_KEY_GEMINI, AR_KEY_NVIDIA, AR_KEY_GROQ, …)
+export $(grep -v '^#' ~/.config/ar/ar.env | xargs)
+./target/release/aroute --config ~/.config/ar/config.yaml serve   # loopback :20128
+curl -s localhost:20128/healthz && curl -s localhost:20128/v1/models
+```
+
+`bootstrap.sh` creates `~/.config/ar` (0700) and the obs state dir, seeds `config.yaml` + `ar.env` (0600, never overwriting), generates the master keys with `--init-env`, installs the embedded `router-ops` agent skill, and runs `aroute doctor`. For a system-wide binary install, `install.sh` (below) does the same job.
+
+## Architecture
+
+```
+   OpenAI / Anthropic / Gemini SDK clients
+        │   /v1/chat/completions · /v1/models · /v1beta/* · /ui
+        ▼
+┌─ aroute serve ─────────────────────────────────────────────────┐
+│  edge     auth gate · limits: (rpm / usd / tokens) · sanitizer │
+│  route    combo id → strategy pick → ordered failover chain    │
+│  exec     6 wire dialects · OAuth sessions · per-key rotation  │
+│  contract reasoning-field continuity · 422 auto-downgrade      │
+│  obs      usage ledger · audit.redb · /ui control page · MCP   │
+└──────┬─────────────────────────────────────────────────────────┘
+       ▼  HTTPS, each provider's own wire format
+   276 providers — free-tier pools, paid lanes, custom_providers
+```
+
+## Capabilities
+
+| capability | what it does |
+|---|---|
+| `free_only: true` combos | fail-closed $0 gate: unpriced/paid legs are removed before ranking; an exhausted gate answers 503, never a silent spend |
+| honest `/v1/models` | every card carries `cost_class` (`free`/`paid`/`unknown`/`mixed`) and `privacy_tier` only when the legs can prove it |
+| Contract B continuity | reasoning fields survive multi-turn; a `422` on a reasoning param auto-downgrades instead of failing the request |
+| native Gemini `/v1beta` | Gemini clients speak their own dialect end-to-end |
+| DST-aware quotas | free-tier windows reset at provider-local midnight, Pacific-time aware |
+| `aroute rankings` | Artificial Analysis v2 leaderboard, cached offline JSON |
+| `router-ops` skill | the operational playbook ships inside the binary (`aroute skill install`) — private overlay stays out of tree |
+| secret hygiene | Varlock-style `SecretScrubber` on every log/trace path + `ar.env.schema` naming every `AR_*` var |
+| MCP server | `aroute mcp` exposes the router to agent harnesses |
+
+> **Free-tier pooling ≠ infinite compute.** Free quotas are per-key, per-model, per-window — they throttle, reset and die. Combos and `pool:` benches exist to *fail over* between them honestly, not to pretend the pool is unbounded; `aroute doctor` and `/v1/status` report what is actually serving.
+
+## CLI reference
+
+| command | purpose |
+|---|---|
+| `aroute serve` | run the proxy (`--config`, `--port` overrides) |
+| `aroute doctor` | per-check config/credential/gate report — never prints secret values |
+| `aroute run -m <combo> -p <prompt>` | one-shot completion, no server |
+| `aroute models` / `providers` / `combo` | inspect and edit the routing table |
+| `aroute keys` | mint/revoke client tokens, arm the gate (`arm-gate`) |
+| `aroute limits` | per-key `rpm`/`usd`/`tokens`/`model_tokens` ceilings |
+| `aroute rankings` | AA v2 model leaderboard (`show`, `refresh`) |
+| `aroute skill` | list/print/install the embedded `router-ops` skill |
+| `aroute sync` / `import` | bridge the OmniRoute dashboard DB / port its config |
+| `aroute mcp` | MCP server for agent harnesses |
+| `aroute dashboard` / `service` / `upgrade` | UI child process, systemd unit, self-update |
+| `aroute harness` / `codex` / `auth` / `oauth` | harness sync, codex daemon, provider login |
+
 ## Install
 
 ```sh
@@ -16,16 +80,9 @@ curl -fsSL https://raw.githubusercontent.com/ishan-parihar/artificial-route/main
 
 That command installs the newest stable Linux x86-64 release, creates a starter `~/.config/ar/config.yaml` and a mode-`600` credential env file, then installs and starts a **systemd unit** when systemd is available. Add provider keys to the env file before expecting requests to route.
 
-> The installer downloads the binary and `SHA256SUMS` from the selected GitHub Release, checks the digest, and runs `--version` on the candidate before replacing an install. These checksums detect corruption; `--verify-attestation` also verifies the release build provenance with the GitHub CLI. The installer writes the binary and starter config, creates the credential env file, and installs a service unit when systemd is available. With systemd service management enabled, running from a saved script also saves that script and enables a weekly update timer. `--uninstall` removes the binary, service, timer, saved installer, and dashboard files while keeping config, credentials, and dashboard data.
+> The installer downloads the binary and `SHA256SUMS` from the selected GitHub Release, checks the digest, and runs `--version` on the candidate before replacing an install. These checksums detect corruption; `--verify-attestation` also verifies the release build provenance with the GitHub CLI. `--uninstall` removes the binary, service, timer, saved installer, and dashboard files while keeping config, credentials, and dashboard data.
 
-For a binary-only update on Linux x86-64, run `aroute upgrade`. It follows GitHub's stable `/releases/latest` redirect without calling the REST API, checks the release's `SHA256SUMS` entry and version, then atomically replaces the executable. The running service keeps its old process until restarted: use `systemctl --user restart aroute.service` for a user service, or `sudo systemctl restart aroute.service` for a system service. The CLI updater currently supports Linux x86-64 only.
-
-The one-line command downloads `install.sh` from `main`; to pin the installer, replace `main` with a release tag. A piped script has no on-disk `$0`, so it does **not** enable the weekly timer. Save it first if you want unattended updates:
-
-```sh
-curl -fsSL -o install.sh https://raw.githubusercontent.com/ishan-parihar/artificial-route/main/install.sh
-bash install.sh
-```
+For a binary-only update on Linux x86-64, run `aroute upgrade`: it follows the stable `/releases/latest` redirect, checks `SHA256SUMS` and version, then atomically replaces the executable — restart the service yourself afterwards. To pin the installer, replace `main` in the URL with a release tag. A piped script has no on-disk `$0`, so it does **not** enable the weekly update timer; save the script to a file and run `bash install.sh` instead if you want unattended updates.
 
 The default install is **lite**: the rust binary only. The web dashboard — ~2 GiB of compiled Next.js built locally by `dashboard/rebrand-dist.sh`, too large to ship as a release asset — installs from that local tree with `--with-dashboard`; every flag is in the table under [Installation](#installation).
 
@@ -38,9 +95,7 @@ aroute serve      # loopback :20128
 curl -s localhost:20128/healthz && curl -s localhost:20128/v1/models
 ```
 
-Open **http://127.0.0.1:20128/ui/** for the control page: routing combos, providers and client keys, the live resilience and provider-health state, per-key budgets, usage and a failure log, settings, and a playground. The installer prints this address (from your configured host and port) when it finishes.
-
-Full flag table, service details and `--uninstall` are further down under [Installation](#installation).
+Open **http://127.0.0.1:20128/ui/** for the control page: routing combos, providers and client keys, live resilience and provider-health state, per-key budgets, usage and a failure log, settings, and a playground. The installer prints this address (from your configured host and port) when it finishes. Full flag table, service details and `--uninstall` are under [Installation](#installation).
 
 ## Features
 
@@ -48,14 +103,9 @@ Full flag table, service details and `--uninstall` are further down under [Insta
 - **OAuth dispatch** — codex, cline, claude, gemini-cli, cursor and grok-cli: token injection, refresh on expiry, one rotation retry on 401, per-connection single-flight so a concurrent burst cannot trip `refresh_token_reused`. Two login mechanisms, both with every endpoint operator-supplied: PKCE browser redirect, and RFC 8628 **device flow** for providers that publish no redirect endpoint - **One terminal-status list** — 6 `(status, reason)` rows plus 1 carve-out-only row, generated into the store's CHECK clause; Cursor's `expired` and Claude's transient `invalid_grant` are carve-outs toward retry, grok-cli's `invalid_client` is a carve-out toward terminal, and a transient can never retire an account — the one remaining intentional divergence from OmniRoute's taxonomy is first-sighting timing on `(401, token_revoked)`: we retire it on the first sighting, OmniRoute on the third attempt - **Quota-aware failover** — per-key backoff, `Retry-After` wins, throttle anywhere outranks later transport failure. When every target in the chain is cooling before dispatch, the answer is a `429` with the soonest recovery window in `Retry-After` — never a bare 503 a client would read as "gateway broken" and retry into the same cooling chain. Since 0.1.13 the verdict also reads the body: a non-streaming 2xx that carries an `error` object fails over with its code instead of reaching the client as a 200, a fully auth-locked key set is refused without paying the round trip, and the Cline gateway's `{"success":…,"data":…}` reply skin is stripped (its usage is counted) rather than relayed - **Policy & gate** — a `limits:` block (per-key rpm + cumulative dollar/token ceilings + `refuse_unpriced`) enforced at the edge: `429` with `Retry-After` before any body work, `402` with the denying arm in `x-ar-deny-reason` before dispatch, spend checked against the same usage ledger the response path records into; **per-model ceilings** (`model_tokens:`) measured against that model's own spend, so a model that burns its budget fails over to a sibling instead of taking the key down with it, and an optional rolling `spend_window` makes the ceilings rates rather than one-way totals; a bearer gate armed by `aroute keys arm-gate` (master in the encrypted store, 30-day signed client tokens, `keys mint` for more, `aroute doctor` reports armed/unarmed); `aroute limits` views and edits the block, and `aroute sync` carries the dashboard's per-key rpm into it
 - **Built-in control page** — `/ui` on the proxy's own port: edit combos, providers and per-key limits, mint client keys, read the usage and failure log by date range, and try a combo in a playground. Vanilla JS embedded in the binary, no build step, no extra process ([details](#control-page-ui)) - **Agent-native CLI** — TOON output, `--fields` narrowing, stdout data / stderr diagnostics, exit 0/1/2, fail-loud flags - **Hot-reload config** — `config.yaml` watched live; secrets stay in `$VAR`, never in the file
 
-## Benchmarks, parity and open gaps
-
-
 ## Installation
 
-Run the install command above, or download and save the script before running it if you want the weekly update timer.
-
-The installer resolves the latest tag through GitHub's `/releases/latest` redirect, then downloads that tag's asset and checksum manifest. It installs the static musl binary at `~/.local/bin/aroute`, keeps an existing config and env file, and runs the doctor when credentials are available.
+Run the install command above — or download and save the script before running it if you want the weekly update timer. The installer resolves the latest tag through GitHub's `/releases/latest` redirect, then downloads that tag's asset and checksum manifest. It installs the static musl binary at `~/.local/bin/aroute`, keeps an existing config and env file, and runs the doctor when credentials are available.
 
 The written config carries two routable combos out of the box: `default` (an `openai/gpt-5.4` → `anthropic/claude-sonnet-5` least-used chain that you re-point at your own keys) and `glm-5.3` (`nvidia/z-ai/glm-5.3`, a standalone single-target combo — one combo per bare id is the house pattern that keeps harness model pickers stable as stacks change). With the `AR_MODEL_DISCOVERY=1` env line (set it in the env file), `/v1/models` reports each model's real context window — provider-native catalogs first, [models.dev](https://models.dev) second, a 128K floor last.
 
@@ -76,25 +126,17 @@ The written config carries two routable combos out of the box: `default` (an `op
 | `--update-only` | internal systemd timer mode: no-op unless a newer stable version exists; restarts an active service and restores the previous binary if the new service fails |
 | `--uninstall` | remove the binary, service, timer, saved installer, and dashboard dist; **keeps** config, credentials and dashboard data |
 
-The installer prints the portable `.mcp.json` entry for aroute's MCP server instead of writing it anywhere; paste it into a project root to use the tools there.
+The installer prints the portable `.mcp.json` entry for aroute's MCP server instead of writing it anywhere; paste it into a project root to use the tools there. `aroute upgrade` updates only the binary and leaves service restart to you; re-running the installer remains the provisioning path — it replaces the binary, leaves config and credentials untouched, and refreshes the unit. `--check` follows the stable release redirect and changes nothing.
 
-`aroute upgrade` updates only the binary and leaves service restart to you. Re-running the installer remains the provisioning path: it replaces the binary, leaves your config and credentials untouched, and refreshes the unit. `--check` follows the stable release redirect and changes nothing.
+When the installer runs from a file, its systemd timer (`aroute.update.timer`) checks 15 minutes after boot and weekly after that. It runs the saved installer, not a mutable URL — the installer refreshes that saved copy whenever you run a newer one from a file. If a newer release exists, the timer verifies and installs it, restarts the proxy only if it was already active, and restores the previous binary if the service does not stay active; with no update it leaves binary and service alone, and it never passes a dashboard flag, so an installed dashboard dist is untouched.
 
-When the installer runs from a file, its systemd timer (`aroute.update.timer`) checks 15 minutes after boot and weekly after that. It runs the saved installer, not a mutable URL. The installer refreshes that saved copy whenever you run a newer one from a file. If a newer release exists, the timer verifies and installs it, restarts the proxy only if it was already active, and restores the previous binary if the service does not stay active. When no update exists, it leaves the binary and service alone. The timer never passes a dashboard flag, so an installed dashboard dist is left untouched.
-
-The unit is `aroute.service`, `Restart=on-failure`, reading credentials from an `EnvironmentFile` so secrets stay out of the process table. It does **not** override the bind address: loopback comes from `server.host` in the config, so the sample config binds `127.0.0.1` and an operator who edits that line changes
-where it listens. A user unit enables `loginctl enable-linger`, without which "starts on boot" is false for any session that logs out first.
-
-Nothing is claimed that is not checked: a failed start is reported as such, and the usual cause on a first run is empty credentials in the env file, not a broken unit.
+The unit is `aroute.service`, `Restart=on-failure`, reading credentials from an `EnvironmentFile` so secrets stay out of the process table. It does **not** override the bind address: loopback comes from `server.host` in the config (the sample binds `127.0.0.1`; edit that line to change where it listens). A user unit enables `loginctl enable-linger`, without which "starts on boot" is false for any session that logs out first. Nothing is claimed that is not checked: a failed start is reported as such, and the usual cause on a first run is empty credentials in the env file, not a broken unit.
 
 ## Running it
 
 The dashboard is a vendored, rebranded build of the [OmniRoute](https://github.com/ishan-parihar/OmniRoute) front end: `aroute dashboard` starts the compiled UI as a supervised Node child, resolving the dist from `--path`, `$AR_DASHBOARD_DIR`, beside the binary, or the `--with-dashboard` install location (`~/.config/ar/dashboard`) — no flags needed after an install. `dashboard/rebrand-dist.sh` is the one-step rebuild path (pull upstream → `npm ci` → build → rebrand); refresh an installed dist by re-running the installer with `--with-dashboard`. Detail lives in [docs/14-web-ui-port-plan.md](docs/14-web-ui-port-plan.md).
 
-The install already puts `aroute` on a systemd unit, so on a box with systemd the proxy is already running — `curl -s localhost:20128/healthz` answers before you type anything. The commands above are for the no-systemd case, or for running a second instance in the foreground. One-shot without a server at all:
-`aroute run -m cheap -p 'hello'`.
-
-Smoke-tested locally on 2026-10-08: `aroute serve` + `aroute dashboard` serve `GET /healthz`, `GET /v1/models`, `GET /api/health`, `GET /` and `GET /login` and return valid OpenAI JSON for `free-stack` and `small-stack` chat completions.
+The install already puts `aroute` on a systemd unit, so on a box with systemd the proxy is already running — `curl -s localhost:20128/healthz` answers before you type anything. The commands above are for the no-systemd case, or for running a second instance in the foreground. One-shot without a server at all: `aroute run -m cheap -p 'hello'`.
 
 Keys can also live encrypted at rest in a gitignored `credentials.db` beside the config (`$AR_CRED_STORE` moves it; `$AR_MASTER_KEY` holds the 32-byte master). Resolution order is store → `$VAR`, so an install with no store behaves as before, and `aroute doctor` reports the `store` row and which source each key resolved from.
 
@@ -151,16 +193,16 @@ An optional `endpoint:` overrides where dispatches POST — an absolute path joi
 
 ```yaml
 custom_providers:
-  - { id: or-decisions, protocol: openai-compatible,
+  - { id: router-decisions, protocol: openai-compatible,
       base_url: https://openrouter.ai, endpoint: /api/alpha/decisions,
       key_ref: openrouter, headers: { HTTP-Referer: https://your.site, X-Title: aroute } }
-  - { id: exp-systemone, protocol: openai-compatible,
+  - { id: lab-systemone, protocol: openai-compatible,
       base_url: https://api.experientiallabs.ai, endpoint: /v1/systemone,
-      key_ref: experiential }
+      key_ref: lab }
 
 combos:
   - { id: decide, strategy: priority,
-      targets: [or-decisions/respan/span-01-lite:free, or-decisions/inception/mercury-decide:free] }
+      targets: [router-decisions/respan/span-01-lite:free, router-decisions/inception/mercury-decide:free] }
 ```
 
 > [!WARNING] > `aroute doctor` and `aroute serve` share one target grammar: a config one accepts, the other accepts. If `serve` refuses a file, `doctor` says why.
@@ -268,10 +310,7 @@ For the initial one-time import, `aroute import --from omniroute --combos <stora
 
 ## Documentation
 
-Each crate under `crates/` has a README with its purpose, configuration, extension points, limitations, and the client-facing behaviour. The design documents are in `docs/`:
-
-| Page | What it covers |
-|---|---|
+Each crate under `crates/` has a README with its purpose, configuration, extension points, limitations, and the client-facing behaviour. The design documents are in `docs/` — every page and the question it answers is indexed in [docs/PAGE-INDEX.md](docs/PAGE-INDEX.md). Benchmarks, parity and known gaps live in [docs/26-benchmarks-parity-gaps.md](docs/26-benchmarks-parity-gaps.md).
 
 `AGENTS.md` holds the enforced Rust disciplines.
 
@@ -284,7 +323,7 @@ cargo test --release
 cargo clippy --all-targets --all-features --locked -- -D warnings
 ```
 
-Both green, minimal diffs, no `unwrap` outside tests. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Both green, minimal diffs, no `unwrap` outside tests. See [CONTRIBUTING.md](CONTRIBUTING.md) — the full gate list includes `scripts/leak-check.sh --strict`, which fails on any personal-infra string or secret-shaped value anywhere in the tree. Security reports and the trust-boundary model: [SECURITY.md](SECURITY.md). CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ## License
 

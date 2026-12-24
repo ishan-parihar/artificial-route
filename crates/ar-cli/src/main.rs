@@ -18,6 +18,8 @@ mod commands;
 mod dashboard;
 mod harness;
 mod import;
+mod rankings;
+mod skill;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod serve;

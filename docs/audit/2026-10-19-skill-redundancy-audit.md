@@ -45,9 +45,9 @@ Each host carries a `### Consolidated from …` trail, matching the pattern
 ## Stale content the audit found and fixed
 
 `ar-proxy-service-and-clients` listed **`ar` and `omO`** as clients and
-`free-stack` as a `least-used` combo. All three were wrong by 2026-10-19: the
+`primary-free` as a `least-used` combo. All three were wrong by 2026-10-19: the
 binary is `aroute`, the clients are omp/opencode/jcode/codex/pi/agy, and
-`free-stack` was renamed `large-stack` and repointed at quality models. A
+`primary-free` was renamed `deep-stack` and repointed at quality models. A
 skill that names a client that no longer exists is worse than no skill, so the
 table was rewritten from the live configs rather than from memory.
 

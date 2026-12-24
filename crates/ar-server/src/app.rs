@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::HttpBody as _;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, header};
 use axum::middleware::Next;
@@ -36,11 +37,12 @@ use tower_http::timeout::TimeoutLayer;
 use ar_registry::WireFormat;
 use ar_route::{ArExec, LkgpPins, PrefixPins, Resilience};
 
-use crate::config::ServerConfig;
+use crate::config::{AuthMode, ServerConfig};
 use crate::keys::AuthGate;
 use crate::media;
 use crate::metrics::{Metrics, Outcome};
 use crate::models::{DiscoveredCatalog, ModelCatalog, ModelsCache, StaticCatalog};
+use crate::redact::SecretScrubber;
 use crate::routes;
 
 /// Request body ceiling.
@@ -244,6 +246,20 @@ pub struct AppState {
     /// gone. `None` only if the controller refuses its own constants, which the
     /// `NonZero` RPM bound never does; then requests are not lane-limited.
     pub lanes: Option<Arc<ar_keys::Admission>>,
+    /// The deployment's resolved auth requirement: `server.auth_required`,
+    /// `AR_EDGE=tunnel`, or `public`, OR'd at boot.
+    ///
+    /// Carried on the state rather than re-derived per request because the CORS
+    /// layer needs the same answer the boot guard enforced — an empty
+    /// `cors_origins` earns the legacy origin echo only when this is `false`.
+    pub auth_required: bool,
+    /// Known secret values, for scrubbing outbound error bodies and obs lines.
+    ///
+    /// Built once at boot from the environment's `AR_KEY_*`/`AR_MASTER_KEY`/
+    /// `AR_HTTP_MASTER_KEY` variables plus every resolved provider credential
+    /// long enough to be worth matching — see [`crate::redact`]. Immutable
+    /// after construction, so `Arc` sharing needs no lock.
+    pub scrubber: Arc<SecretScrubber>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -257,6 +273,8 @@ impl std::fmt::Debug for AppState {
             .field("ledger", &self.ledger.is_some())
             .field("auth", &self.auth.is_some())
             .field("auth_mode", &self.auth_mode)
+            .field("auth_required", &self.auth_required)
+            .field("scrubber", &self.scrubber)
             .field("public", &self.config.public)
             .finish_non_exhaustive()
     }
@@ -367,17 +385,63 @@ impl std::fmt::Debug for Components {
     }
 }
 
+/// Why [`Components::into_state_result`] refused to build state.
+///
+/// A deployment that requires the bearer gate — `server.auth_required`,
+/// `AR_EDGE=tunnel`, or `server.public` — and cannot arm one fails closed at
+/// boot rather than serving unauthenticated. The unsafe configuration must
+/// never reach a listening socket, which is the whole point of the check.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum GateBootError {
+    /// The deployment requires auth and no master key resolved from any source.
+    #[error(
+        "auth is required but no master key is configured: set AR_HTTP_MASTER_KEY \
+         or arm the credentials.db `http-gate` row"
+    )]
+    MissingMaster,
+    /// The deployment requires auth and the configured mode does not enforce it.
+    #[error(
+        "auth mode `{0}` serves requests without a usable credential; a deployment \
+         that requires auth must run `required`"
+    )]
+    ModeNotRequired(&'static str),
+}
+
 impl Components {
     /// Builds state from config plus an executor.
     ///
     /// # Panics
     ///
-    /// Never. A cache that cannot be built, or a master key `ar-keys` rejects,
-    /// disables that subsystem and says so on stderr rather than taking the
-    /// process down: a proxy that will not start is harder to diagnose than one
-    /// that reports which layer it came up without.
+    /// Never — but a deployment that requires the bearer gate and cannot arm
+    /// one does not panic either: it prints the reason and exits the process
+    /// with status 2, which is the fail-closed half of the contract. `ar serve`'s
+    /// only caller-visible difference is a non-zero exit with the reason on
+    /// stderr, before any socket binds. Callers that need the reason as a
+    /// value use [`Self::into_state_result`].
     #[must_use]
     pub fn into_state(self) -> AppState {
+        self.into_state_result().unwrap_or_else(|e| {
+            eprintln!("ar: {e}");
+            std::process::exit(2);
+        })
+    }
+
+    /// [`Self::into_state`], fallible: the boot-time auth gate check.
+    ///
+    /// The check runs *after* the master key resolves —
+    /// `Components::master_key` first, then `ServerConfig::http_master_key` —
+    /// so a `credentials.db` `http-gate` row still boots cleanly with
+    /// `AR_HTTP_MASTER_KEY` unset, which is the ordinary armed deployment.
+    ///
+    /// # Errors
+    ///
+    /// [`GateBootError::MissingMaster`] when
+    /// [`ServerConfig::auth_required_effective`] holds and no master key
+    /// resolved from either source. [`GateBootError::ModeNotRequired`] when
+    /// the effective requirement holds and [`AuthMode`] is not `Required` —
+    /// `Open` and `DegradeInvalidToAnon` both serve a request carrying no
+    /// usable credential, which on a gated deployment is an open proxy.
+    pub fn into_state_result(self) -> Result<AppState, GateBootError> {
         // The master key bytes, however the caller named them.
         //
         // Copied rather than borrowed: the config is about to be moved into an
@@ -398,6 +462,26 @@ impl Components {
                     .map(ar_keys::Secret::to_owned_secret)
             });
         let auth_mode = self.config.auth_mode;
+        // INV-4, checked *after* the master resolved above: a deployment that
+        // requires the gate — explicit `auth_required`, `AR_EDGE=tunnel`, or
+        // `public` — and resolved no master from either source refuses to
+        // serve rather than coming up unauthenticated. A non-`Required` mode
+        // refuses for the same reason: `Open`/`DegradeInvalidToAnon` answer a
+        // credentialess request, which on this deployment is an open proxy.
+        let auth_required = self.config.auth_required_effective();
+        if auth_required {
+            if master.is_none() {
+                return Err(GateBootError::MissingMaster);
+            }
+            if auth_mode != AuthMode::Required {
+                return Err(GateBootError::ModeNotRequired(auth_mode.as_str()));
+            }
+            // A.5: the armed-gate boot is worth one stderr line so an operator
+            // reading the log can see the deployment shape that forced it.
+            eprintln!(
+                "ar: this deployment requires auth (server.auth_required / AR_EDGE / public bind); the bearer gate is armed"
+            );
+        }
         // The spend arms read the ledger's totals, so they are armed only when
         // one is configured. Read here, once, rather than per request: the
         // ledger is built at boot and is not going to appear mid-flight.
@@ -503,12 +587,29 @@ impl Components {
             resilience.mark_pool(members);
         }
 
-        AppState {
+        // D11: the scrubber knows every secret this process holds — the
+        // environment's `AR_KEY_*`/master variables first, then each resolved
+        // provider credential (the `api_keys` are the plaintext the executor
+        // dispatches with) and the master itself when it is UTF-8. Values
+        // under the scrubber's floor are skipped inside `add`, so short
+        // placeholders like `anonymous` cost nothing.
+        let mut scrubber = SecretScrubber::from_env();
+        for provider in &config.providers {
+            scrubber.add_all(provider.api_keys.iter().map(String::as_str));
+        }
+        if let Some(master) = master.as_ref()
+            && let Ok(text) = std::str::from_utf8(master.as_bytes())
+        {
+            scrubber.add(text);
+        }
+        let lkgp_max_entries = config.lkgp_max_entries;
+
+        Ok(AppState {
             config,
             exec: self.exec,
             resilience,
-            lkgp: Arc::new(LkgpPins::new()),
-            prefixes: Arc::new(PrefixPins::new()),
+            lkgp: Arc::new(LkgpPins::new().with_max_entries(lkgp_max_entries)),
+            prefixes: Arc::new(PrefixPins::new().with_max_entries(lkgp_max_entries)),
             rr: Arc::new(AtomicU64::new(0)),
             metrics: Arc::new(Metrics::new()),
             models: Arc::new(ModelsCache::new(catalog)),
@@ -561,7 +662,9 @@ impl Components {
                 .map(|m| m.as_bytes())
                 .and_then(|bytes| build_gate(bytes, self.revocations.as_ref())),
             revocations: self.revocations.clone(),
-        }
+            auth_required,
+            scrubber: Arc::new(scrubber),
+        })
     }
 }
 
@@ -709,6 +812,14 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/messages", axum::routing::post(routes::messages))
         .route("/v1/responses", axum::routing::post(routes::responses))
         .route("/api/chat", axum::routing::post(routes::ollama_chat))
+        // Google's own path shape: the action is a `:suffix` on the model
+        // segment, not a segment of its own, so one wildcard serves both
+        // `generateContent` and `streamGenerateContent` and the handler splits
+        // the pair back out. `?alt=sse` stays a query the handler ignores.
+        .route(
+            "/v1beta/models/{*rest}",
+            axum::routing::post(crate::gemini_inbound::models),
+        )
         // The legacy OpenAI alias the reference gateway still serves: a client
         // configured against `/v1/completions` is a client this server would
         // otherwise 404 for no reason. Same handler, so the two routes cannot
@@ -768,7 +879,17 @@ pub fn app(state: AppState) -> Router {
         // Outermost, and last in the chain: outermost so a preflight is answered
         // from the headers alone, and last so it wraps the fallback too.
         .layer(axum::middleware::from_fn(loopback_only))
-        .layer(axum::middleware::from_fn(cors))
+        // Inside `cors`, outside everything else: every error response —
+        // including the middleware 403s — passes through the scrubber, while a
+        // preflight is still answered by `cors` without reaching it.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            scrub_errors,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            cors,
+        ))
         .with_state(state)
 }
 
@@ -851,41 +972,71 @@ fn loopback_authority(authority: &str) -> bool {
 /// authenticates a cookie, so advertising credentialed CORS would claim a
 /// capability it does not have.
 ///
-/// That echo is a permissive policy and is called one here rather than left to be
-/// discovered: any origin may read this server's responses, so a browser on a
-/// page an attacker controls can drive it. The mitigations that matter are the
-/// two already in place — the bind is loopback-only without
-/// [`ServerConfig::public`], and a configured gate still requires a credential —
-/// and neither is this layer's to decide.
+/// The echo is permissive, so it is bounded by [`ServerConfig::cors_origins`]
+/// and by the deployment's auth requirement. Three cases:
 ///
-/// Ponytail: an allowlist is the right shape for a routable deployment, and it
-/// wants a `cors_origins:` config field; until one exists the echo is documented
-/// rather than pretended away.
+/// - **Allowlist configured** — enforced on every deployment: only a
+///   byte-exact `Origin` match is echoed, and a preflight from anything else
+///   is a 403.
+/// - **Empty allowlist, open loopback** (`auth_required` false, no gate) —
+///   the legacy echo stands: any origin may read this server's responses. The
+///   mitigations that matter are the ones already in place — the bind is
+///   loopback-only without [`ServerConfig::public`], and this layer is not
+///   the place that decides them.
+/// - **Empty allowlist, gated deployment** — exact-match only against an
+///   empty list, which matches nothing: no `Access-Control-Allow-Origin` is
+///   emitted and every cross-origin preflight is a 403. `*` is never emitted
+///   under any configuration.
 ///
 /// An absent `Origin` (a same-origin navigation, or `curl`) gets no
 /// `Access-Control-Allow-Origin` at all rather than `*`, which is the honest
 /// answer: a header that only means something to a cross-origin caller has
 /// nothing to say to one that is not making one.
-async fn cors(req: Request, next: Next) -> Response {
+async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let origin: Option<HeaderValue> = req.headers().get(header::ORIGIN).cloned();
     let is_preflight = req.method() == Method::OPTIONS;
 
+    // Whether the allowlist is in force at all. An explicit `cors_origins`
+    // is enforced everywhere; with none configured, only a gated deployment
+    // loses the legacy echo — an open loopback server keeps it so existing
+    // local tooling is unaffected.
+    let enforced = !state.config.cors_origins.is_empty()
+        || state.auth_required
+        || state.auth.is_some();
+    let allowed = |origin: &HeaderValue| {
+        !enforced
+            || state
+                .config
+                .cors_origins
+                .iter()
+                .any(|entry| entry.as_bytes() == origin.as_bytes())
+    };
+
     let mut response = if is_preflight {
-        // 204 with no body: a preflight asks "may I?", and the answer is the
-        // status line plus the two headers. A body here would be relayed to a
-        // client that is not expecting one, and 204 is bodyless by definition so
-        // nothing has to be suppressed later.
-        axum::http::StatusCode::NO_CONTENT.into_response()
+        match &origin {
+            // 204 with no body: a preflight asks "may I?", and the answer is
+            // the status line plus the headers. A body here would be relayed
+            // to a client that is not expecting one, and 204 is bodyless by
+            // definition so nothing has to be suppressed later. A preflight
+            // naming a disallowed origin is refused outright — answering 204
+            // without `Access-Control-Allow-Origin` would still fail the
+            // browser's check, but 403 says why.
+            Some(o) if !allowed(o) => axum::http::StatusCode::FORBIDDEN.into_response(),
+            _ => axum::http::StatusCode::NO_CONTENT.into_response(),
+        }
     } else {
         next.run(req).await
     };
 
     let headers = response.headers_mut();
     if let Some(origin) = origin {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-        // The response body varies by origin, so a cache must key on it. Without
-        // this a shared cache would hand one origin's response to another.
+        // `Vary: Origin` whenever an Origin was sent, allowed or not: the
+        // response genuinely differs by origin, and a shared cache keying
+        // without it would hand one origin's answer to another.
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        if allowed(&origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        }
     }
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
@@ -903,6 +1054,63 @@ async fn cors(req: Request, next: Next) -> Response {
         HeaderValue::from_static("600"),
     );
     response
+}
+
+/// Largest error body the scrubber will buffer.
+///
+/// Error envelopes are small JSON; a bigger body is passed through untouched
+/// rather than collected, because the memory cost of buffering is the thing
+/// the cap exists to bound.
+const SCRUB_BODY_CAP: usize = 256 * 1024;
+
+/// Scrubs known secret values out of error responses before they leave.
+///
+/// Runs inside `cors` and outside `loopback_only`, so it sees every response
+/// the router builds — including the middleware 403s — but never a preflight,
+/// which `cors` answers itself. Only 4xx/5xx bodies are touched, and only
+/// when the body's size hint is exact and under [`SCRUB_BODY_CAP`]: a
+/// streamed or oversized body is passed through rather than buffered, because
+/// collecting one would trade a bounded memory cost for a scrub that error
+/// paths almost never need.
+async fn scrub_errors(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return resp;
+    }
+    let Some(len) = resp.body().size_hint().exact() else {
+        return resp;
+    };
+    if len > SCRUB_BODY_CAP as u64 {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    match axum::body::to_bytes(body, SCRUB_BODY_CAP).await {
+        Ok(bytes) => {
+            let (body, scrubbed) = match state.scrubber.scrub_bytes(&bytes) {
+                std::borrow::Cow::Borrowed(_) => (axum::body::Body::from(bytes), false),
+                std::borrow::Cow::Owned(scrubbed) => {
+                    (axum::body::Body::from(scrubbed), true)
+                }
+            };
+            if scrubbed {
+                // `[REDACTED]` is shorter than every collected secret, so the
+                // body can only shrink — and a stale `Content-Length` would
+                // hang the client on the difference. Hyper recomputes it.
+                parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            }
+            Response::from_parts(parts, body)
+        }
+        Err(_) => {
+            // The size hint promised a bounded body and the stream broke
+            // anyway: a clean 500 is more honest than half a body.
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "the error body failed while being read",
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Assigns a trace id to every request and echoes it back.
@@ -1210,8 +1418,8 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::{
-        BindError, Components, MAX_BODY_BYTES, REQUEST_TIMEOUT, ServerConfig, TRACE_HEADER, app,
-        bind_addr, classify, layer_timeout,
+        BindError, Components, GateBootError, MAX_BODY_BYTES, REQUEST_TIMEOUT, ServerConfig,
+        TRACE_HEADER, app, bind_addr, classify, layer_timeout,
     };
     use crate::metrics::Outcome;
 
@@ -1850,7 +2058,7 @@ mod tests {
     /// so an armed gate covers them too. `/healthz` is the one open route.
     #[tokio::test]
     async fn an_armed_gate_refuses_the_catalog_and_metrics_without_a_token() {
-        for path in ["/v1/models", "/v1/models/free-stack", "/metrics"] {
+        for path in ["/v1/models", "/v1/models/primary-free", "/metrics"] {
             let router = gated(MASTER);
             let req = axum::http::Request::builder()
                 .uri(path)
@@ -2103,6 +2311,218 @@ mod tests {
                 .is_ok(),
             "the explicit key did not win"
         );
+    }
+
+    // --- EXEC-01 INV-4: the gate fails closed -------------------------
+
+    /// A config that declares auth required with no key material anywhere.
+    fn required_config() -> ServerConfig {
+        let mut config = ServerConfig::single(0, ar_route::Strategy::Priority, Vec::new());
+        config.auth_required = Some(true);
+        config
+    }
+
+    #[test]
+    fn auth_required_without_any_master_refuses_to_serve() {
+        // The fail-closed case: required, and neither `Components::master_key`
+        // nor `http_master_key` resolved, so there is nothing to verify
+        // against. Serving anyway would be an open gate that believes it is
+        // armed.
+        let err = Components::unconfigured(required_config())
+            .into_state_result()
+            .expect_err("no master, required auth");
+        assert!(matches!(err, GateBootError::MissingMaster));
+    }
+
+    #[test]
+    fn auth_required_with_the_components_master_boots() {
+        // The `credentials.db` path: the store's master row arrives on
+        // `Components`, so a deployment with no `AR_HTTP_MASTER_KEY` in env
+        // still arms — this is why the check runs *after* the
+        // `components_master.or(config.http_master_key)` resolution.
+        let state = Components {
+            master_key: Some(MASTER.to_vec()),
+            ..Components::unconfigured(required_config())
+        }
+        .into_state_result()
+        .expect("components master arms the gate");
+        assert!(state.auth.is_some());
+    }
+
+    #[test]
+    fn auth_required_with_the_config_master_boots() {
+        let mut config = required_config();
+        config.http_master_key = Some(ar_keys::Secret::new(MASTER.to_vec()));
+        let state = Components::unconfigured(config)
+            .into_state_result()
+            .expect("config master arms the gate");
+        assert!(state.auth.is_some());
+    }
+
+    #[test]
+    fn the_loopback_dev_default_boots_without_a_master() {
+        // Backward compatibility: a plain loopback config that never opted in
+        // is not gated, so the absent master is not an error.
+        let state = Components::unconfigured(ServerConfig::single(
+            0,
+            ar_route::Strategy::Priority,
+            Vec::new(),
+        ))
+        .into_state_result()
+        .expect("ungated loopback needs no master");
+        assert!(state.auth.is_none());
+        assert!(!state.auth_required);
+    }
+
+    #[test]
+    fn a_public_bind_without_a_master_refuses_to_serve() {
+        // `public` is the non-loopback signal: a routable bind serves callers
+        // the Host/Origin guard cannot vouch for, so it is gated whether or
+        // not the operator wrote `auth_required`.
+        let mut config = ServerConfig::single(0, ar_route::Strategy::Priority, Vec::new());
+        config.public = true;
+        let err = Components::unconfigured(config)
+            .into_state_result()
+            .expect_err("public bind, no master");
+        assert!(matches!(err, GateBootError::MissingMaster));
+    }
+
+    #[test]
+    fn a_public_bind_with_a_master_boots_gated() {
+        let mut config = ServerConfig::single(0, ar_route::Strategy::Priority, Vec::new());
+        config.public = true;
+        let state = Components {
+            master_key: Some(MASTER.to_vec()),
+            ..Components::unconfigured(config)
+        }
+        .into_state_result()
+        .expect("public bind + master boots");
+        assert!(state.auth.is_some());
+        assert!(state.auth_required);
+    }
+
+    #[test]
+    fn a_non_enforcing_mode_on_a_gated_deployment_is_refused() {
+        // `AuthMode::Open` means "do not check credentials" — arming a gate
+        // whose mode then ignores it is the same silent-open failure, so the
+        // boot refuses the combination outright.
+        let mut config = required_config();
+        config.auth_mode = crate::config::AuthMode::Open;
+        let err = Components {
+            master_key: Some(MASTER.to_vec()),
+            ..Components::unconfigured(config)
+        }
+        .into_state_result()
+        .expect_err("open mode on a gated deployment");
+        assert!(matches!(err, GateBootError::ModeNotRequired(_)));
+    }
+
+    // --- EXEC-01 CORS allowlist ---------------------------------------
+
+    /// A gated router with an explicit CORS allowlist, for the tests that
+    /// need the enforced branch rather than the open-dev echo.
+    fn gated_cors(origins: &[&str]) -> axum::Router {
+        let mut config = required_config();
+        config.cors_origins = origins.iter().map(|s| (*s).to_owned()).collect();
+        app(Components {
+            master_key: Some(MASTER.to_vec()),
+            ..Components::unconfigured(config)
+        }
+        .into_state())
+    }
+
+    /// One OPTIONS preflight against `router` with `origin`.
+    async fn preflight(
+        router: axum::Router,
+        origin: &str,
+    ) -> axum::response::Response {
+        let req = axum::http::Request::builder()
+            .header("host", "127.0.0.1:20128")
+            .method("OPTIONS")
+            .uri("/v1/chat/completions")
+            .header(axum::http::header::ORIGIN, origin)
+            .header(
+                axum::http::header::ACCESS_CONTROL_REQUEST_METHOD,
+                "POST",
+            )
+            .body(axum::body::Body::empty())
+            .expect("request builds");
+        send(router, req).await
+    }
+
+    #[tokio::test]
+    async fn a_gated_empty_allowlist_refuses_a_cross_origin_preflight() {
+        // The finding this closes: gated + no allowlist used to echo any
+        // Origin back, which is a wildcard wearing a header's clothes.
+        let resp = preflight(gated_cors(&[]), "https://evil.example").await;
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            !resp
+                .headers()
+                .contains_key(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            "a refused preflight must not echo an origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gated_allowlist_echoes_only_a_listed_origin() {
+        use axum::http::header;
+        let router = gated_cors(&["https://app.example"]);
+        let ok = preflight(router.clone(), "https://app.example").await;
+        assert_eq!(ok.status(), axum::http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            ok.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example")
+        );
+        let denied = preflight(router, "https://other.example").await;
+        assert_eq!(denied.status(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_gated_same_origin_request_is_not_a_cors_case() {
+        // Same-origin traffic carries no Origin header; the allowlist governs
+        // cross-origin reads only, so a plain gated GET still reaches auth.
+        let req = axum::http::Request::builder()
+            .header("host", "127.0.0.1:20128")
+            .uri("/healthz")
+            .body(axum::body::Body::empty())
+            .expect("request builds");
+        let resp = send(gated_cors(&[]), req).await;
+        assert_eq!(resp.status(), 200);
+    }
+
+    // --- EXEC-01 D11: outbound bodies are scrubbed --------------------
+
+    /// A router whose provider key is also a live secret, so an error body
+    /// that echoes the request path must come back redacted.
+    #[tokio::test]
+    async fn an_error_body_carrying_a_provider_key_is_redacted() {
+        const KEY: &str = "sk-live-provider-key-0123456789";
+        let mut config = ServerConfig::single(0, ar_route::Strategy::Priority, Vec::new());
+        config.providers = vec![crate::exec::ProviderConfig::new(
+            ar_route::ProviderId::new("scrubbed"),
+            "http://127.0.0.1:9/v1",
+            KEY,
+        )];
+        let router = app(Components::unconfigured(config).into_state());
+        let req = axum::http::Request::builder()
+            .header("host", "127.0.0.1:20128")
+            .uri(format!("/v1/nope/{KEY}"))
+            .body(axum::body::Body::empty())
+            .expect("request builds");
+        let resp = send(router, req).await;
+        assert_eq!(resp.status(), 404);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body reads");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains(KEY),
+            "the provider key reached the client: {text}"
+        );
+        assert!(text.contains("[REDACTED]"), "nothing was redacted: {text}");
     }
 }
 

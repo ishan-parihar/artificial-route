@@ -1355,6 +1355,8 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<()> {
         Some(Command::Codex(a)) => crate::codex::codex(cli, a),
         Some(Command::Harness(a)) => crate::harness::run(cli, a),
         Some(Command::Token(a)) => crate::codex::token(a),
+        Some(Command::Rankings(a)) => crate::rankings::run(cli, a),
+        Some(Command::Skill(a)) => crate::skill::run(cli, a),
         Some(Command::Donate) => {
             println!("Star the repo  : https://github.com/ishan-parihar/artificial-route");
             println!("GitHub Sponsors: https://github.com/sponsors/ishan-parihar");
@@ -4369,6 +4371,8 @@ fn combo_add(cli: &Cli, args: &AddComboArgs) -> anyhow::Result<()> {
         judge_model: None,
         max_attempts: None,
         max_ttft_ms: None,
+        free_only: false,
+        privacy_tier: None,
     });
     // The candidate is checked too: this is where a target whose provider no
     // provider serves and a duplicate id are refused, on the document about to
@@ -5944,7 +5948,7 @@ fn findings(cfg: &Config, path: &str, store: &StoreProbe<'_>) -> Vec<Row> {
     }
 
     // A bench entry gets its own `pool/<id>` prefix rather than being folded into
-    // the `target/` rows: the audit's whole finding is that free-stack declares 2
+    // the `target/` rows: the audit's whole finding is that a combo declares 2
     // targets and 7 candidates, and a doctor that printed one undifferentiated
     // list kept the two indistinguishable — which is how the bench came to be
     // invisible in the first place. Same verdict for both, because
@@ -5993,6 +5997,8 @@ const COMBO_KEYS: &[&str] = &[
     "max_attempts",
     "max_ttft_ms",
     "steps",
+    "free_only",
+    "privacy_tier",
 ];
 
 /// The keys `ar_config::ComboStep` deserializes, plus the two a map-form
@@ -8632,6 +8638,8 @@ mod tests {
             judge_model: None,
             max_attempts: None,
             max_ttft_ms: None,
+            free_only: false,
+            privacy_tier: None,
         };
         let rows: Vec<Combo> = cfg
             .combos
@@ -8767,6 +8775,8 @@ mod tests {
             judge_model: None,
             max_attempts: None,
             max_ttft_ms: None,
+            free_only: false,
+            privacy_tier: None,
         });
         let row = crate::import::render_combo_block(next.combos.last().unwrap()).unwrap();
         let after_add = append_combo_row(yaml, &row);
@@ -8816,6 +8826,8 @@ mod tests {
             judge_model: None,
             max_attempts: None,
             max_ttft_ms: None,
+            free_only: false,
+            privacy_tier: None,
         };
         let rows: Vec<Combo> = cfg
             .combos
@@ -9989,6 +10001,8 @@ mod tests {
 
                 max_attempts: None,
                 max_ttft_ms: None,
+                free_only: false,
+                privacy_tier: None,
                 context_length: None,
             }],
             &registry().clone(),
@@ -10017,7 +10031,7 @@ mod tests {
 
     #[test]
     fn reports_pool_targets_as_a_separate_bench() {
-        // The audit's finding was that free-stack's 2 targets and 7 candidates
+        // The audit's finding was that a combo's 2 targets and 7 candidates
         // were indistinguishable; the row prefix is what keeps them apart.
         let cfg = Config::parse(
             "keys:\n  k: v\nproviders:\n  - id: openai\n    key: k\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - openai/gpt-5.4\n    pool:\n      - groq/llama-3.3-70b\n",
@@ -10885,7 +10899,7 @@ mod tests {
         limits_set(
             &cli,
             &SetLimitsArgs {
-                key: Some("edge-node-harness".to_owned()),
+                key: Some("harness-key".to_owned()),
                 rpm: None,
                 usd_micros: None,
                 tokens: Some(6_000_000_000),
@@ -10899,7 +10913,7 @@ mod tests {
 
         let cfg = load(&cli).unwrap();
         let armed = armed_limits(&cfg.limits).expect("armed");
-        assert!(armed.contains("edge-node-harness"), "the key row: {armed}");
+        assert!(armed.contains("harness-key"), "the key row: {armed}");
         assert!(armed.contains("tokens=6000000000"), "the arm: {armed}");
         assert!(armed.contains("spend_window=24h"), "the window: {armed}");
         assert!(

@@ -1,7 +1,7 @@
 # 20 — Per-model dispatch attribution (diagnosis gap)
 
 Status: **implemented 2026-10-17, shipped 0.1.16.** Triggered by "which member of
-`free-stack` is hallucinating?" — answerable only by probing upstreams by hand,
+`primary-free` is hallucinating?" — answerable only by probing upstreams by hand,
 because no aroute surface recorded the model that actually served a request.
 
 ## What landed

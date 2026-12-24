@@ -75,7 +75,7 @@ here").
 
 Owner: `docs/07-blockers.md` B3.
 
-- State: 12 of small-stack's 15 targets resolve through
+- State: 12 of quick-stack's 15 targets resolve through
   `stealth/space-bunny-alpha`, labelled "retires Oct 5" — i.e. already past
   date. Every probe this week still returned 200s, so the label is either
   stale or the retirement is rolling.
@@ -91,8 +91,8 @@ cline model list (auth'd, 2026-10-18) carries no `bunny`/`space` id at all;
 the compiled registry has none either. kilocode.org is unreachable from this
 box (SSL handshake timeouts on every endpoint, curl included) so its live
 catalog could not be read — its serving path still works through aroute
-(small-stack 200s via laguna), which suggests the reachability failure is
-client-side or regional, not an outage. Current small-stack (both boxes) no
+(quick-stack 200s via laguna), which suggests the reachability failure is
+client-side or regional, not an outage. Current quick-stack (both boxes) no
 longer references space-bunny targets — the config was pruned to two target
 ids at some point after B3 was written, so the retirement wall no longer
 bites. Re-open only if a future config edit reintroduces a `stealth/*` id.
@@ -117,23 +117,23 @@ Owner: `docs/07-blockers.md` B1.
 
 **Status 2026-10-18: closed, no change needed.** `nemotron-3.5-content-safety:free`
 no longer appears in any combo on either box — local `~/.config/ar/config.yaml`
-and the VPS config both carry a small-stack of exactly two target ids (laguna,
+and the VPS config both carry a quick-stack of exactly two target ids (laguna,
 nemotron-super-vl) with no `content-safety` string anywhere in the file. The
 17% figure predates that prune. The registry-vs-config question is moot for
 one occurrence; if a second guardrail model appears, re-open with the
 `moderation:` card-flag proposal.
 
-## T7 — modelRoles routing after the free-stack trim (operator config, not code)
+## T7 — modelRoles routing after the primary-free trim (operator config, not code)
 
 Owner: none in-repo; `~/.omp/agent/config.yml` is harness-side.
 
 **Status 2026-10-18: closed.** Roles resolve against `models.yml` providers,
-not against aroute directly — `aroute/free-stack` is provider `aroute` + model
-`free-stack`, which routes. The user's own edits had already fixed
+not against aroute directly — `aroute/primary-free` is provider `aroute` + model
+`primary-free`, which routes. The user's own edits had already fixed
 `advisor/task/smol`; the two remaining broken roles were repointed and
-verified live (`web: aroute/small-stack`, `default: aroute/free-stack`;
-checkpoint `pre-t7-modelroles`). small-stack answers 200 with content;
-free-stack's transient 503s were nvidia-key cooldown state (direct upstream
+verified live (`web: aroute/quick-stack`, `default: aroute/primary-free`;
+checkpoint `pre-t7-modelroles`). quick-stack answers 200 with content;
+primary-free's transient 503s were nvidia-key cooldown state (direct upstream
 probe returned 200), not routing — self-healing per the resilience design.
 
 ## T8 — discovery scheduler cadence (partial reversal, recorded)

@@ -2,9 +2,9 @@
 # scripts/harness-sync — OWNED BY THIS REPOSITORY; the router-ops skill's copy is
 # a symlink here, and ~/.local/bin is a symlink to that, so there is ONE file.
 # Syncs MCP SERVERS (not models — that is harness-models-sync) from
-# config/harness/mcp-servers.yaml into omp/opencode/jcode/codex/pi/agy.
-# dsh and hermes are OBSERVED (their drift is reported) but NOT written:
-# their two config formats are the operator's, not ours to regenerate.
+# config/harness/mcp-servers.yaml into omp/opencode/jcode/codex/pi/agy/hermes.
+# dsh remains OBSERVED (its drift is reported) but NOT written: its config
+# format belongs to the operator, not to this tool.
 # Registry is resolved by _default_registry(): the repo this script lives
 # beside, then ~/.config/harness/mcp-servers.yaml, then $HARNESS_MCP_REGISTRY.
 # See ../references/harness-sync.md.
@@ -16,16 +16,19 @@ The harnesses disagree about how an MCP server is spelled:
   opencode  ~/.config/opencode/opencode.json  {"mcp": {name: {"type": "local"|"remote", ...}}}
   jcode     ~/.claude.json                 {"mcpServers": {name: {"type": "http"|"stdio", ...}}}
   codex     ~/.codex/config.toml           [mcp_servers.name]
+  pi        ~/.pi/agent/mcp.json             {"mcpServers": {...}, "enabledServers": [...]}
+  agy       ~/.gemini/config/mcp_config.json {"mcpServers": {...}}
+  hermes    ~/.hermes/config.yaml            mcp_servers: {name: {url|command, headers?}}
 
-and two more are read-only, because writing their formats is not this tool's
-call: hermes (`mcp_servers:` in ~/.hermes/config.yaml) and dsh (`serverName:` in
-the `- insert:` plugin blocks of ~/.dsh/profiles/web/cordis.patch.yml). Both
-carry this registry's servers, so a registry change that misses them is drift
-a `check` must be able to see.
+Only dsh remains read-only, because writing its format is not this tool's
+call (`serverName:` in the `- insert:` plugin blocks of
+~/.dsh/profiles/web/cordis.patch.yml). Hermes is written surgically: only
+registry-owned entries in its top-level `mcp_servers:` block change; foreign
+entries and every other part of the live agent config are preserved.
 
 A server that exists in one of these and not the others is drift, and drift is
 how a harness ends up carrying a dead port or missing a tool. This tool reads
-one registry and writes all four, so the registry is the only place a server is
+one registry and writes all of them, so the registry is the only place a server is
 named.
 
   harness-sync check   report drift and unreachable servers, change nothing
@@ -88,20 +91,50 @@ MANAGED = {
     "codex": CODEX_TOML,
     "pi": PI_MCP,
     "agy": AGY_MCP,
+    "hermes": HERMES_CONFIG,
 }
 
-# harnesses whose MCP state this tool reads but never writes. Their formats
-# belong to the harness, not to the registry: rewriting them would be a second
-# owner of a file the harness itself edits. Checking them costs a parser and
-# catches the drift class; only a deliberate add/remove needs a human.
+# dsh's MCP state is read but never written. Its format belongs to the
+# harness, not to the registry: rewriting it would be a second owner of a
+# file the harness itself edits. Checking it costs a parser and catches the
+# drift class; only a deliberate add/remove needs a human.
 OBSERVED = {
-    "hermes": HERMES_CONFIG,
     "dsh": DSH_PATCH,
 }
 
 
+def hermes_block_bounds(lines: list[str]) -> tuple[int, int] | None:
+    for i, line in enumerate(lines):
+        if line.startswith("mcp_servers:") and not line.startswith((" ", "\t")):
+            start = i
+            break
+    else:
+        return None
+    for j in range(start + 1, len(lines)):
+        line = lines[j]
+        if line and not line[0].isspace() and not line.startswith("#"):
+            return start, j
+    return start, len(lines)
+
+
+def hermes_server_spans(lines: list[str], start: int, end: int) -> dict[str, tuple[int, int]]:
+    spans: dict[str, tuple[int, int]] = {}
+    current: str | None = None
+    current_start = 0
+    for i in range(start + 1, end):
+        line = lines[i]
+        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+            name = line.strip()[:-1]
+            if current is not None:
+                spans[current] = (current_start, i)
+            current, current_start = name, i
+    if current is not None:
+        spans[current] = (current_start, end)
+    return spans
+
+
 def hermes_servers(text: str) -> list[str]:
-    """Server names under a top-level `mcp_servers:` block, YAML-indent aware."""
+    """Server names under a top-level `mcp_servers:` block."""
     names: list[str] = []
     inside = False
     for line in text.splitlines():
@@ -140,35 +173,60 @@ def load_registry() -> tuple[dict, list]:
 
 
 def _mini_yaml(text: str) -> dict:
-    """Parse the registry's small subset: nested maps, inline lists, scalars."""
+    """Parse the registry's small subset: nested maps, block/inline lists,
+    scalars, and colon-containing URLs in values."""
     root: dict = {}
-    stack: list[tuple[int, dict]] = [(-1, root)]
+    # Stack entries: (indent, container, key-under-which-container-lives).
+    stack: list[tuple[int, object, str | None]] = [(-1, root, None)]
+    pending_list: tuple[dict, str] | None = None
+
+    def parent_for(indent: int):
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        _indent, container, key = stack[-1]
+        if isinstance(container, list):
+            if not container or not isinstance(container[-1], dict):
+                container.append({})
+            return container[-1], key
+        return container, key
+
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip())
         line = raw.strip()
-        while stack and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1]
-        if line.startswith("- "):
-            # a list item under the last key
-            key = next((k for k in reversed(parent) if isinstance(parent[k], list)), None)
-            if key is None:
-                continue
-            parent[key].append(_scalar(line[2:].strip()))
+        if pending_list is not None and indent > stack[-1][0] and line.startswith("- "):
+            parent, key = pending_list
+            if key is not None:
+                items = parent.setdefault(key, [])
+                if not isinstance(items, list):
+                    items = []
+                    parent[key] = items
+                items.append(_scalar(line[2:].strip()))
             continue
-        key, _, value = line.partition(":")
-        key = key.strip()
+        pending_list = None
+        parent, _parent_key = parent_for(indent)
+        if isinstance(parent, dict) and line.startswith("- "):
+            # A block list whose header was the immediately preceding key.
+            continue
+        if ":" not in line:
+            continue
+        key, _sep, value = line.partition(":")
+        key = key.strip().strip("\"'")
         value = value.strip()
         if not value:
+            # Decide map vs. list on the next meaningful line by creating a
+            # dict now and converting it if a block list follows. The common
+            # registry shapes are `retired:` (block list) and nested maps.
+            # Peek is unnecessary here: remember the owner and let the dash
+            # branch above materialize the list on first item.
             child: dict = {}
             parent[key] = child
-            stack.append((indent, child))
+            stack.append((indent, child, key))
+            pending_list = (parent, key)
         else:
             parent[key] = _scalar(value)
-    # second pass: keys whose value is a list need the list created
-    return _fix_lists(text, root)
+    return root
 
 
 def _fix_lists(text: str, root: dict) -> dict:
@@ -216,16 +274,163 @@ def write_json(path: Path, data: dict) -> None:
 # ---------------------------------------------------------------- per harness
 
 
+def _as_name_list(value) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [value]
+    return [str(item) for item in value]
+
+
 def scoped(servers: dict, harness: str) -> dict:
     """The servers this harness should carry.
 
-    A server with `only: [...]` belongs to the named harnesses and to no
-    other; every other server belongs to all of them."""
+    A server with `only: [...]` belongs only to the named harnesses; a server
+    with `except: [...]` belongs to every harness except those named."""
     out = {}
     for name, spec in servers.items():
-        only = spec.get("only")
-        if only is None or harness in only:
-            out[name] = spec
+        only = _as_name_list(spec.get("only"))
+        except_ = _as_name_list(spec.get("except"))
+        if only is not None and harness not in only:
+            continue
+        if except_ is not None and harness in except_:
+            continue
+        out[name] = spec
+    return out
+
+
+def _yaml_scalar(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = str(value)
+    special_start = "-?:,[]{}#&*!|>'\"%@`"
+    if (
+        text == ""
+        or text != text.strip()
+        or text[0] in special_start
+        or ": " in text
+        or " #" in text
+    ):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return text
+
+
+def _hermes_header_value(value: str) -> str:
+    """Registry headers_env stores either an env-var name or a complete
+    native ${env:NAME} reference. Normalize both to Hermes' form; never nest
+    one reference inside another."""
+    text = str(value)
+    return text if "${" in text else "${env:" + text + "}"
+
+
+def hermes_effective_spec(name: str, spec: dict) -> dict:
+    effective = dict(spec)
+    override = spec.get("hermes") or {}
+    effective.update(override)
+    if override.get("transport") == "stdio":
+        effective.pop("url", None)
+        effective.pop("headers", None)
+        effective.pop("headers_env", None)
+    elif override.get("transport") == "http":
+        for key in ("command", "args", "env", "cwd"):
+            effective.pop(key, None)
+    return effective
+
+
+def hermes_entry_lines(name: str, spec: dict) -> list[str]:
+    effective = hermes_effective_spec(name, spec)
+    out: list[str] = []
+    if effective.get("transport") == "http":
+        out.append(f"url: {_yaml_scalar(effective['url'])}")
+        headers = dict(effective.get("headers") or {})
+        for header, value in (effective.get("headers_env") or {}).items():
+            if header not in headers:
+                headers[header] = _hermes_header_value(value)
+        if headers:
+            out.append("headers:")
+            for key, value in headers.items():
+                out.append(f"  {key}: {_yaml_scalar(value)}")
+        return out
+    out.append(f"command: {_yaml_scalar(effective['command'])}")
+    if effective.get("args"):
+        out.append("args: [" + ", ".join(_yaml_scalar(a) for a in effective["args"]) + "]")
+    if effective.get("env"):
+        out.append("env:")
+        for key, value in effective["env"].items():
+            out.append(f"  {key}: {_yaml_scalar(value)}")
+    if effective.get("cwd"):
+        out.append(f"cwd: {_yaml_scalar(effective['cwd'])}")
+    return out
+
+
+def apply_hermes(servers: dict, retired: list) -> None:
+    """Surgically write only registry-owned entries in Hermes' live config.
+
+    Foreign entries and everything outside `mcp_servers:` are preserved byte
+    for byte. Hermes has no per-server off switch in this block, so disabled,
+    scoped-out, and retired registry rows are omitted.
+    """
+    if not HERMES_CONFIG.exists():
+        return
+    backup(HERMES_CONFIG)
+    lines = HERMES_CONFIG.read_text().splitlines()
+    bounds = hermes_block_bounds(lines)
+    mine = scoped(servers, "hermes")
+    if bounds is None:
+        block = ["mcp_servers:"]
+        for name, spec in mine.items():
+            if spec.get("enabled", True):
+                block.append(f"  {name}:")
+                block.extend(f"    {line}" for line in hermes_entry_lines(name, spec))
+        HERMES_CONFIG.write_text("\n".join(block + lines) + "\n")
+        return
+    start, end = bounds
+    spans = hermes_server_spans(lines, start, end)
+    keep: list[str] = []
+    for name, (s, e) in spans.items():
+        if name not in servers and name not in retired:
+            keep.extend(lines[s:e])
+    rendered: list[str] = []
+    structural = {"url", "command", "args", "env", "cwd", "headers", "type", "transport"}
+    for name, spec in mine.items():
+        if not spec.get("enabled", True):
+            continue
+        rendered.append(f"  {name}:")
+        rendered.extend(f"    {line}" for line in hermes_entry_lines(name, spec))
+        if name in spans:
+            s, e = spans[name]
+            for old in lines[s + 1:e]:
+                stripped = old.strip()
+                key = stripped.split(":", 1)[0].strip() if ":" in stripped else ""
+                if (
+                    old.startswith("    ")
+                    and not old.startswith("      ")
+                    and key
+                    and key not in structural
+                ):
+                    rendered.append(old)
+    HERMES_CONFIG.write_text("\n".join(lines[:start + 1] + rendered + keep + lines[end:]).rstrip() + "\n")
+
+
+def hermes_entry_maps(text: str) -> dict[str, dict[str, str]]:
+    lines = text.splitlines()
+    bounds = hermes_block_bounds(lines)
+    if bounds is None:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for name, (s, e) in hermes_server_spans(lines, bounds[0], bounds[1]).items():
+        entry: dict[str, str] = {}
+        for line in lines[s + 1:e]:
+            if line.startswith("    ") and not line.startswith("      "):
+                stripped = line.strip()
+                if ":" in stripped:
+                    key, value = stripped.split(":", 1)
+                    entry[key.strip()] = value.strip().strip("\"'")
+        out[name] = entry
     return out
 
 
@@ -515,6 +720,7 @@ def main() -> int:
         apply_codex(servers, retired)
         apply_pi(servers, retired)
         apply_agy(servers, retired)
+        apply_hermes(servers, retired)
         print(
             f"harness-sync: applied {len(servers)} servers to {len(MANAGED)} harnesses"
             + (f", retired {retired}" if retired else "")
@@ -542,12 +748,35 @@ def main() -> int:
             # a project-scoped server is not drift
             extra -= set(info.get("scoped", []))
             missing -= set(info.get("scoped", []))
+        if harness == "hermes":
+            # Foreign Hermes entries are operator-owned and preserved by
+            # apply. They are not extra drift; missing/retired and an
+            # incorrect transport identity on an owned row are.
+            extra -= set(info["servers"]) - set(servers) - set(retired)
+            # Hermes has no off switch in this shape.
+            missing = {
+                n for n in missing
+                if servers[n].get("enabled", True)
+            }
+            if HERMES_CONFIG.exists():
+                live_entries = hermes_entry_maps(HERMES_CONFIG.read_text())
+                for n in sorted(set(info["servers"]) & mine):
+                    if not servers[n].get("enabled", True):
+                        continue
+                    eff = hermes_effective_spec(n, servers[n])
+                    live = live_entries.get(n, {})
+                    key = "url" if eff.get("transport") == "http" else "command"
+                    if live.get(key) != eff.get(key):
+                        problems.append(
+                            f"hermes: {n} {key} drift (live {live.get(key)!r} "
+                            f"!= registry {eff.get(key)!r})"
+                        )
         if harness in OBSERVED:
-            # The registry does not govern these two, so which servers they
-            # carry is the operator's choice and is NOT drift. What the registry
+            # The registry does not govern dsh, so which servers it carries
+            # is the operator's choice and is NOT drift. What the registry
             # does own is the claim that a RETIRED server must not still be
-            # configured — that much is a statement about the server, not about
-            # the harness.
+            # configured — that much is a statement about the server, not
+            # about the harness.
             if gone:
                 problems.append(
                     f"{harness}: retired but still present -> {sorted(gone)}"

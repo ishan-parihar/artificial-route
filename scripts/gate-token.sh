@@ -20,9 +20,12 @@
 #               exports via EnvironmentFile, which `apiKeyEnv: AROUTE_API_KEY` in
 #               ~/.dsh/profiles/web/cordis.patch.yml reads. The same variable feeds
 #               jcode's config.toml, so one line serves two harnesses.
-#   hermes      ~/.hermes/.env                    HERMES_CUSTOM_AROUTE_redacted-user_COM_06828EFD_API_KEY=<jwt>
-#               — the `key_env:` named by the aroute custom provider in ~/.hermes/config.yaml.
 #   claude      ~/.claude/settings.json           env.ANTHROPIC_AUTH_TOKEN=<jwt> — inline
+#
+# The consumer list above is the generic set. A deployment's private
+# overrides — canonical token filename, key id, mint host, verify URL, env-var
+# names — live in `${AR_OPS_OVERLAY:-$HOME/.config/ar/ops-overlay}/consumers.env`,
+# sourced below when present. Nothing personal belongs in this file.
 #
 # dsh and hermes were missing here, which is the whole of the incident: their
 # tokens were minted once and never regenerated, so both held a JWT the gateway
@@ -39,7 +42,16 @@
 # fault rather than a credential drift, so it is managed here too.
 set -euo pipefail
 
-CANONICAL="${AR_GATE_TOKEN_FILE:-$HOME/.config/ar/edge-node-gate-token.jwt}"
+# Private consumer overrides (paths, key id, hosts, env-var names). The file
+# is plain `VAR=value` lines; every variable it may set has a generic default
+# below, so the script runs unchanged on a stock install.
+CONSUMERS_ENV="${AR_OPS_OVERLAY:-$HOME/.config/ar/ops-overlay}/consumers.env"
+if [ -f "$CONSUMERS_ENV" ]; then
+  # shellcheck disable=SC1090
+  . "$CONSUMERS_ENV"
+fi
+
+CANONICAL="${AR_GATE_TOKEN_FILE:-$HOME/.config/ar/gate-token.jwt}"
 OPENCODE_JSON="${AR_OPENCODE_JSON:-$HOME/.config/opencode/opencode.json}"
 OMP_MODELS="${AR_OMP_MODELS:-$HOME/.omp/agent/models.yml}"
 # `AROUTE_API_KEY` is the variable both jcode and dsh read, and it lives in
@@ -58,14 +70,21 @@ DSH_ENV="${AR_DSH_ENV:-$HOME/.config/dsh-service.env}"
 # hermes reads its own .env (its process env does not carry the variable), and
 # names the key itself in config.yaml, so the variable is hermes's, not ours.
 HERMES_ENV="${AR_HERMES_ENV:-$HOME/.hermes/.env}"
-HERMES_KEY="HERMES_CUSTOM_AROUTE_redacted-user_COM_06828EFD_API_KEY"
+# The env-var NAME is deployment-private: it is whatever `key_env:` the
+# provider's config declares, which consumers.env supplies.
+HERMES_KEY="${AR_HERMES_KEY:-HERMES_API_KEY}"
 CLAUDE_SETTINGS="${AR_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 # pi reads its key with a `!cat` reference at REQUEST time, exactly like opencode
 # reads `{file:...}`. Both rewrite the reference and never the literal, so a
 # rotation never has to find the token in three files.
 PI_MODELS="${AR_PI_MODELS:-$HOME/.pi/agent/models.json}"
 AROUTE_BIN="${AROUTE_BIN:-$HOME/.local/bin/aroute}"
-KEY_ID="${AR_GATE_KEY_ID:-edge-node-harness}"
+KEY_ID="${AR_GATE_KEY_ID:-default}"
+# The endpoint `verify` probes and the host pi's `!cat` providers are matched
+# against. Both default to the local listener; consumers.env overrides them
+# for a remotely reachable router.
+VERIFY_URL="${AR_GATE_VERIFY_URL:-http://127.0.0.1:20128/v1/models}"
+GATE_HOST="${AR_GATE_HOST:-$(printf '%s' "$VERIFY_URL" | sed -E 's#^[a-zA-Z]+://([^/:]+).*#\1#')}"
 
 die() { printf 'gate-token: %s\n' "$1" >&2; exit 1; }
 
@@ -77,10 +96,16 @@ pi_reads_canonical() {
   #
   # Matched on the TEXT, not on the parsed JSON, and on the FILE NAME rather
   # than the absolute path: pi's reference is written with `$HOME/...` and JSON
-  # string escapes (`!cat \"$HOME/.../edge-node-gate-token.jwt\"`), so neither
+  # string escapes (`!cat \"$HOME/.../<canonical>.jwt\"`), so neither
   # an unescaped literal nor the expanded path would ever match. A correct
   # config reported itself STALE for both reasons.
   grep -q '!cat' "$1" && grep -qF "$(basename "$CANONICAL")" "$1"
+}
+
+canonical_ref() {
+  # The literal pi stores: `!cat "$HOME/<path>"` — $HOME, not the expanded
+  # path, because pi resolves it at request time on whatever host reads it.
+  printf '!cat "$HOME/%s"' "${CANONICAL#"$HOME"/}"
 }
 
 push() {
@@ -163,11 +188,11 @@ PY
   # that actually point at this gateway. Rewriting it unconditionally would
   # clobber ollama's and pgsgrove's own keys.
   if [ -f "$PI_MODELS" ]; then
-    python3 - "$PI_MODELS" <<'PY'
+    python3 - "$PI_MODELS" "$(canonical_ref)" "$GATE_HOST" <<'PY'
 import json, sys
 path = sys.argv[1]
-ref = '!cat "$HOME/.config/ar/edge-node-gate-token.jwt"'
-gate_host = sys.argv[2] if len(sys.argv) > 2 else "aroute.redacted-user.com"
+ref = sys.argv[2]
+gate_host = sys.argv[3] if len(sys.argv) > 3 else ""
 with open(path) as fh:
     cfg = json.load(fh)
 changed = 0
@@ -211,17 +236,19 @@ PY
 
 case "${1:-}" in
   mint)
-    # The workstation holds no gate master (its ar.env has none), so a local
-    # `aroute keys mint` cannot sign and dies with "mint produced no token".
-    # The VPS holds the master and the credential store, so mint THERE and
-    # bring the token home. Set AR_GATE_MINT_SSH to override the host.
-    mint_ssh="${AR_GATE_MINT_SSH:-edge-node}"
+    # The workstation may hold no gate master, so a local `aroute keys mint`
+    # cannot sign. The mint host — the one holding the master and the
+    # credential store — comes from AR_GATE_MINT_SSH (consumers.env); there
+    # is no built-in default because there is no built-in host.
+    mint_ssh="${AR_GATE_MINT_SSH:-}"
     if [ -x "$AROUTE_BIN" ] && "$AROUTE_BIN" keys mint --key-id "$KEY_ID" --ttl-days 0 2>/dev/null | grep -q '^token: '; then
       token="$("$AROUTE_BIN" keys mint --key-id "$KEY_ID" --ttl-days 0 | awk '/^token: /{print $2}')"
       [ -n "$token" ] || die "mint produced no token"
-    else
+    elif [ -n "$mint_ssh" ]; then
       token="$(ssh "$mint_ssh" 'export AR_MASTER_KEY=$(grep -E "^AR_MASTER_KEY=" ~/.config/ar/ar.env | cut -d= -f2); export AR_HTTP_MASTER_KEY=$(grep -E "^AR_HTTP_MASTER_KEY=" ~/.config/ar/ar.env | cut -d= -f2); ~/.local/bin/aroute --config ~/.config/ar/config.yaml keys mint --key-id '"$KEY_ID"' --ttl-days 0' 2>/dev/null | awk '/^token: /{print $2}')"
-      [ -n "$token" ] || die "mint produced no token (local mint failed and the VPS mint over $mint_ssh failed too)"
+      [ -n "$token" ] || die "mint produced no token (local mint failed and the mint over $mint_ssh failed too)"
+    else
+      die "local mint failed and AR_GATE_MINT_SSH is unset — set it (consumers.env) to the host holding the gate master"
     fi
     push "$token"
     printf 'gate-token: minted %s (%s) and pushed to every consumer\n' "$KEY_ID" "$CANONICAL"
@@ -314,7 +341,7 @@ PY
     # on a train and a rotated master read identically to `curl`.
     code="$(curl -s -o /dev/null -m 15 -w '%{http_code}' \
         -H "Authorization: Bearer $token" \
-        https://aroute.redacted-user.com/v1/models 2>/dev/null || true)"
+        "$VERIFY_URL" 2>/dev/null || true)"
     case "$code" in
       200) printf 'the endpoint accepts the canonical token\n' ;;
       000)

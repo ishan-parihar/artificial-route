@@ -99,6 +99,18 @@ pub struct Msg {
     /// an upstream cannot pair the result with the call it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Prior-turn reasoning this message carries, opaquely.
+    ///
+    /// Inbound adapters capture the provider's own reasoning spelling into
+    /// [`ReasoningBlock`]s instead of dropping it (see the module docs on
+    /// `docs/02`'s parity law: a silent drop is the failure this crate exists
+    /// to prevent). Outbound renderers replay a block **only** onto the wire
+    /// it was spelled for — `source_wire` matching the target — and strip it
+    /// everywhere else, so reasoning never leaks across providers while a
+    /// same-wire replay stays byte-faithful. Empty for every message that
+    /// carried none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<ReasoningBlock>,
 }
 
 impl Msg {
@@ -110,8 +122,62 @@ impl Msg {
             media: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning: Vec::new(),
         }
     }
+}
+
+/// What shape a [`ReasoningBlock`]'s payload takes.
+///
+/// The kind is a hint for renderers that must place the payload somewhere
+/// specific (a Gemini `thoughtSignature` belongs on a *part*, an OpenAI
+/// `reasoning_content` is a message field); the payload itself is always the
+/// provider's own spelling, verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningKind {
+    /// Free-text thinking: OpenAI `reasoning_content`, Anthropic `thinking`,
+    /// a Gemini `thought: true` part, a Responses in-content `reasoning` part.
+    Text,
+    /// Structured reasoning entries: OpenRouter `reasoning_details`, a
+    /// Responses `reasoning` item or part.
+    Details,
+    /// An opaque signature binding reasoning to a specific wire part —
+    /// Gemini's `thoughtSignature`.
+    Signature,
+    /// An opaque encrypted blob — Anthropic's `redacted_thinking`.
+    Redacted,
+}
+
+/// One opaque, provider-tagged reasoning carrier on a [`Msg`].
+///
+/// Contract B (ARCH-01 D8): reasoning is never interpreted — `payload` is the
+/// provider's own JSON spelling, stored verbatim so a same-wire replay is
+/// byte-faithful and a cross-wire render can drop it without loss. The tags
+/// exist so the outbound renderers can decide replay-vs-strip without
+/// re-deriving provenance:
+///
+/// * `source_wire` — the inbound dialect the payload is spelled in
+///   (`"openai"`, `"anthropic"`, `"gemini"`, `"responses"`). A renderer
+///   replays a block only when this matches its own wire family.
+/// * `source_provider` — the upstream provider that produced the reasoning,
+///   when the inbound path could name one. Request-side translation sees the
+///   *client's* dialect, not the originating provider, so this is `None` on
+///   the request path today; it is carried so a response-side or
+///   provider-aware caller can tag it without a shape change.
+/// * `kind` — see [`ReasoningKind`].
+/// * `payload` — the provider's spelling, verbatim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReasoningBlock {
+    /// The inbound wire dialect the payload is spelled in.
+    pub source_wire: String,
+    /// The upstream provider that produced the reasoning, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_provider: Option<String>,
+    /// What shape the payload takes.
+    pub kind: ReasoningKind,
+    /// The provider's own spelling of the reasoning, verbatim.
+    pub payload: serde_json::Value,
 }
 
 /// One tool call the model made, carried so a later turn can refer to it.
@@ -135,6 +201,14 @@ pub struct ToolCall {
     /// namespace, does not find it, and refuses the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// Gemini `thoughtSignature` bound to this specific call.
+    ///
+    /// Gemini 3 signs each `functionCall` part and rejects a replayed call
+    /// whose signature is missing or mismatched, so the signature has to
+    /// travel *with the call* — a message-level reasoning block cannot say
+    /// which call it belongs to. `None` on every other wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// One non-text content part, carried across the canonical boundary unchanged.
@@ -492,6 +566,25 @@ fn render_openai_message(msg: &Msg) -> serde_json::Value {
     if !msg.tool_calls.is_empty() {
         let calls = msg.tool_calls.iter().map(openai_tool_call).collect();
         map.insert("tool_calls".to_owned(), serde_json::Value::Array(calls));
+    }
+
+    // Reasoning replays only onto the wire that spelled it: an `openai`-
+    // sourced `reasoning_content` / `reasoning_details` is meaningless — and
+    // on strict upstreams, a 422 — anywhere else, so every other `source_wire`
+    // is stripped here by simply not being read.
+    for block in &msg.reasoning {
+        if block.source_wire != "openai" {
+            continue;
+        }
+        match block.kind {
+            ReasoningKind::Text => {
+                map.insert("reasoning_content".to_owned(), block.payload.clone());
+            }
+            ReasoningKind::Details => {
+                map.insert("reasoning_details".to_owned(), block.payload.clone());
+            }
+            ReasoningKind::Signature | ReasoningKind::Redacted => {}
+        }
     }
     serde_json::Value::Object(map)
 }

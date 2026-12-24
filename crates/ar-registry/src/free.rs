@@ -8,7 +8,7 @@
 //!
 //! # Why the rows are not the answer, and the totals are
 //!
-//! 489 rows across 78 providers describe 77 pool keys, not 489 allowances. Four
+//! 496 rows across 78 providers describe 77 pool keys, not 496 allowances. Four
 //! rows under one `poolKey` are four descriptions of *one* monthly allowance —
 //! Groq's five per-model caps draw on the same quota — so summing rows would
 //! overstate real headroom several times over. [`FreeBudgets::totals`] therefore
@@ -39,7 +39,7 @@
 //! omission is a choice, and the choice is the caller's.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use ar_core::Strng;
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ const FREE_BUDGETS_JSON: &str = include_str!("freeBudgets.json");
 ///
 /// A constant so the count assertion can name the real number rather than a
 /// floor, and so the number a reader quotes is the one the file holds.
-pub const FREE_BUDGET_ROWS: usize = 489;
+pub const FREE_BUDGET_ROWS: usize = 496;
 
 /// The providers the upstream table names, as of this build.
 pub const FREE_BUDGET_PROVIDERS: usize = 78;
@@ -64,7 +64,7 @@ pub const FREE_BUDGET_PROVIDERS: usize = 78;
 /// A literal rather than the file's mtime: a build rewrites timestamps on every
 /// deploy, which would report a months-old table as curated today. Asserted
 /// against [`FreeBudgets::curated_at`] so the two cannot drift.
-pub const FREE_BUDGET_CURATED_AT: &str = "2026-09-12";
+pub const FREE_BUDGET_CURATED_AT: &str = "2026-12-24";
 
 /// Which totals figure a regime's allowance belongs to.
 ///
@@ -511,6 +511,455 @@ pub fn global() -> &'static FreeBudgets {
     TABLE.get_or_init(|| crate::embedded_or_empty("freeBudgets.json", parse()))
 }
 
+// ─── Strict $0 cost verdicts (D6/D7) ────────────────────────────────
+//
+// The question [`FreeBudgets::usable`] answers is "may this proxy spend the
+// documented free quota". The question a `$0`-gated stack asks is narrower
+// and stricter: "is this call *provably* free, right now, with no paid
+// fallback". They diverge exactly where D6/D7 live — a `usable()` row on a
+// provider whose free tier is dead (`mistral`, D10), an OpenRouter SKU
+// without the `:free` suffix, or a model no table describes at all. This
+// section is the second predicate, and it fails closed: anything it cannot
+// prove $0 is not $0.
+// ─────────────────────────────────────────────────────────────────
+
+/// What a `$0`-gated path may conclude about one `(provider, model)` pair.
+///
+/// Three verdicts rather than a bool because the excluded cases are not
+/// interchangeable: `Paid` is a *known* metered or banned target, `Unknown`
+/// is an unproven one, and both are refused — but the report an operator
+/// reads differs. The gate itself only ever admits [`Self::Free`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostClass {
+    /// Verified $0 spend: a usable free-budget row, or the `:free` SKU
+    /// suffix the OpenRouter-compatible gateways (openrouter, kilocode,
+    /// cline) put on their zero-priced models.
+    Free,
+    /// Not $0-eligible: metered, free-tier-dead, ToS-prohibited or
+    /// ToS-avoided, or an OpenRouter SKU without the `:free` suffix —
+    /// OpenRouter bills every non-`:free` id per token, so the absence of
+    /// the suffix *is* the price signal (G34's stale enumeration cannot
+    /// promote one).
+    Paid,
+    /// No metadata proves $0 — a provider or model neither table nor
+    /// naming convention describes. Fail closed: excluded.
+    Unknown,
+    /// An aggregate verdict, not a per-pair one: a combo whose member legs
+    /// do not share one class (free beside paid, or free beside unknown).
+    /// It exists so a `/v1/models` combo row can say "this chain can
+    /// spend" instead of flattening to `unknown` — which would under-report
+    /// a paid leg — or to `paid` — which would over-report a free one.
+    /// The `$0` gate still admits only [`Self::Free`], so `Mixed` is never
+    /// spendable on a `free_only` path.
+    Mixed,
+}
+
+impl CostClass {
+    /// The stable spelling used in catalog metadata and logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Paid => "paid",
+            Self::Unknown => "unknown",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+impl FreeBudgets {
+    /// The strict-$0 verdict for one `(provider, model)` pair.
+    ///
+    /// Order is load-bearing:
+    ///
+    /// 1. **Provider-level dead/prohibited free tier wins.** A quirks
+    ///    `tosTier` of `dead` or `prohibited` means the provider's free
+    ///    lane must not anchor routing at all, so every `freeBudgets.json`
+    ///    row below is stale on arrival — `mistral` is the live case (D10:
+    ///    `AR_KEY_MISTRAL` is a paid key; its five `recurring-monthly`
+    ///    rows predate the paid-only reality).
+    /// 2. **`:free` suffix.** The zero-price convention the OpenRouter-
+    ///    compatible gateways share; it is a property of the SKU name, so
+    ///    it proves $0 even where no budget row exists (kilocode, cline).
+    /// 3. **OpenRouter non-`:free`.** Every other OpenRouter id is metered
+    ///    per token; `auto` inherits the routed model's price, so it is
+    ///    not provably $0 either. `Paid`, not `Unknown`: the billing model
+    ///    is known, the SKU simply is not the free one.
+    /// 4. **The budget row.** `usable()` plus `!gated`: a gated quota is
+    ///    real but not openly spendable, so it cannot prove $0 for an
+    ///    ungated stack. A row that exists but fails `usable()` —
+    ///    `discontinued`, `tos_avoid` — is `Paid`: documented, and not $0.
+    /// 5. **Nothing.** `Unknown`, and the `$0` gate refuses it.
+    #[must_use]
+    pub fn cost_class(&self, provider: &str, model: &str) -> CostClass {
+        if let Some(quirks) = crate::quirks::global().get(provider)
+            && matches!(quirks.tos_tier.as_ref(), "dead" | "prohibited")
+        {
+            return CostClass::Paid;
+        }
+        if model.ends_with(":free") {
+            return CostClass::Free;
+        }
+        if provider == "openrouter" {
+            return CostClass::Paid;
+        }
+        match self.row(provider, model) {
+            Some(row)
+                if row.regime.grants_free_access() && !row.tos_avoid && !row.gated =>
+            {
+                CostClass::Free
+            }
+            Some(_) => CostClass::Paid,
+            None => CostClass::Unknown,
+        }
+    }
+
+    /// Whether a `$0`-gated path may spend on this pair — the whole
+    /// predicate, so a caller cannot half-apply it the way `usable()`
+    /// documents for itself.
+    #[must_use]
+    pub fn strictly_free(&self, provider: &str, model: &str) -> bool {
+        self.cost_class(provider, model) == CostClass::Free
+    }
+}
+
+/// [`FreeBudgets::strictly_free`] against the process-wide table.
+#[must_use]
+pub fn strictly_free(provider: &str, model: &str) -> bool {
+    global().strictly_free(provider, model)
+}
+
+/// [`FreeBudgets::cost_class`] against the process-wide table.
+#[must_use]
+pub fn cost_class(provider: &str, model: &str) -> CostClass {
+    global().cost_class(provider, model)
+}
+
+// ─── Privacy tiers (D5, ARCH-01 D.3) ────────────────────────────────
+//
+// Two tiers, matching the contract: `free-open` for non-sensitive traffic,
+// `zdr` for private traffic that may only touch a provider whose declared
+// data policy forbids training on it. The verdict reads
+// `providerQuirks.json`'s `dataPolicy` — `zero_training` admits, anything
+// else (`logs_or_trains`, blank, unknown provider) fails closed. No
+// provider declares `zero_training` yet, so the `zdr` lane is correctly
+// empty until EXEC-05's quirks data lands; an empty lane is the honest
+// answer, not a bug.
+// ─────────────────────────────────────────────────────────────────
+
+/// The privacy tier a request may be routed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyTier {
+    /// Non-sensitive traffic: every otherwise-eligible provider may serve.
+    #[default]
+    FreeOpen,
+    /// Private traffic: only a `zero_training` provider may see it.
+    Zdr,
+}
+
+impl PrivacyTier {
+    /// The stable spelling used in catalog metadata and `x-ar-decision` notes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FreeOpen => "free_open",
+            Self::Zdr => "zdr",
+        }
+    }
+
+    /// Whether `provider` may serve a request at this tier.
+    ///
+    /// `FreeOpen` admits everything — the open lane's whole point is that
+    /// non-sensitive prompts may go anywhere. `Zdr` admits only a provider
+    /// whose quirks declare `dataPolicy: "zero_training"`; `logs_or_trains`,
+    /// an unset policy, and an unknown provider all fail closed, because
+    /// "we do not know" is not "we know it does not train".
+    #[must_use]
+    pub fn admits(self, provider: &str) -> bool {
+        match self {
+            Self::FreeOpen => true,
+            Self::Zdr => crate::quirks::global()
+                .get(provider)
+                .is_some_and(|q| q.data_policy.as_ref() == "zero_training"),
+        }
+    }
+
+    /// The strongest tier `provider` can serve — catalog metadata (D5).
+    ///
+    /// A card advertises capability, not requirement: `Zdr` only when the
+    /// provider's declared data policy is `zero_training`, else `FreeOpen`.
+    #[must_use]
+    pub fn capability(provider: &str) -> Self {
+        if Self::Zdr.admits(provider) {
+            Self::Zdr
+        } else {
+            Self::FreeOpen
+        }
+    }
+}
+
+// ─── Dynamic model lifecycle (INV-2, ARCH-01 D.2) ───────────────────
+//
+// `lifecycle.rs`'s snapshot answers "has the *vendor* retired this id" — a
+// static, curated fact. This section answers the orthogonal question "has
+// *this deployment* proven this discovered model works": the
+// `candidate → smoke_probe → active → deprecated` machine the free-catalog
+// lane drives. No model ids are named anywhere — the table is keyed by
+// whatever `(provider, model)` the discovery sync observes, which is what
+// keeps a churn list out of the code (INV-2).
+// ─────────────────────────────────────────────────────────────────
+
+/// How long a model may be absent from its provider's upstream listing
+/// before it is `deprecated` (ARCH-01 D.2's `DEPRECATE_AFTER`, 72h).
+pub const LIFECYCLE_DEPRECATE_AFTER_SECS: u64 = 72 * 60 * 60;
+
+/// Consecutive failed smoke probes that deprecate a model (D.2).
+pub const LIFECYCLE_PROBE_FAIL_LIMIT: u32 = 2;
+
+/// Where one discovered model sits in its routing lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLifecycleState {
+    /// Seen in an upstream listing, never probed. The default and the
+    /// fail-closed answer: unproven is not active.
+    #[default]
+    Candidate,
+    /// A bounded smoke probe is scheduled or in flight.
+    SmokeProbe,
+    /// Probe passed within the probe TTL — eligible for primary-free routing.
+    Active,
+    /// Probe failed [`LIFECYCLE_PROBE_FAIL_LIMIT`] times running, or the
+    /// model stayed absent from upstream past [`LIFECYCLE_DEPRECATE_AFTER_SECS`].
+    Deprecated,
+}
+
+impl ModelLifecycleState {
+    /// The stable spelling used in catalog metadata.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::SmokeProbe => "smoke_probe",
+            Self::Active => "active",
+            Self::Deprecated => "deprecated",
+        }
+    }
+
+    /// Whether `self → to` is a legal edge.
+    ///
+    /// Staying put is always legal — syncs and probes re-observe states they
+    /// did not move. The forward chain is `candidate → smoke_probe →
+    /// active → deprecated`, plus the two recoveries the contract implies:
+    /// `active → smoke_probe` (revalidation after the probe TTL) and
+    /// `deprecated → candidate` (the id reappeared upstream, so it earns a
+    /// fresh probe rather than a resurrection).
+    #[must_use]
+    pub fn can_transition(self, to: Self) -> bool {
+        use ModelLifecycleState as S;
+        self == to
+            || matches!(
+                (self, to),
+                (S::Candidate, S::SmokeProbe | S::Deprecated)
+                    | (S::SmokeProbe, S::Candidate | S::Active | S::Deprecated)
+                    | (S::Active, S::SmokeProbe | S::Deprecated)
+                    | (S::Deprecated, S::Candidate)
+            )
+    }
+
+    /// Moves to `to` when the edge is legal.
+    ///
+    /// # Errors
+    /// [`LifecycleTransitionError`] on an illegal jump — `candidate →
+    /// active` skips the probe, `deprecated → active` skips revalidation.
+    pub fn transition(self, to: Self) -> Result<Self, LifecycleTransitionError> {
+        if self.can_transition(to) {
+            Ok(to)
+        } else {
+            Err(LifecycleTransitionError { from: self, to })
+        }
+    }
+}
+
+/// An illegal lifecycle jump, with both ends named for the log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("illegal model lifecycle transition: {from} -> {to}")]
+pub struct LifecycleTransitionError {
+    /// The state the model was in.
+    pub from: ModelLifecycleState,
+    /// The state the caller asked for.
+    pub to: ModelLifecycleState,
+}
+
+impl std::fmt::Display for ModelLifecycleState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What the discovery sync last saw for one `(provider, model)`.
+#[derive(Debug, Default)]
+struct LifecycleEntry {
+    state: ModelLifecycleState,
+    /// Unix seconds of the most recent upstream listing that named the
+    /// model; the deprecation clock reads this, not wall time at sync.
+    last_seen: u64,
+    /// Consecutive failed smoke probes; a pass resets it.
+    probe_failures: u32,
+}
+
+/// Moves `entry.state` to `to` when the edge is legal, else leaves it.
+///
+/// The table only ever asks for edges the machine declares, so a refusal
+/// here means the table's own bookkeeping drifted — keeping the old state
+/// is the fail-closed answer either way.
+fn advance(entry: &mut LifecycleEntry, to: ModelLifecycleState) {
+    if let Ok(next) = entry.state.transition(to) {
+        entry.state = next;
+    }
+}
+
+/// The process-wide dynamic lifecycle table (ARCH-01 D.2).
+///
+/// Keyed by `(provider, model)` exactly as discovery reports them — no id
+/// list lives in code. [`Self::sync_listing`] is the only writer the
+/// discovery loop needs: it records sightings, ages out absentees, and
+/// [`Self::record_probe`] carries the smoke-probe verdicts. Reads
+/// ([`Self::state`]) are what catalog metadata and, later, the primary-free
+/// candidate filter consult.
+#[derive(Debug, Default)]
+pub struct LifecycleTable {
+    inner: Mutex<BTreeMap<(Strng, Strng), LifecycleEntry>>,
+}
+
+/// The process-wide table. Lazy like [`global`]: nothing parses or locks
+/// until the discovery sync or a reader first asks.
+#[must_use]
+pub fn lifecycle_table() -> &'static LifecycleTable {
+    static TABLE: OnceLock<LifecycleTable> = OnceLock::new();
+    TABLE.get_or_init(LifecycleTable::default)
+}
+
+impl LifecycleTable {
+    /// Reconciles one provider's upstream listing against the table.
+    ///
+    /// Every model the listing names is marked seen at `now`: a new id
+    /// enters as [`ModelLifecycleState::Candidate`], a `deprecated` one
+    /// that reappeared returns to `candidate` (it must re-earn `active`
+    /// through a probe), and every other state keeps its place — a listing
+    /// sighting is not a probe verdict. Tracked models of `provider` the
+    /// listing no longer names age toward `deprecated` once
+    /// [`LIFECYCLE_DEPRECATE_AFTER_SECS`] has passed since `last_seen`.
+    /// Providers the sync never names are untouched: their clocks do not
+    /// run on another provider's listing.
+    pub fn sync_listing(&self, provider: &str, models: &[Strng], now: u64) {
+        let Ok(mut table) = self.inner.lock() else {
+            return;
+        };
+        let seen: BTreeSet<&str> = models.iter().map(|m| m.as_ref()).collect();
+        for model in models {
+            let key = (Strng::from(provider), Strng::from(model.as_ref()));
+            match table.get_mut(&key) {
+                Some(entry) => {
+                    entry.last_seen = now;
+                    if entry.state == ModelLifecycleState::Deprecated {
+                        // Rediscovered: back to candidate, failures kept —
+                        // they are consecutive *probe* failures, and a
+                        // sighting is not a probe.
+                        entry.state = ModelLifecycleState::Candidate;
+                    }
+                }
+                None => {
+                    table.insert(
+                        key,
+                        LifecycleEntry {
+                            state: ModelLifecycleState::Candidate,
+                            last_seen: now,
+                            probe_failures: 0,
+                        },
+                    );
+                }
+            }
+        }
+        // Absence pass: any tracked model of this provider the listing no
+        // longer names ages out once its last sighting is past the grace.
+        let stale: Vec<(Strng, Strng)> = table
+            .iter()
+            .filter(|((p, m), e)| {
+                p.as_ref() == provider
+                    && !seen.contains(m.as_ref())
+                    && now.saturating_sub(e.last_seen) > LIFECYCLE_DEPRECATE_AFTER_SECS
+                    && e.state != ModelLifecycleState::Deprecated
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            if let Some(entry) = table.get_mut(&key) {
+                // Every non-deprecated state has a legal edge to
+                // `deprecated`; `can_transition` is the guard, not hope.
+                if let Ok(to) = entry.state.transition(ModelLifecycleState::Deprecated) {
+                    entry.state = to;
+                }
+            }
+        }
+    }
+
+    /// Records one smoke-probe verdict for `(provider, model)`.
+    ///
+    /// A pass promotes through the legal path to `active` (a `deprecated`
+    /// id goes back to `candidate` first — it must re-earn the state).
+    /// A failure counts toward [`LIFECYCLE_PROBE_FAIL_LIMIT`]; the second
+    /// consecutive one deprecates, and a single one parks the model in
+    /// `smoke_probe` — probed, not yet proven, not yet condemned.
+    pub fn record_probe(&self, provider: &str, model: &str, passed: bool, now: u64) {
+        let Ok(mut table) = self.inner.lock() else {
+            return;
+        };
+        let key = (Strng::from(provider), Strng::from(model));
+        let entry = table.entry(key).or_insert(LifecycleEntry {
+            state: ModelLifecycleState::Candidate,
+            last_seen: now,
+            probe_failures: 0,
+        });
+        entry.last_seen = now;
+        if passed {
+            entry.probe_failures = 0;
+            // Walk the legal path to `active`: a `deprecated` id re-earns
+            // through `candidate → smoke_probe` first — a passed probe is
+            // the smoke probe, so the intermediate states are recorded,
+            // not skipped.
+            if entry.state == ModelLifecycleState::Deprecated {
+                advance(entry, ModelLifecycleState::Candidate);
+            }
+            if entry.state == ModelLifecycleState::Candidate {
+                advance(entry, ModelLifecycleState::SmokeProbe);
+            }
+            advance(entry, ModelLifecycleState::Active);
+            return;
+        }
+        entry.probe_failures += 1;
+        let target = if entry.probe_failures >= LIFECYCLE_PROBE_FAIL_LIMIT {
+            ModelLifecycleState::Deprecated
+        } else {
+            ModelLifecycleState::SmokeProbe
+        };
+        if let Ok(to) = entry.state.transition(target) {
+            entry.state = to;
+        }
+    }
+
+    /// The tracked state of `(provider, model)`, or `None` when discovery
+    /// has never named it — untracked is not `candidate`, it is *absent*.
+    #[must_use]
+    pub fn state(&self, provider: &str, model: &str) -> Option<ModelLifecycleState> {
+        let table = self.inner.lock().ok()?;
+        table
+            .get(&(Strng::from(provider), Strng::from(model)))
+            .map(|e| e.state)
+    }
+}
+
 /// Parses the compiled-in table. [`crate::check_embedded`] runs it at boot.
 pub(crate) fn parse() -> Result<FreeBudgets, serde_json::Error> {
     serde_json::from_str(FREE_BUDGETS_JSON)
@@ -951,10 +1400,371 @@ mod tests {
     #[test]
     fn omits_the_unset_fields_from_the_generated_json() {
         // The file is `include_str!`-ed into every binary, so a row that writes
-        // `tosAvoid:false` 489 times is `.rodata` for nothing.
+        // `tosAvoid:false` 496 times is `.rodata` for nothing.
         let json = serde_json::to_string(&row("p", "m", 5, FreeRegime::Keyless, None)).unwrap();
         assert!(!json.contains("tosAvoid"), "{json}");
         assert!(!json.contains("gated"), "{json}");
         assert!(!json.contains("pool"), "{json}");
+    }
+}
+
+#[cfg(test)]
+mod exec04_tests {
+    use super::*;
+
+    // ── strict $0 (D6/D7) ──────────────────────────────────────────
+
+    #[test]
+    fn cost_class_marks_the_shipped_paid_provider_paid_despite_its_rows() {
+        // D10: mistral's `AR_KEY_MISTRAL` is paid. Its five
+        // `recurring-monthly` rows still satisfy `usable()`, so only the
+        // provider-level `tosTier: "dead"` verdict can exclude it — the
+        // exact divergence this predicate exists for.
+        assert!(global().usable("mistral", "mistral-small-latest"));
+        assert_eq!(
+            global().cost_class("mistral", "mistral-small-latest"),
+            CostClass::Paid
+        );
+        assert!(!global().strictly_free("mistral", "mistral-small-latest"));
+    }
+
+    #[test]
+    fn cost_class_admits_the_verified_free_providers() {
+        assert_eq!(
+            global().cost_class("gemini", "gemini-2.5-flash"),
+            CostClass::Free
+        );
+        assert_eq!(
+            global().cost_class("groq", "openai/gpt-oss-120b"),
+            CostClass::Free
+        );
+        // The shipped nvidia `openai/gpt-oss-120b` row was retired in the
+        // Dec-2026 refresh (410 Gone upstream, EXEC-05B); the live NIM trial
+        // rows that replaced it are asserted in
+        // `cost_class_admits_the_dec2026_free_rows`.
+        assert_eq!(
+            global().cost_class("nvidia", "openai/gpt-oss-120b"),
+            CostClass::Unknown
+        );
+    }
+
+    #[test]
+    fn cost_class_admits_the_dec2026_free_rows() {
+        // EXEC-07: verified Dec-2026 free-tier rows only — exact ids, no
+        // wildcards (D7). Gemini rows are the AI Studio free tier
+        // (`free_open`: free-tier content improves Google products outside
+        // EEA/CH/UK, so not `zdr`); nvidia rows are the NIM hosted trial
+        // (`tosTier: eval_only`, which does not trip the dead/prohibited
+        // arm); groq/cline/kilocode legs are the shipped `:free`/budget
+        // rows EXEC-05B probed live.
+        for (provider, model) in [
+            ("gemini", "gemini-helium"),
+            ("gemini", "gemini-3.8-flash"),
+            ("gemini", "gemini-3.6-flash"),
+            ("gemini", "gemini-3.5-flash-lite"),
+            ("gemini", "gemini-3.1-flash-lite"),
+            ("nvidia", "thinkingmachines/inkling-2-small"),
+            ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+            ("nvidia", "qwen/qwen4-35b-a3b"),
+            ("groq", "openai/gpt-oss-120b"),
+            ("cline", "z-ai/glm-5.3:free"),
+            ("kilocode", "prime-intellect/intellect-4:free"),
+        ] {
+            assert_eq!(
+                global().cost_class(provider, model),
+                CostClass::Free,
+                "{provider}/{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn cost_class_keeps_mistral_paid() {
+        // D10: mistral stays `CostClass::Paid` — no free rows were added.
+        for model in ["mistral-5-flash", "mistral-large"] {
+            assert_eq!(
+                global().cost_class("mistral", model),
+                CostClass::Paid,
+                "mistral/{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn cost_class_fails_closed_on_retired_or_unproven_models() {
+        // The Gemini 4 family has NO free tier: no wildcard may promote
+        // them, so they stay `Unknown` and `$0` gates refuse them.
+        for model in ["gemini-4-carbon", "gemini-4-neon", "gemini-4-argon"] {
+            assert_eq!(
+                global().cost_class("gemini", model),
+                CostClass::Unknown,
+                "gemini/{model}"
+            );
+        }
+        // Retired upstream (EXEC-05B): gemma-4-31b-it 410 Gone on NIM,
+        // gemini-2.5-flash-lite 404 for new users — their rows are gone,
+        // so both fail closed as `Unknown`.
+        assert_eq!(
+            global().cost_class("nvidia", "google/gemma-4-31b-it"),
+            CostClass::Unknown
+        );
+        assert_eq!(
+            global().cost_class("gemini", "gemini-2.5-flash-lite"),
+            CostClass::Unknown
+        );
+        // OpenRouter bills every non-`:free` SKU, so a metered id is a
+        // *known* non-free verdict — `Paid`, which `free_only` refuses
+        // identically to `Unknown` (fail closed either way; D6).
+        assert_eq!(
+            global().cost_class("openrouter", "anthropic/claude-sonnet-4"),
+            CostClass::Paid
+        );
+        for (provider, model) in [
+            ("gemini", "gemini-4-carbon"),
+            ("nvidia", "google/gemma-4-31b-it"),
+            ("gemini", "gemini-2.5-flash-lite"),
+        ] {
+            assert!(!global().strictly_free(provider, model), "{provider}/{model}");
+        }
+    }
+
+    #[test]
+    fn cost_class_admits_free_suffix_skus_on_gateways_without_budget_rows() {
+        // kilocode and cline carry no freeBudgets rows at all; the `:free`
+        // suffix is the only $0 proof they have, and it is enough.
+        assert_eq!(
+            global().cost_class("kilocode", "baidu/ernie-5.5-flash-preview:free"),
+            CostClass::Free
+        );
+        assert_eq!(
+            global().cost_class("cline", "google/gemma-4-31b-it:free"),
+            CostClass::Free
+        );
+        // …but their metered SKUs are unproven, so they fail closed.
+        assert_eq!(
+            global().cost_class("kilocode", "anthropic/claude-opus-5"),
+            CostClass::Unknown
+        );
+        assert_eq!(
+            global().cost_class("cline", "moonshotai/kimi-k3"),
+            CostClass::Unknown
+        );
+    }
+
+    #[test]
+    fn cost_class_refuses_openrouter_non_free_skus() {
+        // `liquid/lfm-2.5-2.6b:free` is the $0 SKU; `stealth/ox-alpha` and
+        // `auto` are metered on OpenRouter even though stale budget rows
+        // describe them — the suffix is the price signal, not the row.
+        assert_eq!(
+            global().cost_class("openrouter", "liquid/lfm-2.5-2.6b:free"),
+            CostClass::Free
+        );
+        assert_eq!(
+            global().cost_class("openrouter", "stealth/ox-alpha"),
+            CostClass::Paid
+        );
+        assert_eq!(global().cost_class("openrouter", "auto"), CostClass::Paid);
+    }
+
+    #[test]
+    fn cost_class_fails_closed_on_unknown_cost() {
+        assert_eq!(
+            global().cost_class("no-such-provider", "no-such-model"),
+            CostClass::Unknown
+        );
+        assert_eq!(
+            global().cost_class("gemini", "no-such-model"),
+            CostClass::Unknown
+        );
+    }
+
+    #[test]
+    fn cost_class_marks_dead_and_prohibited_free_tiers_paid() {
+        // ollama-cloud / siliconflow / opencode-zen all declare a tosTier
+        // that forbids the free lane; their budget rows are stale on
+        // arrival, same shape as mistral.
+        for provider in ["ollama-cloud", "siliconflow", "opencode-zen"] {
+            assert_eq!(
+                global().cost_class(provider, "anything"),
+                CostClass::Paid,
+                "{provider} free tier is dead or prohibited"
+            );
+        }
+    }
+
+    #[test]
+    fn cost_class_fixture_table_drives_the_row_arm() {
+        // A fixture keeps the row arm honest without depending on the
+        // shipped table: usable+ungated is Free, discontinued is Paid,
+        // gated is Paid (not openly spendable), absent is Unknown.
+        let mk = |model: &str, regime: FreeRegime| FreeBudgetRow {
+            provider: Strng::from("freeprov"),
+            model: Strng::from(model),
+            monthly_tokens: 100,
+            credit_tokens: 0,
+            regime,
+            pool: None,
+            tos_avoid: false,
+            gated: false,
+        };
+        let mut gated = mk("gated", FreeRegime::RecurringMonthly);
+        gated.gated = true;
+        let t = FreeBudgets {
+            rows: vec![
+                mk("ok", FreeRegime::RecurringMonthly),
+                mk("gone", FreeRegime::Discontinued),
+                gated,
+            ],
+            ..FreeBudgets::default()
+        };
+        assert_eq!(t.cost_class("freeprov", "ok"), CostClass::Free);
+        assert_eq!(t.cost_class("freeprov", "gone"), CostClass::Paid);
+        assert_eq!(t.cost_class("freeprov", "gated"), CostClass::Paid);
+        assert_eq!(t.cost_class("freeprov", "absent"), CostClass::Unknown);
+        assert!(t.strictly_free("freeprov", "ok"));
+        assert!(!t.strictly_free("freeprov", "gone"));
+    }
+
+    // ── privacy tiers (D5) ─────────────────────────────────────────
+
+    #[test]
+    fn zdr_admits_only_zero_training_providers() {
+        // No shipped provider declares `zero_training` yet, so the zdr
+        // lane is empty — the fail-closed answer, not a missing feature.
+        for provider in ["gemini", "groq", "nvidia", "openrouter", "mistral"] {
+            assert!(!PrivacyTier::Zdr.admits(provider), "{provider}");
+        }
+        assert!(!PrivacyTier::Zdr.admits("no-such-provider"));
+    }
+
+    #[test]
+    fn free_open_admits_every_provider() {
+        for provider in ["gemini", "groq", "mistral", "no-such-provider"] {
+            assert!(PrivacyTier::FreeOpen.admits(provider), "{provider}");
+        }
+    }
+
+    #[test]
+    fn capability_reports_the_strongest_tier_a_provider_serves() {
+        assert_eq!(PrivacyTier::capability("gemini"), PrivacyTier::FreeOpen);
+        assert_eq!(
+            PrivacyTier::capability("no-such-provider"),
+            PrivacyTier::FreeOpen
+        );
+    }
+
+    // ── lifecycle machine (INV-2, ARCH-01 D.2) ─────────────────────
+
+    #[test]
+    fn lifecycle_walks_the_candidate_to_deprecated_chain() {
+        use ModelLifecycleState as S;
+        let mut s = S::Candidate;
+        for to in [S::SmokeProbe, S::Active, S::Deprecated] {
+            s = s.transition(to).expect("legal edge");
+        }
+        assert_eq!(s, S::Deprecated);
+    }
+
+    #[test]
+    fn lifecycle_rejects_illegal_jumps() {
+        use ModelLifecycleState as S;
+        // Skipping the probe is the whole point of the machine.
+        assert!(S::Candidate.transition(S::Active).is_err());
+        assert!(S::Candidate.transition(S::SmokeProbe).is_ok());
+        // A deprecated id cannot resurrect straight to active.
+        assert!(S::Deprecated.transition(S::Active).is_err());
+        assert!(S::Deprecated.transition(S::Candidate).is_ok());
+        // Revalidation is the one backward edge active has.
+        assert!(S::Active.transition(S::SmokeProbe).is_ok());
+        assert!(S::Active.transition(S::Candidate).is_err());
+    }
+
+    #[test]
+    fn lifecycle_table_classifies_discovered_models_without_id_lists() {
+        let table = LifecycleTable::default();
+        let now = 1_000_000u64;
+        let models = vec![Strng::from("m-new"), Strng::from("m-old")];
+        table.sync_listing("prov", &models, now);
+        assert_eq!(
+            table.state("prov", "m-new"),
+            Some(ModelLifecycleState::Candidate)
+        );
+        assert_eq!(table.state("prov", "absent"), None);
+
+        // First probe failure parks at smoke_probe; the second deprecates.
+        table.record_probe("prov", "m-new", false, now + 1);
+        assert_eq!(
+            table.state("prov", "m-new"),
+            Some(ModelLifecycleState::SmokeProbe)
+        );
+        table.record_probe("prov", "m-new", false, now + 2);
+        assert_eq!(
+            table.state("prov", "m-new"),
+            Some(ModelLifecycleState::Deprecated)
+        );
+
+        // A pass walks candidate → smoke_probe → active.
+        table.record_probe("prov", "m-old", true, now + 3);
+        assert_eq!(
+            table.state("prov", "m-old"),
+            Some(ModelLifecycleState::Active)
+        );
+    }
+
+    #[test]
+    fn lifecycle_table_deprecates_models_absent_past_the_grace() {
+        let table = LifecycleTable::default();
+        let t0 = 1_000_000u64;
+        table.sync_listing("prov", &[Strng::from("m-gone")], t0);
+        table.sync_listing("prov", &[], t0 + LIFECYCLE_DEPRECATE_AFTER_SECS + 1);
+        assert_eq!(
+            table.state("prov", "m-gone"),
+            Some(ModelLifecycleState::Deprecated)
+        );
+        // Within the grace window an absence is not yet a verdict.
+        let table2 = LifecycleTable::default();
+        table2.sync_listing("prov", &[Strng::from("m-gone")], t0);
+        table2.sync_listing("prov", &[], t0 + LIFECYCLE_DEPRECATE_AFTER_SECS - 1);
+        assert_eq!(
+            table2.state("prov", "m-gone"),
+            Some(ModelLifecycleState::Candidate)
+        );
+    }
+
+    #[test]
+    fn lifecycle_table_rediscovery_returns_deprecated_to_candidate() {
+        let table = LifecycleTable::default();
+        let t0 = 1_000_000u64;
+        table.sync_listing("prov", &[Strng::from("m")], t0);
+        table.record_probe("prov", "m", false, t0 + 1);
+        table.record_probe("prov", "m", false, t0 + 2);
+        assert_eq!(
+            table.state("prov", "m"),
+            Some(ModelLifecycleState::Deprecated)
+        );
+        table.sync_listing("prov", &[Strng::from("m")], t0 + 3);
+        assert_eq!(
+            table.state("prov", "m"),
+            Some(ModelLifecycleState::Candidate),
+            "a relisted id re-earns active through a fresh probe"
+        );
+    }
+
+    #[test]
+    fn lifecycle_table_scopes_absence_per_provider() {
+        let table = LifecycleTable::default();
+        let t0 = 1_000_000u64;
+        table.sync_listing("prov-a", &[Strng::from("m")], t0);
+        // prov-b's listing says nothing about prov-a's models.
+        table.sync_listing(
+            "prov-b",
+            &[Strng::from("other")],
+            t0 + LIFECYCLE_DEPRECATE_AFTER_SECS + 1,
+        );
+        assert_eq!(
+            table.state("prov-a", "m"),
+            Some(ModelLifecycleState::Candidate)
+        );
     }
 }

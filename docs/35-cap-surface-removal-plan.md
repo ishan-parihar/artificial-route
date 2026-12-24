@@ -47,7 +47,7 @@ The sequence is: commit the change → bump the workspace version in
 `Cargo.toml` (`Cargo.toml:7`, currently `0.1.20`) and refresh `Cargo.lock` →
 a `chore(release): vN` commit → an annotated tag `vN` → push `origin main`
 and the tag → `.github/workflows/release.yml` builds and publishes the static
-musl asset → install on the VPS over `ssh edge-node`.
+musl asset → install on the VPS over `ssh edge`.
 
 **Never `scp` a locally built binary to the VPS.** The host's glibc is 2.36
 and a glibc build fails there; the published asset is the only sanctioned
@@ -361,7 +361,7 @@ user sets a cap" to "a token holder sets a cap".
 |---|---|
 | `aroute --version` on the VPS | `aroute 0.1.20` |
 | anonymous `POST http://127.0.0.1:20128/ui/api/keys/mint` | **401** `credential_rejected` |
-| `GET https://aroute.redacted-user.com/ui/` | **404** (the tunnel's `^/ui(/.*)?$` rule is live) |
+| `GET https://aroute.example.test/ui/` | **404** (the tunnel's `^/ui(/.*)?$` rule is live) |
 
 So the blast radius of a panel write today is "**a token holder** sets a cap",
 not "an anonymous browser user sets a cap". The precondition holds, and the
@@ -648,7 +648,7 @@ asserts.
    2026-10-20.** The recon was reading a stale premise. Measured on the VPS
    after the v0.1.20 install: `aroute --version` → `aroute 0.1.20`; an
    anonymous `POST http://127.0.0.1:20128/ui/api/keys/mint` → **401**
-   `credential_rejected`; `GET https://aroute.redacted-user.com/ui/` → **404**.
+   `credential_rejected`; `GET https://aroute.example.test/ui/` → **404**.
    The deployed binary carries the tree's `ui_guard`, and the gate is armed.
    The 2026-10-19 build was the ungated one; that exposure is closed on two
    independent layers (the panel's own gate and the tunnel's ingress rule).
@@ -662,7 +662,7 @@ asserts.
    bearing for the public path — the rule blocks the path before the origin
    sees it. It would become load-bearing the moment the rule is removed to
    publish the panel. The ingress file is
-   `~/.cloudflared/hermes-config.yml`; the `aroute.redacted-user.com` rule
+   `~/.cloudflared/hermes-config.yml`; the `aroute.example.test` rule
    sets only `originRequest.httpHostHeader: 127.0.0.1:20128` and injects no
    header of its own. Not a dependency of this plan; recorded so it is not
    mistaken for one.

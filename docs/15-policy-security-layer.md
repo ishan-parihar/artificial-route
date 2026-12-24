@@ -112,7 +112,7 @@ Tests: refill math (injected clock), per-key isolation, eviction bound, 429 shap
 and recovery after one interval, config round-trip through `ar-config`'s parser.
 
 Gate: `cargo test --workspace`, clippy, live 429-and-recover against
-`free-stack`.
+`primary-free`.
 
 ## Phase 3 — arm the gate we already have
 
@@ -133,7 +133,7 @@ WARNING. ~20 lines plus tests; no port.
 
 Phases ship independently: **1 → 2 → 3**. Each phase carries its own
 `cargo test --workspace` + `clippy --all-targets --all-features --locked --
--D warnings` + `cargo fmt --all` gate, a live smoke against `free-stack`, a
+-D warnings` + `cargo fmt --all` gate, a live smoke against `primary-free`, a
 README section, and an AUDIT-REPORT note closing the relevant gap. Each module
 doc credits its source file — the porting convention this repo already keeps.
 

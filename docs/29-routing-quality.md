@@ -176,7 +176,7 @@ same two targets answered **200** with
 `x-ar-decision: strategy=auto/cheap;outcome=ok;provider=nvidia`. Before F5 that
 combo answered **501 Not Implemented**, naming a strategy this build ships.
 
-**No regression.** The ordinary `small-stack` combo still answers correctly
+**No regression.** The ordinary `quick-stack` combo still answers correctly
 (`provider=kilocode;model=reflection/beam-free;attempts=1`, 717 ms) with the
 full `x-ar-*` header set: decision, usage, cache, compression, model, version,
 tokens in/out, cost, latency and fallback attempts.

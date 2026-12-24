@@ -471,14 +471,14 @@ mod tests {
         let mut parent = empty_parent();
         parent.insert(
             "NEXT_PUBLIC_LIVE_WS_PUBLIC_URL".to_string(),
-            "wss://aroute.redacted-user.com/dash/live-ws".to_string(),
+            "wss://gateway.example.test/dash/live-ws".to_string(),
         );
         let env = LaunchEnv::from_parent(&parent, "/dash");
         assert_eq!(
             env.vars()
                 .get("NEXT_PUBLIC_LIVE_WS_PUBLIC_URL")
                 .map(String::as_str),
-            Some("wss://aroute.redacted-user.com/dash/live-ws")
+            Some("wss://gateway.example.test/dash/live-ws")
         );
     }
 

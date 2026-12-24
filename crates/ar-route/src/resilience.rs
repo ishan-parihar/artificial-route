@@ -339,7 +339,7 @@ pub struct Resilience {
     /// quota lockout recorded against one of them land on all of them.
     ///
     /// The reason this table exists at all: the live config points
-    /// `experiential-labs`, `exp-systemone` and `exp-decisions` at one
+    /// `experiential-labs`, `exp-alpha` and `exp-beta` at one
     /// credential and one 1M-tokens/day pool. The router's quota table is
     /// keyed by `provider:model`, so exhausting the pool through one alias
     /// left the other two aliases open and burning — the recorded
@@ -351,6 +351,18 @@ pub struct Resilience {
     /// and re-deriving it per request would make the answer depend on the
     /// order targets are resolved in.
     pools: Mutex<HashMap<Strng, Strng>>,
+    /// The dispatch base URL each provider id resolves to.
+    ///
+    /// The attempt loop knows a target's provider id but not the URL the
+    /// executor will POST to, and `custom_providers` nodes are named nothing
+    /// the quirks table carries — yet they still talk to a known host
+    /// (`nvidia-alt` → `integrate.api.nvidia.com`). This map is how
+    /// [`quota_boundary_for_target`] inherits a known boundary for them.
+    ///
+    /// Seeded from `ar-server`'s provider table on each resolve: provider
+    /// rows can change under a hot-reloaded config, so the map is refreshed
+    /// rather than frozen at boot, and an identical re-write is a no-op.
+    dispatch_urls: Mutex<HashMap<Strng, Strng>>,
     /// Append-only file every retirement is written to, when armed.
     ///
     /// Retirement is otherwise process-local: a 410'd model is re-discovered
@@ -391,6 +403,7 @@ impl Resilience {
             strikes: Mutex::new(HashMap::new()),
             key_counts: Mutex::new(HashMap::new()),
             pools: Mutex::new(HashMap::new()),
+            dispatch_urls: Mutex::new(HashMap::new()),
             retirement_log: None,
         }
     }
@@ -502,6 +515,37 @@ impl Resilience {
                 pools.insert(Strng::from(*provider), pool.clone());
             }
         }
+    }
+
+    /// Records the base URL `provider` dispatches to.
+    ///
+    /// Idempotent: re-writing the same pair costs one lock and no allocation
+    /// of consequence, which is what lets the request path refresh the map
+    /// against a hot-reloaded config without a "seeded" flag that would go
+    /// stale the moment a `custom_providers` row is added.
+    pub fn mark_dispatch_url(&self, provider: &str, base_url: &str) {
+        if base_url.is_empty() {
+            return;
+        }
+        let mut urls = self
+            .dispatch_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = Strng::from(provider);
+        if urls.get(&id).is_some_and(|u| u.as_ref() == base_url) {
+            return;
+        }
+        urls.insert(id, Strng::from(base_url));
+    }
+
+    /// The base URL last recorded for `provider`, if any.
+    #[must_use]
+    pub(crate) fn dispatch_url_for(&self, provider: &str) -> Option<Strng> {
+        self.dispatch_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(provider)
+            .cloned()
     }
 
     /// The shared billing pool `provider` draws from: its own id when it
@@ -837,9 +881,9 @@ impl Resilience {
     ///
     /// So this walks [`Resilience::pool_members`] and locks **each member's
     /// model of the same name** — not every model on every member. A shared
-    /// quota is shared per model: `exp-systemone` runs one model, and locking
+    /// quota is shared per model: `exp-alpha` runs one model, and locking
     /// `experiential-labs`'s *other* model would retire capacity nothing has
-    /// measured. `exp-systemone`'s own model is the one that draws the same
+    /// measured. `exp-alpha`'s own model is the one that draws the same
     /// shared balance, so it is the one that gets locked.
     ///
     /// Callers pass the model as the *calling* provider spells it, which is
@@ -1500,6 +1544,217 @@ fn model_key(provider: &str, model: &str) -> Strng {
     Strng::from(format!("{provider}\u{1f}{model}"))
 }
 
+// ─── upstream fault classification ─────────────────────────────────
+//
+// The single authoritative answer to *which resilience scope does this
+// failure belong to*. `attempt.rs`'s `classify_status_detailed` decides the
+// *step* — retry, fail over, or abort — from the status and a bounded body
+// scan; everything below decides the *scope* the failure is charged to: key
+// cooldown, model lockout, provider breaker, or outright retirement, plus
+// the two rotation predicates (`breaker_fault`, `is_credential_refusal`,
+// `is_capacity_refusal`) the attempt loop consults before re-asking.
+//
+// Keeping the signal tables and the verdict in this module — beside the
+// tables they charge — is what stops the consumers from drifting: a body
+// phrase that means "the allowance is gone" is written down exactly once,
+// and `classify_fault`, `charge_failure` and any future classifier-table
+// consumer all read the same rows.
+// ─────────────────────────────────────────────────────────────────
+
+/// 402 is a payment-required status: a spent allowance, never a rate limit.
+/// Upstream reads the same way (`combo/quotaExhaustion.ts`'s status arm), and
+/// getting it wrong is expensive — a payment failure re-selected on a 3s
+/// backoff is a hot loop against a provider that cannot serve anyone until
+/// someone is paid.
+pub(crate) const PAYMENT_REQUIRED: u16 = 402;
+/// A refused credential: one key's token is bad, not the endpoint's health.
+pub(crate) const UNAUTHORIZED: u16 = 401;
+pub(crate) const FORBIDDEN: u16 = 403;
+
+/// Rate limit. Also the status that *carries* the quota-vs-throttle split, so
+/// it gets a dedicated constant rather than a bare literal at four sites.
+pub(crate) const RATE_LIMITED: u16 = 429;
+
+/// The endpoint stopped answering in time — provider-side, like a 5xx.
+pub(crate) const REQUEST_TIMEOUT: u16 = 408;
+
+/// 429 bodies that mean the *allowance* is gone, not that the window is full.
+///
+/// A compact slice of upstream's `CREDITS_EXHAUSTED_SIGNALS`. The one that
+/// cannot be dropped is the anchored `"tier has been exhausted"`: a bare
+/// `"has been exhausted"` also appears in Gemini's transient 429 body
+/// ("Resource has been exhausted (e.g. check quota)."), and matching that turns
+/// an RPM blip into a day-long lockout.
+pub(crate) const QUOTA_EXHAUSTED_SIGNALS: &[&str] = &[
+    "insufficient_quota",
+    "insufficient_credits",
+    "billing_hard_limit_reached",
+    "credit balance is too low",
+    "credits exhausted",
+    "insufficient credit",
+    "insufficient balance",
+    "insufficient account balance",
+    "payment required",
+    "exceeded your current quota",
+    "tier has been exhausted",
+    "exhausted all your credits",
+];
+
+/// 4xx bodies meaning the *account* is permanently gone. A compact slice of
+/// upstream's `ACCOUNT_DEACTIVATED_SIGNALS`. Retires the provider: the
+/// credential behind the key is dead, so the provider's other models have
+/// nothing left to fall back to.
+pub(crate) const ACCOUNT_DEACTIVATED_SIGNALS: &[&str] = &[
+    "account_deactivated",
+    "account has been deactivated",
+    "account has been disabled",
+    "account has been suspended",
+    "this service has been disabled",
+    // Groq's own restriction. The account is barred from *every* model on the
+    // provider, and the message says so — the same permanent shape as the
+    // rows above, which is why it belongs here rather than in its own arm.
+    // Measured live 2026-11-29 on 4 of groq's 10 keys: 400
+    // `organization_restricted`, "Organization has been restricted. Please
+    // reach out to support if you believe this was in error."
+    //
+    // Unrecognised, it fell through to `Fault::Transient` and the loop
+    // re-dispatched the same dead key on a 3 s/6 s escalating cooldown, which
+    // is how a chain whose head target is permanently barred reads as
+    // `chain_throttled` rather than "this account needs support".
+    "organization_restricted",
+    "organization has been restricted",
+];
+
+/// 404/410 bodies meaning the *model* is retired. A compact slice of upstream's
+/// `MODEL_PERMANENTLY_UNAVAILABLE_PATTERNS`, as substrings. Such a model fails
+/// on every future request, so a cooldown is just one wasted upstream call per
+/// window — and at volume that reads as abuse to the provider.
+pub(crate) const MODEL_RETIRED_SIGNALS: &[&str] = &[
+    "no longer available",
+    "no longer supported",
+    "end of life",
+    "deprecated",
+    "discontinued",
+];
+
+/// What one failed attempt means for the resilience layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// 5xx, transport, or an auth refusal: the key's cooldown, plus a tick on
+    /// the provider breaker.
+    Transient,
+    /// 429 with no quota language: seconds, not days. Both the key and the
+    /// model take a lockout, at their own widths.
+    Throttled,
+    /// 402, or a 429 whose body says the allowance is gone: a day-boundary
+    /// lockout, and the client is told to come back then.
+    QuotaExhausted,
+    /// Nothing recovers on a timer.
+    Terminal(Terminal),
+}
+
+/// Which scope a terminal body retires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Terminal {
+    /// The account is gone.
+    Provider,
+    /// The model is gone.
+    Model,
+}
+
+/// Whether `status` is evidence about the endpoint rather than the request —
+/// the only failures allowed to tick the provider breaker.
+///
+/// The set is OmniRoute's provider-breaker statuses (408 and 5xx) plus the
+/// two auth refusals, which aroute keeps because it has no per-credential
+/// cooldown at this layer: for a single-credential provider a revoked key
+/// takes the whole endpoint down, and the breaker is what stops every model
+/// on it paying one upstream call per request forever. Every other 4xx —
+/// 404, 405, 409, 413, 415, 422 — is a verdict on *this request*: the model
+/// lockout already scopes it, and a breaker that counted it would open on a
+/// client's bad input rather than a sick provider.
+#[must_use]
+pub(crate) fn breaker_fault(status: u16) -> bool {
+    status == UNAUTHORIZED || status == FORBIDDEN || status == REQUEST_TIMEOUT || status >= 500
+}
+
+/// Whether `status` is a refusal of *one credential* rather than of the
+/// request or the endpoint — the set the executor's per-key cooldowns
+/// already charge (401/403 auth strikes, 429 throttle backoff) plus 402,
+/// whose spent allowance is likewise per-account. The attempt loop re-asks
+/// the same target on these while a sibling credential can still serve —
+/// OmniRoute's per-connection retry inside `executeTargetAttempt.ts`, which
+/// is what "try every key, then the next model" means. 5xx joins them via
+/// [`is_capacity_refusal`]; every other status convicts the request (other
+/// 4xx), the endpoint (408, transport), or is terminal, and rotating keys
+/// would only re-spend it.
+#[must_use]
+pub(crate) fn is_credential_refusal(status: u16) -> bool {
+    matches!(
+        status,
+        UNAUTHORIZED | PAYMENT_REQUIRED | FORBIDDEN | RATE_LIMITED
+    )
+}
+
+/// Whether `status` is a 5xx a *sibling credential* might survive — the
+/// capacity half of the credential-rollback set. A per-account queue-full
+/// (nvidia's 503 `queue max_wait_ms limit reached`) or a flaky upstream
+/// 500/502 is exactly what another key on the same provider can answer, so
+/// the loop re-asks the same target on these too, bounded by the same pool
+/// budget. The provider breaker still ticks (`breaker_fault` is unchanged):
+/// rotation absorbs per-account capacity first, and a genuinely
+/// endpoint-wide outage opens the circuit as before. Request-shaped 4xx —
+/// including 422 — stay out: they convict the request, and rotating keys
+/// would only re-spend the verdict. Transport-synthesized 502s never reach
+/// this check: their verdict is marked `from_upstream: false`, because a
+/// dead socket is the endpoint's problem and no credential can fix it.
+#[must_use]
+pub(crate) fn is_capacity_refusal(status: u16) -> bool {
+    status >= 500
+}
+
+/// Splits a failover into the scope it has to be charged to.
+///
+/// Order is load-bearing. Terminal is tested first, because a 401 carrying
+/// `"account has been deactivated"` would otherwise be charged to the key as an
+/// auth refusal and re-probed for the next thirty minutes on a credential that
+/// is gone forever. Then 402, which is unconditionally a spent allowance. Then
+/// the 429 body split, which is the only place the two throttles diverge.
+#[must_use]
+pub(crate) fn classify_fault(status: u16, body: &str) -> Fault {
+    let lower = body.to_ascii_lowercase();
+    if let Some(scope) = classify_terminal(&lower) {
+        return Fault::Terminal(scope);
+    }
+    if status == PAYMENT_REQUIRED
+        || (status == RATE_LIMITED && QUOTA_EXHAUSTED_SIGNALS.iter().any(|s| lower.contains(s)))
+    {
+        return Fault::QuotaExhausted;
+    }
+    if status == RATE_LIMITED {
+        return Fault::Throttled;
+    }
+    Fault::Transient
+}
+
+/// Which scope a terminal body retires, if it is terminal at all.
+///
+/// The account check runs first and wins: an account that has been deactivated
+/// takes its models with it, so retiring one model would leave the rest
+/// dispatching into the same wall.
+fn classify_terminal(lower: &str) -> Option<Terminal> {
+    if ACCOUNT_DEACTIVATED_SIGNALS
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return Some(Terminal::Provider);
+    }
+    MODEL_RETIRED_SIGNALS
+        .iter()
+        .any(|s| lower.contains(s))
+        .then_some(Terminal::Model)
+}
+
 /// Base cooldown for a quota-exhausted lockout: until the next UTC midnight.
 ///
 /// Upstream's `getMsUntilTomorrow()`. A day boundary is the honest reading of
@@ -1508,16 +1763,31 @@ fn model_key(provider: &str, model: &str) -> Strng {
 /// boundary needs only the epoch read, so no calendar dependency comes with it.
 #[must_use]
 pub fn quota_cooldown() -> Duration {
-    // Tests run this on threads that share a process, so the override is
-    // thread-local: a global would leak one test's clock into another's.
-    #[cfg(test)]
-    if let Some(fixed) = QUOTA_COOLDOWN_OVERRIDE.with(|c| c.get()) {
-        return fixed;
-    }
-    let secs = SystemTime::now()
+    quota_cooldown_at(quota_now_secs())
+}
+
+/// The wall clock every quota boundary reads.
+///
+/// One seam for all of them: a test that pins the instant gets the same
+/// `now` whether the provider resets at UTC midnight, Pacific midnight, or
+/// a month boundary — which is what makes a `gemini` cooldown assertion
+/// deterministic at any hour the suite runs.
+#[cfg(test)]
+fn quota_now_secs() -> u64 {
+    QUOTA_COOLDOWN_OVERRIDE.with(|c| c.get()).unwrap_or_else(system_now_secs)
+}
+
+/// The production half of [`quota_now_secs`].
+#[cfg(not(test))]
+fn quota_now_secs() -> u64 {
+    system_now_secs()
+}
+
+/// Seconds since the Unix epoch, `0` when the clock predates it.
+fn system_now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    quota_cooldown_at(secs)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Where a test run pretends it is when it asks for the day-lockout.
@@ -1530,19 +1800,20 @@ pub(crate) const NOON_TEST: u64 = 12 * 60 * 60;
 
 #[cfg(test)]
 thread_local! {
-    static QUOTA_COOLDOWN_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static QUOTA_COOLDOWN_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Pins [`quota_cooldown`] for the current thread until the guard drops.
+/// Pins the instant every quota boundary reads for the current thread
+/// until the guard drops.
 ///
 /// `# Panics` never: it restores the previous value, so nested use is safe.
 #[cfg(test)]
-pub(crate) struct QuotaClockGuard(Option<Duration>);
+pub(crate) struct QuotaClockGuard(Option<u64>);
 
 #[cfg(test)]
 impl QuotaClockGuard {
     pub(crate) fn fixed(at: u64) -> Self {
-        let previous = QUOTA_COOLDOWN_OVERRIDE.with(|c| c.replace(Some(quota_cooldown_at(at))));
+        let previous = QUOTA_COOLDOWN_OVERRIDE.with(|c| c.replace(Some(at)));
         Self(previous)
     }
 }
@@ -1565,6 +1836,274 @@ fn quota_cooldown_at(unix_secs: u64) -> Duration {
     Duration::from_secs(DAY - unix_secs % DAY)
 }
 
+// ─── Pacific-midnight quota boundary ────────────────────────────────
+//
+// `America/Los_Angeles` next-midnight, DST-aware, in pure Rust — deliberately
+// *not* `jiff`. The workspace already locks `jiff` 1.0.3 (via `rmcp`) with
+// `default-features = false`: no bundled tzdb, so a `TimeZone::get(
+// "America/Los_Angeles")` would read `/usr/share/zoneinfo`, which a static
+// musl build does not have. `tzdb-bundle-always` would fix that by embedding
+// the whole IANA database — on the order of a megabyte of `.rodata` — to
+// answer one zone's question. The US Pacific rule has been fixed by federal
+// law since the 2007 Energy Policy Act — DST starts the second Sunday of
+// March at 02:00 local standard time and ends the first Sunday of November
+// at 02:00 local daylight time — so the honest implementation is the rule
+// itself: no deps, correct on every target including musl-static.
+//
+// The verified consumer is Gemini's free tier, whose daily quota resets at
+// midnight Pacific (AI Studio rate-limit docs, RES-01); `providerQuirks.json`
+// carries `quotaReset: "pacific_midnight"` for it. Wiring a provider's
+// declared `quota_reset` to [`QuotaBoundary::cooldown`] needs the
+// `ar-registry` edge `ar-route` does not yet have — that lands with the
+// EXEC-04/05 profile plumbing; until then this is the tested primitive they
+// call.
+// ─────────────────────────────────────────────────────────────────
+
+const SECS_PER_DAY: i64 = 24 * 60 * 60;
+/// PST = UTC-8.
+const PACIFIC_STANDARD_OFFSET: i64 = -8 * 60 * 60;
+/// PDT = UTC-7.
+const PACIFIC_DAYLIGHT_OFFSET: i64 = -7 * 60 * 60;
+
+/// Days since 1970-01-01 for a proleptic-Gregorian civil date — Howard
+/// Hinnant's `days_from_civil`, valid for every year this proxy will see.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of [`days_from_civil`]: `(year, month, day)` for a day count.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Day-of-month of the `n`th `weekday` (0 = Sunday) in `y`-`m`.
+fn nth_weekday_of_month(y: i64, m: u32, weekday: u32, n: u32) -> u32 {
+    // 1970-01-01 was a Thursday: `(days + 4) mod 7` is the weekday, Sunday = 0.
+    let first_dow = (days_from_civil(y, m, 1) + 4).rem_euclid(7) as u32;
+    let first = 1 + (weekday + 7 - first_dow) % 7;
+    first + 7 * (n - 1)
+}
+
+/// UTC instant of the spring-forward: second Sunday of March, 02:00 PST =
+/// 10:00 UTC that day.
+fn dst_start_utc(y: i64) -> i64 {
+    days_from_civil(y, 3, nth_weekday_of_month(y, 3, 0, 2)) * SECS_PER_DAY + 10 * 60 * 60
+}
+
+/// UTC instant of the fall-back: first Sunday of November, 02:00 PDT =
+/// 09:00 UTC that day.
+fn dst_end_utc(y: i64) -> i64 {
+    days_from_civil(y, 11, nth_weekday_of_month(y, 11, 0, 1)) * SECS_PER_DAY + 9 * 60 * 60
+}
+
+/// Whether `unix_secs` falls inside US Pacific daylight time.
+fn pacific_is_dst(unix_secs: u64) -> bool {
+    // The Pacific year containing `t` is the civil year of `t - 8h`; it can
+    // only be off by one within hours of New Year, and the transitions it
+    // selects between are in March and November — checking the three
+    // adjacent years covers every edge.
+    let approx = (unix_secs as i64 - 8 * 60 * 60).div_euclid(SECS_PER_DAY);
+    let (y, _, _) = civil_from_days(approx);
+    (y - 1..=y + 1).any(|yy| {
+        let t = unix_secs as i64;
+        t >= dst_start_utc(yy) && t < dst_end_utc(yy)
+    })
+}
+
+/// The Unix instant of the first Pacific midnight strictly after
+/// `unix_secs`.
+///
+/// Local midnight is computed on the wall clock and resolved back to UTC
+/// under each candidate offset. The transitions happen at 02:00 local —
+/// 09:00/10:00 UTC — so a midnight is never inside a gap or an overlap, and
+/// the two candidate instants (07:00 and 08:00 UTC) always sit at least an
+/// hour clear of either transition: exactly one offset is consistent.
+fn pacific_midnight_after(unix_secs: u64) -> u64 {
+    let offset = if pacific_is_dst(unix_secs) {
+        PACIFIC_DAYLIGHT_OFFSET
+    } else {
+        PACIFIC_STANDARD_OFFSET
+    };
+    let local = unix_secs as i64 + offset;
+    let naive = (local.div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+    for cand in [PACIFIC_STANDARD_OFFSET, PACIFIC_DAYLIGHT_OFFSET] {
+        let utc = naive - cand;
+        if utc >= 0 && pacific_is_dst(utc as u64) == (cand == PACIFIC_DAYLIGHT_OFFSET) {
+            return utc as u64;
+        }
+    }
+    // Unreachable — midnight always exists and exactly one offset is
+    // consistent — but a wrong answer here must fail toward the longer wait,
+    // never toward zero.
+    (naive + 8 * 60 * 60).max(0) as u64
+}
+
+/// Base cooldown for a quota-exhausted lockout on a Pacific-midnight
+/// provider: until the next `America/Los_Angeles` midnight.
+///
+/// Same contract as [`quota_cooldown`], different wall clock: the boundary
+/// lands at 08:00 UTC in winter (PST) and 07:00 UTC in summer (PDT), and the
+/// day containing a transition is 23 or 25 hours long — the arithmetic is
+/// the US DST rule, not a fixed UTC-8.
+#[must_use]
+pub fn pacific_midnight_cooldown() -> Duration {
+    pacific_midnight_cooldown_at(quota_now_secs())
+}
+
+/// The Pacific day-lockout arithmetic, given a Unix timestamp — the
+/// [`pacific_midnight_cooldown`] twin of [`quota_cooldown_at`].
+fn pacific_midnight_cooldown_at(unix_secs: u64) -> Duration {
+    // `saturating_sub` covers inputs past `i64::MAX` (where the civil-date
+    // math saturates to 0); `.max(1)` keeps the never-zero contract the UTC
+    // variant holds — a lockout of zero would fail open.
+    Duration::from_secs(pacific_midnight_after(unix_secs).saturating_sub(unix_secs).max(1))
+}
+
+/// The Unix instant of the first day of next month, 00:00 UTC, strictly
+/// after `unix_secs`.
+///
+/// Same civil-date math as the Pacific boundary: the month boundary needs
+/// no clock beyond the epoch read, and "strictly after" falls out of
+/// asking for the *next* month's first day rather than the current one's.
+fn monthly_boundary_after(unix_secs: u64) -> u64 {
+    let days = unix_secs.div_euclid(SECS_PER_DAY as u64) as i64;
+    let (y, m, _) = civil_from_days(days);
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    days_from_civil(ny, nm, 1)
+        .saturating_mul(SECS_PER_DAY)
+        .max(0) as u64
+}
+
+/// The month-boundary lockout arithmetic, given a Unix timestamp.
+fn monthly_cooldown_at(unix_secs: u64) -> Duration {
+    Duration::from_secs(
+        monthly_boundary_after(unix_secs)
+            .saturating_sub(unix_secs)
+            .max(1),
+    )
+}
+
+/// Which wall clock a provider's quota windows reset against — the
+/// boundary [`QuotaBoundary::cooldown`] computes the wait to.
+///
+/// The vocabulary is `providerQuirks.json`'s `quotaReset`, mapped by
+/// [`quota_boundary_for_target`]: `utc_midnight`, `pacific_midnight`,
+/// `rolling_24h`, `monthly`, `rpm_daily`. `Unknown` and absent entries
+/// land on [`Self::UtcMidnight`] — the historical behaviour, and the
+/// fail-safe direction (a too-long wait costs a delayed retry; a
+/// too-short one re-spends the refusal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaBoundary {
+    /// Next 00:00 UTC — [`quota_cooldown`].
+    UtcMidnight,
+    /// Next 00:00 `America/Los_Angeles`, DST-aware —
+    /// [`pacific_midnight_cooldown`].
+    PacificMidnight,
+    /// A rolling 24 hours from the charge — `rolling_24h`, NVIDIA's
+    /// observed 429 soft-lock shape. Flat rather than anchored: the
+    /// lockout itself is the anchor, since nothing re-dispatches against
+    /// the model until it expires.
+    Rolling24h,
+    /// Next month boundary, 00:00 UTC — `monthly`.
+    Monthly,
+    /// `rpm_daily`: the *daily* leg resets at UTC midnight, so a
+    /// quota-exhausted verdict waits for it. The per-minute leg is a
+    /// throttle, not a spent allowance — `classify_fault` routes those
+    /// 429s to `Fault::Throttled` and its short lockout, which is where
+    /// the rolling-minute window belongs.
+    RpmDaily,
+}
+
+/// Seconds in the rolling-24h window.
+const ROLLING_24H_SECS: u64 = 24 * 60 * 60;
+
+impl QuotaBoundary {
+    /// Time until this boundary's next reset, from now.
+    #[must_use]
+    pub fn cooldown(self) -> Duration {
+        // `UtcMidnight` keeps calling `quota_cooldown` itself: it is the
+        // historical entry point the tests and docs name, and routing the
+        // arm through it keeps one caller of record for the default.
+        match self {
+            Self::UtcMidnight => quota_cooldown(),
+            _ => self.cooldown_at(quota_now_secs()),
+        }
+    }
+
+    /// The same answer pinned to `unix_secs` — the testable half of
+    /// [`Self::cooldown`], mirroring `quota_cooldown_at`.
+    #[must_use]
+    pub fn cooldown_at(self, unix_secs: u64) -> Duration {
+        match self {
+            Self::UtcMidnight | Self::RpmDaily => quota_cooldown_at(unix_secs),
+            Self::PacificMidnight => pacific_midnight_cooldown_at(unix_secs),
+            Self::Rolling24h => Duration::from_secs(ROLLING_24H_SECS),
+            Self::Monthly => monthly_cooldown_at(unix_secs),
+        }
+    }
+}
+
+/// The [`QuotaBoundary`] a provider's declared `quotaReset` implies.
+///
+/// Consulted by `attempt.rs`'s `charge_failure` when a quota-exhausted
+/// verdict lands, so `gemini` waits for Pacific midnight (DST-aware),
+/// `groq` for the UTC-midnight daily leg of its `rpm_daily` pair, and
+/// `nvidia` for its rolling day — with no per-provider branch in the
+/// charge path itself.
+///
+/// The provider-id-plus-URL lookup the charge site uses, for providers the
+/// quirks table does not name — a `None` URL is the historical
+/// `UtcMidnight` default.
+///
+/// A `custom_providers` node — `nvidia-alt` pointing at
+/// `integrate.api.nvidia.com` — carries no quirks row of its own, but it
+/// talks to a host one does. When the provider id has no quirks entry at
+/// all, the longest `base_url` substring match inherits that host's
+/// `quotaReset`, the same rule
+/// [`ar_registry::quirks::QuirkCatalog::reasoning_message_policy_for_base_url`]
+/// already applies to reasoning policies. A provider the table *does* name
+/// keeps its own declaration even when that is `utc_midnight`: an explicit
+/// row is a fact, a URL guess is not.
+pub(crate) fn quota_boundary_for_target(
+    provider: &str,
+    base_url: Option<&str>,
+) -> QuotaBoundary {
+    use ar_registry::quirks::QuotaReset;
+    let catalog = ar_registry::quirks::global();
+    let quirks = catalog.get(provider).or_else(|| {
+        let url = base_url?.to_ascii_lowercase();
+        catalog
+            .iter()
+            .filter(|(_, q)| !q.base_url.is_empty() && url.contains(q.base_url.as_ref()))
+            .max_by_key(|(_, q)| q.base_url.len())
+            .map(|(_, q)| q)
+    });
+    match quirks.map(|q| q.quota_reset) {
+        Some(QuotaReset::PacificMidnight) => QuotaBoundary::PacificMidnight,
+        Some(QuotaReset::Rolling24h) => QuotaBoundary::Rolling24h,
+        Some(QuotaReset::Monthly) => QuotaBoundary::Monthly,
+        Some(QuotaReset::RpmDaily) => QuotaBoundary::RpmDaily,
+        // `UtcMidnight` and `Unknown` (a spelling this build does not
+        // know) both keep the historical default.
+        _ => QuotaBoundary::UtcMidnight,
+    }
+}
+
 impl Default for Resilience {
     fn default() -> Self {
         Self::new()
@@ -1577,7 +2116,8 @@ mod tests {
 
     use super::{
         BreakerClass, BreakerState, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, LockReason,
-        NOON_TEST, QUOTA_COOLDOWN_CAP, QuotaClockGuard, Resilience, Strng, quota_cooldown,
+        NOON_TEST, QUOTA_COOLDOWN_CAP, QuotaClockGuard, Resilience, Strng,
+        pacific_midnight_after, pacific_midnight_cooldown_at, quota_cooldown,
         quota_cooldown_at,
     };
 
@@ -1606,6 +2146,65 @@ mod tests {
         assert_eq!(quota_cooldown_at(NOON), Duration::from_secs(12 * 60 * 60));
         // Never zero and never negative: a lockout of zero would fail open.
         assert!(quota_cooldown_at(u64::MAX) > Duration::ZERO);
+    }
+
+    // Pacific-midnight boundary, 2026 dates (US DST: Mar 8 / Nov 1, 2026).
+    // Times are UTC; each pair brackets the 00:00 Pacific instant it names.
+
+    #[test]
+    fn pacific_midnight_waits_for_8am_utc_in_winter() {
+        // PST is UTC-8: 00:00 Pacific on Jan 16 is 08:00 UTC.
+        assert_eq!(pacific_midnight_after(1_768_478_400), 1_768_550_400); // Jan 15 12:00 -> Jan 16 08:00 UTC
+        assert_eq!(
+            pacific_midnight_cooldown_at(1_768_478_400),
+            Duration::from_secs(20 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn pacific_midnight_waits_for_7am_utc_in_summer() {
+        // PDT is UTC-7: 00:00 Pacific on Jul 16 is 07:00 UTC.
+        assert_eq!(pacific_midnight_after(1_784_116_800), 1_784_185_200); // Jul 15 12:00 -> Jul 16 07:00 UTC
+        assert_eq!(
+            pacific_midnight_cooldown_at(1_784_116_800),
+            Duration::from_secs(19 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn pacific_midnight_spans_a_23_hour_spring_forward_day() {
+        // Mar 8 2026 is the 23-hour Pacific day: midnight Mar 8 is 08:00 UTC
+        // (PST), midnight Mar 9 is 07:00 UTC (PDT) — 23 hours apart.
+        let midnight_mar8 = 1_772_956_800; // 2026-03-08 08:00 UTC
+        let midnight_mar9 = 1_773_039_600; // 2026-03-09 07:00 UTC
+        assert_eq!(midnight_mar9 - midnight_mar8, 23 * 60 * 60);
+        // Just after the Mar 8 midnight, the next boundary is Mar 9's.
+        assert_eq!(pacific_midnight_after(midnight_mar8 + 1), midnight_mar9);
+        // And from before it, the same answer.
+        assert_eq!(pacific_midnight_after(midnight_mar8 - 1), midnight_mar8);
+    }
+
+    #[test]
+    fn pacific_midnight_spans_a_25_hour_fall_back_day() {
+        // Nov 1 2026 is the 25-hour Pacific day: midnight Nov 1 is 07:00 UTC
+        // (PDT), midnight Nov 2 is 08:00 UTC (PST) — 25 hours apart.
+        let midnight_nov1 = 1_793_516_400; // 2026-11-01 07:00 UTC
+        let midnight_nov2 = 1_793_606_400; // 2026-11-02 08:00 UTC
+        assert_eq!(midnight_nov2 - midnight_nov1, 25 * 60 * 60);
+        assert_eq!(pacific_midnight_after(midnight_nov1 + 1), midnight_nov2);
+        assert_eq!(pacific_midnight_after(midnight_nov1 - 1), midnight_nov1);
+    }
+
+    #[test]
+    fn pacific_midnight_is_never_zero_and_tracks_the_rule() {
+        // Same contract as the UTC variant: no instant may wait zero.
+        assert!(pacific_midnight_cooldown_at(u64::MAX) > Duration::ZERO);
+        // Every instant lands strictly inside (0, 25h]: a Pacific day is at
+        // most 25 hours long.
+        for t in [0, 1_772_956_800, 1_793_516_400, 1_784_116_800, u64::MAX] {
+            let d = pacific_midnight_cooldown_at(t).as_secs();
+            assert!((1..=25 * 60 * 60).contains(&d), "t={t} d={d}");
+        }
     }
 
     #[test]
@@ -2261,17 +2860,17 @@ mod tests {
     #[test]
     fn three_aliases_over_one_credential_form_one_pool() {
         let r = Resilience::new();
-        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
-        for alias in ["experiential-labs", "exp-systemone", "exp-decisions"] {
+        r.mark_pool(&["experiential-labs", "exp-alpha", "exp-beta"]);
+        for alias in ["experiential-labs", "exp-alpha", "exp-beta"] {
             assert_eq!(
                 r.pool_of(alias).as_ref(),
                 "experiential-labs",
                 "every alias reports the same account"
             );
         }
-        assert_eq!(r.pool_members("exp-decisions").len(), 3);
+        assert_eq!(r.pool_members("exp-beta").len(), 3);
         assert!(
-            r.pool_members("exp-decisions")
+            r.pool_members("exp-beta")
                 .contains(&Strng::from("experiential-labs")),
             "the naming member is in its own pool"
         );
@@ -2311,18 +2910,18 @@ mod tests {
     #[test]
     fn a_spent_shared_allowance_cools_every_alias() {
         let r = Resilience::new();
-        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
+        r.mark_pool(&["experiential-labs", "exp-alpha", "exp-beta"]);
 
         // Only one alias is charged, through the pool-scoped lock.
         let applied = r.lock_pool_models(
-            "exp-systemone",
+            "exp-alpha",
             "gpt-6-luna",
             LockReason::QuotaExhausted,
             quota_cooldown(),
         );
         assert!(applied > Duration::ZERO);
 
-        for alias in ["experiential-labs", "exp-systemone", "exp-decisions"] {
+        for alias in ["experiential-labs", "exp-alpha", "exp-beta"] {
             assert!(
                 r.is_cooling_for(alias, "gpt-6-luna"),
                 "{alias} shares the exhausted pool and must not be dispatched"
@@ -2342,7 +2941,7 @@ mod tests {
     #[test]
     fn a_pool_arm_never_cools_a_sibling_model() {
         let r = Resilience::new();
-        r.mark_pool(&["experiential-labs", "exp-systemone"]);
+        r.mark_pool(&["experiential-labs", "exp-alpha"]);
         r.lock_pool_models(
             "experiential-labs",
             "gpt-6-luna",
@@ -2351,7 +2950,7 @@ mod tests {
         );
 
         assert!(!r.is_cooling_for("experiential-labs", "deepseek-v4.1-flash"));
-        assert!(!r.is_cooling_for("exp-systemone", "systemone"));
+        assert!(!r.is_cooling_for("exp-alpha", "systemone"));
     }
 
     /// The gate's pool arm, on the path where the *lock* is not the thing that
@@ -2366,10 +2965,10 @@ mod tests {
     #[test]
     fn the_gate_answers_unusable_for_a_pool_sibling_a_member_locked() {
         let r = Resilience::new();
-        r.mark_pool(&["experiential-labs", "exp-systemone", "exp-decisions"]);
+        r.mark_pool(&["experiential-labs", "exp-alpha", "exp-beta"]);
         // A lock on one alias only, as a plain model-scoped lock makes it.
         r.lock_model(
-            "exp-systemone",
+            "exp-alpha",
             "gpt-6-luna",
             LockReason::Throttled,
             Duration::from_secs(60),
@@ -2379,6 +2978,160 @@ mod tests {
             r.is_cooling_for("experiential-labs", "gpt-6-luna"),
             "the alias's own row is clean, so only the pool arm reports it unusable"
         );
-        assert!(r.is_cooling_for("exp-decisions", "gpt-6-luna"));
+        assert!(r.is_cooling_for("exp-beta", "gpt-6-luna"));
+    }
+}
+
+#[cfg(test)]
+mod exec04_tests {
+    use std::time::Duration;
+
+    use super::{
+        QuotaBoundary, QuotaClockGuard, NOON_TEST, civil_from_days, days_from_civil,
+        monthly_boundary_after, pacific_midnight_cooldown_at, quota_boundary_for_target,
+        quota_cooldown_at,
+    };
+
+    /// Noon UTC: the instant every boundary assertion below pins to, so a
+    /// run at 23:59 cannot land inside the last-hour-of-day trap the guard
+    /// exists for.
+    const NOON: u64 = NOON_TEST;
+
+    #[test]
+    fn quota_boundary_for_target_maps_the_shipped_quota_reset_spellings() {
+        // providerQuirks.json as shipped: gemini pacific_midnight, groq
+        // rpm_daily, nvidia rolling_24h; everything else keeps UTC.
+        assert_eq!(quota_boundary_for_target("gemini", None), QuotaBoundary::PacificMidnight);
+        assert_eq!(quota_boundary_for_target("groq", None), QuotaBoundary::RpmDaily);
+        assert_eq!(quota_boundary_for_target("nvidia", None), QuotaBoundary::Rolling24h);
+        assert_eq!(quota_boundary_for_target("openrouter", None), QuotaBoundary::UtcMidnight);
+        assert_eq!(quota_boundary_for_target("no-such-provider", None), QuotaBoundary::UtcMidnight);
+    }
+
+    #[test]
+    fn quota_boundary_for_target_inherits_the_dispatch_hosts_boundary() {
+        // `nvidia-alt` is a custom_providers id the quirks table does
+        // not carry; its base URL is nvidia's, so it inherits rolling_24h.
+        assert_eq!(
+            quota_boundary_for_target(
+                "nvidia-alt",
+                Some("https://integrate.api.nvidia.com/v1"),
+            ),
+            QuotaBoundary::Rolling24h
+        );
+        // An unmatched host keeps the default, and a named provider keeps
+        // its own declaration even when the URL would say otherwise.
+        assert_eq!(
+            quota_boundary_for_target("exp-beta", Some("https://api.experientiallabs.ai")),
+            QuotaBoundary::UtcMidnight
+        );
+        assert_eq!(
+            quota_boundary_for_target("openrouter", Some("https://integrate.api.nvidia.com")),
+            QuotaBoundary::UtcMidnight,
+            "a quirks-named provider's own row wins over the URL"
+        );
+        assert_eq!(
+            quota_boundary_for_target("no-such-provider", None),
+            QuotaBoundary::UtcMidnight
+        );
+    }
+
+    #[test]
+    fn rolling24h_is_a_flat_day_from_the_charge() {
+        assert_eq!(
+            QuotaBoundary::Rolling24h.cooldown_at(NOON),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        // Same answer at any instant: the window is rolling, not a boundary.
+        assert_eq!(
+            QuotaBoundary::Rolling24h.cooldown_at(0),
+            Duration::from_secs(24 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn monthly_waits_for_the_next_month_boundary() {
+        // 2026-07-15 12:00 UTC -> 2026-08-01 00:00 UTC: 16.5 days.
+        let jul15_noon = days_from_civil(2026, 7, 15) as u64 * 86_400 + 12 * 60 * 60;
+        let boundary = monthly_boundary_after(jul15_noon);
+        let (y, m, d) = civil_from_days((boundary / 86_400) as i64);
+        assert_eq!((y, m, d), (2026, 8, 1), "next boundary is Aug 1 2026");
+        assert_eq!(boundary % 86_400, 0, "a day boundary, not an hour one");
+        assert_eq!(
+            QuotaBoundary::Monthly.cooldown_at(jul15_noon),
+            Duration::from_secs(boundary - jul15_noon)
+        );
+        assert_eq!(
+            QuotaBoundary::Monthly.cooldown_at(jul15_noon),
+            Duration::from_secs(16 * 24 * 60 * 60 + 12 * 60 * 60)
+        );
+        // Exactly on a boundary waits a full month — strictly after, never
+        // a zero-length lockout.
+        let next = monthly_boundary_after(boundary);
+        assert!(next > boundary);
+        assert_eq!(
+            QuotaBoundary::Monthly.cooldown_at(boundary),
+            Duration::from_secs(next - boundary)
+        );
+        // December rolls the year over.
+        let dec15 = days_from_civil(2025, 12, 15) as u64 * 86_400;
+        let (y, m, _) = civil_from_days((monthly_boundary_after(dec15) / 86_400) as i64);
+        assert_eq!((y, m), (2026, 1), "Dec rolls to January");
+    }
+
+    #[test]
+    fn rpm_daily_takes_the_utc_midnight_leg() {
+        // The daily leg is the quota verdict's boundary; the per-minute
+        // leg is a throttle and lives on the Throttled path instead.
+        assert_eq!(
+            QuotaBoundary::RpmDaily.cooldown_at(NOON),
+            quota_cooldown_at(NOON)
+        );
+        assert_eq!(
+            QuotaBoundary::RpmDaily.cooldown_at(NOON),
+            Duration::from_secs(12 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn pacific_midnight_stays_dst_aware_through_the_boundary_enum() {
+        // Same instant the dedicated Pacific tests pin: Jul 15 2026 12:00
+        // UTC waits 19h for the 07:00 UTC PDT midnight.
+        let jul15_noon = 1_784_116_800;
+        assert_eq!(
+            QuotaBoundary::PacificMidnight.cooldown_at(jul15_noon),
+            pacific_midnight_cooldown_at(jul15_noon)
+        );
+        assert_eq!(
+            QuotaBoundary::PacificMidnight.cooldown_at(jul15_noon),
+            Duration::from_secs(19 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn the_clock_guard_pins_every_boundary_arm() {
+        // One pinned instant drives all five arms — the seam the
+        // charge-failure tests rely on when they assert a gemini cooldown
+        // without touching the wall clock.
+        let _clock = QuotaClockGuard::fixed(NOON);
+        assert_eq!(
+            QuotaBoundary::Rolling24h.cooldown(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            QuotaBoundary::RpmDaily.cooldown(),
+            Duration::from_secs(12 * 60 * 60)
+        );
+        assert_eq!(
+            QuotaBoundary::UtcMidnight.cooldown(),
+            Duration::from_secs(12 * 60 * 60)
+        );
+        // Pacific at noon UTC in February waits ~19h for the 08:00 UTC PST
+        // midnight — the DST-aware answer, not the fixed UTC-8 guess.
+        let pacific = QuotaBoundary::PacificMidnight.cooldown();
+        assert!(
+            (18 * 60 * 60..=20 * 60 * 60).contains(&pacific.as_secs()),
+            "pacific cooldown {pacific:?} should land near the 08:00 UTC boundary"
+        );
     }
 }

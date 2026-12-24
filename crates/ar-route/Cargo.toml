@@ -34,6 +34,12 @@ regex-automata = "0.4"
 # `pipeline.rs` parses the `reflect` judge's JSON verdict. Already a workspace
 # dep; the reflect parser is the only thing in this crate that needs it.
 serde_json = { workspace = true }
+# `resilience.rs`'s `quota_boundary_for` reads `providerQuirks.json`'s
+# `quotaReset` so a quota-exhausted lockout lands on the provider's real
+# reset clock (gemini → Pacific midnight, groq → rpm_daily's UTC leg,
+# nvidia → rolling 24h). The edge is acyclic: `ar-registry` depends only
+# on `ar-core`, never on this crate.
+ar-registry = { path = "../ar-registry" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # Only `time` — the first-byte gate's window in `attempt.rs`. The loop itself

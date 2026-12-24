@@ -58,9 +58,9 @@ use ar_cache::{Cache, CacheKey, CacheState};
 use ar_compress::Step;
 use ar_route::{
     ArExec, AttemptDiagnostic, AttemptOutcome, AutoCandidate, AutoSelector, BreakerState,
-    Candidate, CanonicalRequest, ChainTarget, ChunkStream, CutFlag, JudgeOutcome, JudgePanel,
-    JudgeTarget, ProviderId, Resilience, RouteError, Strategy, Strng, pick_filtered, settle_stream,
-    simulate_route, synthesize, virtual_combo,
+    Candidate, CanonicalRequest, ChainTarget, ChunkStream, CostCeiling, CutFlag, JudgeOutcome,
+    JudgePanel, JudgeTarget, ProviderId, Resilience, RouteError, RouteGate, Strategy, Strng,
+    pick_filtered, settle_stream, simulate_route, synthesize, virtual_combo,
 };
 use ar_tokens::ResponseMeta;
 use axum::body::Body;
@@ -302,7 +302,7 @@ pub async fn ollama_chat(
     .await
 }
 
-fn trace_id(trace: Option<axum::Extension<crate::app::RequestTraceId>>) -> String {
+pub(crate) fn trace_id(trace: Option<axum::Extension<crate::app::RequestTraceId>>) -> String {
     trace.map_or_else(
         || uuid::Uuid::new_v4().to_string(),
         |axum::Extension(id)| id.0,
@@ -339,6 +339,19 @@ const OPENAI_KEEPALIVE: &str = concat!(
     "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"
 );
 
+/// The Gemini keepalive: a real `GenerateContentResponse` frame whose only
+/// part is an empty `text`.
+///
+/// Same inert-frame contract as [`OPENAI_KEEPALIVE`] in Google's envelope:
+/// an empty text appends nothing to the answer, and the absent `finishReason`
+/// keeps the frame from being read as the end of the stream. No `responseId`
+/// or `modelVersion` — a keepalive names no upstream, and inventing one would
+/// be a claim the stream cannot honour.
+const GEMINI_KEEPALIVE: &str = concat!(
+    "data: {\"candidates\":[{\"index\":0,",
+    "\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]}}]}\n\n"
+);
+
 /// The inbound wire dialect, which decides the keepalive frame and the
 /// `Accept`-forces-stream rule.
 ///
@@ -357,6 +370,13 @@ pub(crate) enum Dialect {
     /// `POST /api/chat`. NDJSON, not SSE: a keepalive would have to be a JSON
     /// line, and inventing one would be inventing a wire format.
     Ollama,
+    /// `POST /v1beta/models/{model}:{action}` — Google's `generateContent`.
+    ///
+    /// The action suffix, not the dialect, decides streaming, so the flag
+    /// lives on the canonical request the path parse builds rather than here.
+    /// `route()` answers the `/v1beta` prefix because that is the only
+    /// constant this dialect has — the model and action are per-request.
+    Gemini,
 }
 
 impl Dialect {
@@ -368,6 +388,11 @@ impl Dialect {
             Self::Anthropic => "/v1/messages",
             Self::Responses => "/v1/responses",
             Self::Ollama => "/api/chat",
+            // Not a `to_canonical_for_route` selector — `handle_chat_inner`
+            // branches to `gemini_inbound::canonical_for` before that call.
+            // The constant exists for the cache-tenant namespace, where every
+            // dialect needs one stable word.
+            Self::Gemini => "/v1beta",
         }
     }
 
@@ -404,6 +429,12 @@ impl Dialect {
             Self::Anthropic => Some("event: ping\ndata: {\"type\":\"ping\"}\n\n"),
             Self::Responses => Some(RESPONSES_IN_PROGRESS),
             Self::OpenAi => Some(OPENAI_KEEPALIVE),
+            // A real `GenerateContentResponse` frame, for the same reason the
+            // OpenAI arm is a real chunk: an SSE comment is invisible to a
+            // client whose first-token watchdog counts decoded frames. The
+            // empty `text` part is inert — it appends nothing — and the
+            // absent `finishReason` keeps it from reading as the end.
+            Self::Gemini => Some(GEMINI_KEEPALIVE),
             Self::Ollama => None,
         }
     }
@@ -433,6 +464,13 @@ impl Dialect {
             Self::Responses => Some(concat!(
                 "data: {\"type\":\"error\",\"code\":\"stream_error\",",
                 "\"message\":\"the upstream stream ended before it was complete\"}\n\n"
+            )),
+            // Google's own error envelope, as one `data:` frame: the SDKs
+            // parse `error.{code,message,status}`, not an OpenAI `type`.
+            Self::Gemini => Some(concat!(
+                "data: {\"error\":{\"code\":500,",
+                "\"message\":\"the upstream stream ended before it was complete\",",
+                "\"status\":\"INTERNAL\"}}\n\n"
             )),
             Self::Ollama => None,
         }
@@ -476,6 +514,11 @@ impl Dialect {
                 "\"reason\":\"deferred_failure\",",
                 "\"message\":\"the request failed after the response had started\"}\n\n"
             )),
+            Self::Gemini => Some(concat!(
+                "data: {\"error\":{\"code\":500,\"reason\":\"deferred_failure\",",
+                "\"message\":\"the request failed after the response had started\",",
+                "\"status\":\"INTERNAL\"}}\n\n"
+            )),
             Self::Ollama => None,
         }
     }
@@ -496,6 +539,10 @@ impl Dialect {
             Self::OpenAi => Some(b"data: [DONE]"),
             Self::Anthropic => Some(b"event: message_stop"),
             Self::Responses => Some(b"response.completed"),
+            // Gemini has no fixed terminator frame: the marker is a
+            // *string-valued* `finishReason`, which `completion_seen` checks
+            // through `finish_reason_seen` rather than a byte substring here.
+            Self::Gemini => None,
             Self::Ollama => None,
         }
     }
@@ -503,7 +550,7 @@ impl Dialect {
 
 /// The one entry every inbound dialect shares: serves the request, then logs
 /// it for the /ui request log when it failed.
-async fn handle_chat(
+pub(crate) async fn handle_chat(
     state: &AppState,
     headers: &HeaderMap,
     path: &str,
@@ -605,7 +652,7 @@ pub(crate) fn model_asked(asked: &[u8]) -> String {
 ///
 /// Rides on the response as an extension so the log never re-reads a body.
 #[derive(Clone)]
-struct FailNote(String);
+pub(crate) struct FailNote(pub(crate) String);
 
 /// Writes a failed request to the usage ledger's `failures` table, when a
 /// ledger is configured. Auth refusals (401/403) are skipped: they are probes,
@@ -797,15 +844,27 @@ async fn handle_chat_inner(
     // A body that is not the dialect this route claims — including a body that
     // is not JSON at all — reaches the translator and comes back as the
     // unparsable-body 400, which is where a client that ignored the 415 lands.
-    let mut canonical = match to_canonical_for_route(dialect.route(), &body) {
-        Ok(c) => c,
-        Err(e) => {
-            return error_because(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "unparsable_body",
-                &e,
-            );
+    // Gemini is the exception that proves the rule: its model and stream flag
+    // live in the path, so its canonical request is built by the module that
+    // owns the split — and its refusals are already Google's error envelope.
+    let mut canonical = if matches!(dialect, Dialect::Gemini) {
+        match crate::gemini_inbound::canonical_for(path, &body) {
+            Ok(c) => c,
+            Err((status, reason)) => {
+                return crate::gemini_inbound::gemini_error(status, &reason);
+            }
+        }
+    } else {
+        match to_canonical_for_route(dialect.route(), &body) {
+            Ok(c) => c,
+            Err(e) => {
+                return error_because(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "unparsable_body",
+                    &e,
+                );
+            }
         }
     };
     // `Accept: text/event-stream` is an opt-in for a client that sends no
@@ -817,14 +876,15 @@ async fn handle_chat_inner(
     // Checked on the raw bytes rather than the canonical request, because the
     // canonical request has already collapsed "absent" and "false" into one
     // `false` and the distinction is the whole question.
-    if accept_forces_stream(headers) && !declares_stream(&body) {
+    // The Gemini action already decided streaming — the body has no `stream`
+    // field to declare and `Accept` is not a second opinion the API accepts.
+    if accept_forces_stream(headers) && !declares_stream(&body) && !matches!(dialect, Dialect::Gemini)
+    {
         canonical.stream = true;
     }
-    canonical.session = headers
-        .get(SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-        .map(|v| Strng::from(v.to_owned()));
+    let (session, session_rejected) =
+        session_header(headers, state.config.session_max_len);
+    canonical.session = session;
 
     // Guard before anything can observe the prompt: stage 1 rewrites the bytes,
     // and the rewritten copy is what gets compressed, cached, forwarded and
@@ -1424,6 +1484,7 @@ async fn handle_chat_inner(
             model: canonical.model.clone(),
             cache_control,
             meta,
+            session_rejected,
         },
         &plan.chain,
     )
@@ -1901,6 +1962,10 @@ fn record_obs(
         meta.cost().usd.micros,
         meta.latency_ms(),
     );
+    // D11: the trace line is operator-facing but still outbound — run it
+    // through the scrubber so a credential quoted into provider/model text
+    // cannot land in the obs store.
+    let line = state.scrubber.scrub(&line);
     let audit = ar_keys::AuditLine {
         at: epoch_now(),
         key_id: Strng::from(key_id.unwrap_or("anonymous")),
@@ -1911,7 +1976,7 @@ fn record_obs(
         // inventing a second action for "a request was routed".
         detail: "routed",
     };
-    if let Err(e) = obs.record(&line, &audit) {
+    if let Err(e) = obs.record(line.as_ref(), &audit) {
         tracing::warn!(error = %e, "audit row not written");
     }
 }
@@ -2148,8 +2213,42 @@ impl UsageScanner {
                     self.usage = Some(frame);
                 }
             }
+            Dialect::Gemini => {
+                let Some(frame) = data_json(line) else {
+                    return;
+                };
+                // `usageMetadata` rides the terminal `GenerateContentResponse`
+                // (and any earlier frame that happens to carry it); re-spelled
+                // into the OpenAI keys `NormalizedUsage` and `cached_prefix_of`
+                // already read, so accounting needs no Gemini branch of its own.
+                if let Some(metadata) = frame.get("usageMetadata") {
+                    self.usage = Some(gemini_usage(metadata));
+                }
+            }
         }
     }
+}
+
+/// A Gemini `usageMetadata` object in the OpenAI `usage` spelling.
+///
+/// The three headline counts map by name — the same mapping
+/// `gemini_response_to_openai` applies on the whole-reply path, so a streamed
+/// and a buffered Gemini reply bill identically. `cachedContentTokenCount`
+/// lands under `prompt_tokens_details.cached_tokens`, the key
+/// [`cached_prefix_of`] reads for the prefix-pin signal.
+fn gemini_usage(metadata: &serde_json::Value) -> serde_json::Value {
+    let count = |key: &str| {
+        metadata
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    serde_json::json!({
+        "prompt_tokens": count("promptTokenCount"),
+        "completion_tokens": count("candidatesTokenCount"),
+        "total_tokens": count("totalTokenCount"),
+        "prompt_tokens_details": { "cached_tokens": count("cachedContentTokenCount") },
+    })
 }
 
 /// The JSON payload of a `data:` line — the SSE shape every dialect but
@@ -2781,6 +2880,7 @@ async fn pipeline_response(
             model: ar_route::Strng::from(canonical.model.as_ref()),
             cache_control: CacheControl::default(),
             meta,
+            session_rejected: false,
         },
         &plan.chain,
     )
@@ -2935,6 +3035,7 @@ async fn fusion_response(
             model: canonical.model.clone(),
             cache_control: CacheControl::default(),
             meta,
+            session_rejected: false,
         },
         &plan.chain,
     )
@@ -3059,7 +3160,7 @@ pub(crate) struct Continuation {
 /// stream that closed *cleanly* having delivered no answer at all. HTTP 200,
 /// 5687 characters of `reasoning_content`, zero of `content`,
 /// `finish_reason: length`, spliced into a tidy end-of-stream — measured
-/// 2026-11-29 on the live `small-stack` lane against
+/// 2026-11-29 on the live `quick-stack` lane against
 /// `nvidia/stepfun-ai/step-5-preview`. It reaches the client because it was
 /// never cut, so neither the first-byte gate nor the cut-healing path could
 /// see it, and `finished` was already true so nothing looked resumable.
@@ -3765,8 +3866,21 @@ fn reframe_source(
         (WireFormat::Openai, Dialect::OpenAi)
             | (WireFormat::Anthropic, Dialect::Anthropic)
             | (WireFormat::OpenaiResponses, Dialect::Responses)
+            // A streamed Gemini call is already `GenerateContentResponse` SSE —
+            // the one wire pair that needs no lift at all, which is also what
+            // keeps `thought` parts and `thoughtSignature`s intact end to end.
+            | (WireFormat::Gemini, Dialect::Gemini)
     );
-    (!already).then_some(source)
+    // A whole Gemini reply reaches here rendered as OpenAI by
+    // `unwrap_response`, but `gemini_response_to_openai` rides the original
+    // `parts`/`usageMetadata`/`finishReason` under `GEMINI_ORIGIN_KEY` so a
+    // Gemini client can replay them. An OpenAI client must not see the
+    // carrier, so the `(Openai, OpenAi)` passthrough is bypassed for exactly
+    // this wire: `reply(OpenAi)` strips it.
+    let strip_carrier = matches!(wire, WireFormat::Gemini)
+        && !stream
+        && matches!(dialect, Dialect::OpenAi);
+    (!already || strip_carrier).then_some(source)
 }
 
 /// Swaps a streamed success's relay for its re-framed form. Runs before
@@ -3996,6 +4110,9 @@ struct Stages {
     failures: FailureSink,
     /// The second target a cut OpenAI chat reply may resume on, when one is allowed.
     continuation: Option<Continuation>,
+    /// The request carried an `x-ar-session` the bound refused, so the decision
+    /// header can say the pin was dropped rather than merely absent.
+    session_rejected: bool,
 }
 
 /// The cache key for a canonical request: `blake3(tenant | served | body)`.
@@ -4187,6 +4304,36 @@ pub(crate) fn authorize(
         ))),
     }
 }
+/// Reads `x-ar-session` under the configured byte bound.
+///
+/// Returns the session id and whether a present-but-invalid value was dropped.
+/// The bound is bytes of printable ASCII (`0x21..=0x7E`): an over-long or
+/// non-printable value is ignored as if the header were absent — no pin, and
+/// `session_rejected` lets the decision header say so — because a session id
+/// is a routing hint, and refusing a request over one would let a client typo
+/// cost a whole turn. Never a 400.
+pub(crate) fn session_header(headers: &HeaderMap, max_len: usize) -> (Option<Strng>, bool) {
+    let Some(value) = headers.get(SESSION_HEADER) else {
+        return (None, false);
+    };
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return (None, false);
+    }
+    // Byte-level, not `to_str`: obs-text (0x80..=0xFF) is a legal header byte
+    // but not a legal session id, and `to_str` failing would report the value
+    // as absent rather than rejected.
+    let valid = bytes.len() <= max_len && bytes.iter().all(|b| (0x21..=0x7e).contains(b));
+    if !valid {
+        return (None, true);
+    }
+    match value.to_str() {
+        // Every byte is printable ASCII, so `to_str` cannot fail here.
+        Ok(id) => (Some(Strng::from(id.to_owned())), false),
+        Err(_) => (None, true),
+    }
+}
+
 /// The 415 for a body that is not JSON, or `None` when it is.
 ///
 /// RFC 9110 §8.3: the media type is the client's own statement of the body's
@@ -4278,6 +4425,16 @@ pub(crate) fn resolve(
     state: &AppState,
     canonical: &CanonicalRequest,
 ) -> Result<RoutePlan, RouteReject> {
+    // Refresh the dispatch-URL table the quota-boundary fallback reads. A
+    // `custom_providers` node carries no `providerQuirks.json` row of its
+    // own, so a quota verdict on `nvidia-alt` inherits
+    // `integrate.api.nvidia.com`'s `rolling_24h` through this map — the
+    // attempt loop knows the provider id, never the URL. Idempotent per
+    // provider, and re-run per request so a hot-reloaded config's new rows
+    // are seen without a reseed hook.
+    for p in &state.config.providers {
+        state.resilience.mark_dispatch_url(p.id.as_str(), &p.base_url);
+    }
     let model = canonical.model.as_ref();
 
     if let Some(chain) = auto_chain(state, model) {
@@ -4332,6 +4489,7 @@ pub(crate) fn resolve(
                 state.config.candidates(None),
                 canonical.session.as_deref(),
                 model,
+                RouteGate::open(),
             ),
             strategy: state.config.strategy,
             compression: None,
@@ -4421,7 +4579,7 @@ fn judge(state: &AppState, combo: &RouteCombo) -> Option<ProviderId> {
 /// the bench is appended afterwards where the existing attempt loop already
 /// knows how to walk it. Nothing here scores a pool entry or reorders the
 /// targets — a pool widens *what is tried after a failure*, which is the whole
-/// difference between the 2 targets and the 7 candidates the live `free-stack`
+/// difference between the 2 targets and the 7 candidates the live `primary-free`
 /// combo declares.
 ///
 /// A pool entry already in the chain is skipped — deduplicated on the
@@ -4437,14 +4595,25 @@ fn chain(
     session: Option<&str>,
     model: &str,
 ) -> Vec<ChainTarget> {
+    let gate = combo_gate(combo);
     let mut chain = order(
         state,
         combo.strategy,
         state.config.candidates(Some(combo)),
         session,
         model,
+        gate,
     );
     for target in state.config.pool(combo) {
+        // The bench is a failover lane, not an exemption from the gate: a
+        // `free_only`/`zdr` combo that admitted a paid pool entry would
+        // route around the very rule it declared.
+        if !gate.admit(&Candidate::new(
+            target.provider.clone(),
+            target.model.as_str(),
+        )) {
+            continue;
+        }
         if !chain.iter().any(|t| {
             t.provider == target.provider && &*t.model == target.model.as_str()
         }) {
@@ -4455,6 +4624,22 @@ fn chain(
         }
     }
     chain
+}
+
+/// The [`RouteGate`] a combo's `free_only:`/`privacy_tier:` fields compose.
+///
+/// `RouteGate::open()` when neither is set — the permissive lane every combo
+/// written before EXEC-05 routes under, so the gate is a no-op by default
+/// rather than a second code path.
+fn combo_gate(combo: &RouteCombo) -> RouteGate {
+    RouteGate {
+        privacy: combo.privacy_tier.unwrap_or_default(),
+        cost: if combo.free_only {
+            CostCeiling::Zero
+        } else {
+            CostCeiling::Any
+        },
+    }
 }
 
 /// `pick`, then the rest of the candidates in config order.
@@ -4469,6 +4654,7 @@ fn order(
     mut candidates: Vec<Candidate>,
     session: Option<&str>,
     model: &str,
+    gate: RouteGate,
 ) -> Vec<ChainTarget> {
     if candidates.is_empty() {
         return Vec::new();
@@ -4505,7 +4691,7 @@ fn order(
     // `provider:model` could win `priority` and then cost the attempt loop a
     // round trip to discover it was already known dead — which is how
     // `kilocode`'s 401s became 555 refused requests at the head of
-    // `small-stack`. The gate is per-`(provider, model)`, never per-provider:
+    // `quick-stack`. The gate is per-`(provider, model)`, never per-provider:
     // a cooling key must not strand a sibling model on the same provider,
     // because key cycling is what the credential layer rotates on.
     //
@@ -4538,12 +4724,25 @@ fn order(
     // would still be spent one slot later. So the chain is built from the
     // filtered slice, and the pool entries (which `candidates` never carried)
     // are appended by the caller as before.
-    let usable: Vec<Candidate> = candidates.iter().filter(|c| !skip(c)).cloned().collect();
+    // The admission gate rides the same `skip` seam as the cooling gate: a
+    // `free_only`/`zdr` combo removes inadmissible candidates *before*
+    // ranking, so no strategy — including `priority` — can pick a paid or
+    // non-zdr leg, and the fallback chain `build_chain` emits is gated too.
+    let gated = |c: &Candidate| skip(c) || gate.skip(c);
+    let any_cooling_free = candidates.iter().any(|c| !skip(c));
+    let usable: Vec<Candidate> = candidates.iter().filter(|c| !gated(c)).cloned().collect();
     if usable.is_empty() {
-        // Nothing is dispatchable. The attempt loop's own breaker refusal is
-        // the honest answer, and it reports `earliest_skipped`; handing it an
-        // empty chain would make it 500 instead.
-        return candidates.iter().map(target_of).collect();
+        if !any_cooling_free {
+            // Nothing is dispatchable. The attempt loop's own breaker refusal is
+            // the honest answer, and it reports `earliest_skipped`; handing it an
+            // empty chain would make it 500 instead.
+            return candidates.iter().map(target_of).collect();
+        }
+        // Every cooling-free candidate failed the admission gate: the combo's
+        // `$0`/`zdr` lane is exhausted. An empty chain is the explicit
+        // `NoCandidates` answer — the attempt loop aborts 503 rather than
+        // dispatching a paid or non-zdr leg the gate exists to refuse.
+        return Vec::new();
     }
     match pick_filtered(
         strategy,
@@ -4552,7 +4751,7 @@ fn order(
         &usable,
         &state.rr,
         Some(&state.lkgp),
-        &|_| false,
+        &|c: &Candidate| gate.skip(c),
     ) {
         Ok(picked) => build_chain(&picked, &usable),
         Err(e) => {
@@ -4815,6 +5014,10 @@ fn filter_candidates_by_budget(
 /// the engine-level spelling lands, this function is the only thing that changes.
 fn auto_chain(state: &AppState, model: &str) -> Option<Vec<ChainTarget>> {
     let combo = virtual_combo(model).ok()?;
+    let gate = match state.config.default_combo() {
+        DefaultChain::Combo(c) => combo_gate(c),
+        DefaultChain::Flat => RouteGate::open(),
+    };
     let candidates = state.config.candidates(match state.config.default_combo() {
         DefaultChain::Combo(c) => Some(c),
         DefaultChain::Flat => None,
@@ -4825,6 +5028,7 @@ fn auto_chain(state: &AppState, model: &str) -> Option<Vec<ChainTarget>> {
 
     let pool: Vec<AutoCandidate> = candidates
         .iter()
+        .filter(|c| gate.admit(c))
         .map(|c| {
             let a = AutoCandidate::new(c.provider.clone(), c.model.as_ref()).with_rank(c.rank);
             match c.input_usd_per_mtok {
@@ -4867,12 +5071,14 @@ fn auto_chain_over(
     variant: &str,
 ) -> Option<Vec<ChainTarget>> {
     let auto = virtual_combo(variant).ok()?;
+    let gate = combo_gate(combo);
     let candidates = state.config.candidates(Some(combo));
     if candidates.is_empty() {
         return None;
     }
     let pool: Vec<AutoCandidate> = candidates
         .iter()
+        .filter(|c| gate.admit(c))
         .map(|c| {
             let a = AutoCandidate::new(c.provider.clone(), c.model.as_ref()).with_rank(c.rank);
             match c.input_usd_per_mtok {
@@ -4976,7 +5182,7 @@ fn decorate(
     stages: Stages,
     chain: &[ChainTarget],
 ) -> Response {
-    let decision = format!(
+    let mut decision = format!(
         "strategy={strategy};outcome={};provider={};model={};last_model={};attempts={}",
         outcome_label(&outcome),
         outcome.provider().map_or("-", ProviderId::as_str),
@@ -4992,6 +5198,12 @@ fn decorate(
             .unwrap_or("-"),
         outcome.attempts()
     );
+    // A session id the bound refused is noted, not silently absent: the
+    // client sent a header and deserves to know it did not take.
+    let session_rejected = stages.session_rejected;
+    if session_rejected {
+        decision.push_str(";session=rejected");
+    }
 
     let Stages {
         compression,
@@ -5004,6 +5216,7 @@ fn decorate(
         meta,
         failures,
         continuation,
+        session_rejected: _,
     } = stages;
 
     // Every accounting number the response reports, from one [`ResponseMeta`].
@@ -5572,6 +5785,9 @@ fn completion_seen(dialect: Dialect, window: &[u8]) -> bool {
         Dialect::Responses => [&b"response.completed"[..], b"response.incomplete"]
             .iter()
             .any(|t| window.windows(t.len()).any(|w| w == *t)),
+        // A `GenerateContentResponse` closes on a string-valued `finishReason`
+        // — the check `finish_reason_seen` already runs for raw Gemini streams.
+        Dialect::Gemini => finish_reason_seen(window),
         Dialect::Ollama => false,
     }
 }
@@ -6072,7 +6288,7 @@ pub async fn status(
         .collect();
     // The combo table rides along because "is the lane healthy" is a question
     // about chains, not providers: a status answer that named only providers
-    // would still leave the operator matching `large-stack` to `nvidia`
+    // would still leave the operator matching `deep-stack` to `nvidia`
     // themselves. Targets and pool are the dispatch order the router will
     // actually try.
     let combos: Vec<serde_json::Value> = state
@@ -6187,6 +6403,21 @@ fn card_json(c: &crate::models::ModelCard) -> serde_json::Value {
     if c.max_output_tokens > 0 {
         card["max_output_tokens"] = serde_json::json!(c.max_output_tokens);
     }
+    // EXEC-04's routing metadata, additive: `lifecycle` only when the
+    // lifecycle table tracks the pair (untracked is absent, not `null`).
+    // `cost_class` is always emitted — it is the fail-closed verdict, and a
+    // card that omitted it would read as "unpriced" to a `$0`-gated picker.
+    // `privacy_tier` is emitted only when the card can honestly name one:
+    // provider cards always can, while a combo card omits it when its legs
+    // are not uniformly free or zero-training rather than advertising
+    // `free_open` on a chain that can spend.
+    if let Some(lifecycle) = c.lifecycle {
+        card["lifecycle"] = serde_json::json!(lifecycle);
+    }
+    if let Some(privacy_tier) = c.privacy_tier {
+        card["privacy_tier"] = serde_json::json!(privacy_tier);
+    }
+    card["cost_class"] = serde_json::json!(c.cost_class);
     card
 }
 
@@ -7022,6 +7253,7 @@ mod tests {
                 model: ar_route::Strng::from("m"),
                 cache_control: CacheControl::default(),
                 meta,
+                session_rejected: false,
             },
             &[],
         );
@@ -7127,9 +7359,10 @@ mod tests {
                 cache_key: None,
                 planned_target: None,
                 cache: None,
-                model: Strng::from("large-stack"),
+                model: Strng::from("deep-stack"),
                 cache_control: CacheControl::default(),
                 meta: ar_tokens::ResponseMeta::default(),
+                session_rejected: false,
             },
             &[],
         );
@@ -7177,9 +7410,10 @@ mod tests {
                 cache_key: None,
                 planned_target: None,
                 cache: None,
-                model: Strng::from("large-stack"),
+                model: Strng::from("deep-stack"),
                 cache_control: CacheControl::default(),
                 meta: ar_tokens::ResponseMeta::default(),
+                session_rejected: false,
             },
             &[],
         );
@@ -7229,9 +7463,10 @@ mod tests {
                 cache_key: None,
                 planned_target: None,
                 cache: None,
-                model: ar_route::Strng::from("free-stack"),
+                model: ar_route::Strng::from("primary-free"),
                 cache_control: CacheControl::default(),
                 meta: ar_tokens::ResponseMeta::default(),
+                session_rejected: false,
             },
             &[],
         );
@@ -7273,9 +7508,10 @@ mod tests {
             cache_key: None,
             planned_target: None,
             cache: None,
-            model: Strng::from("large-stack"),
+            model: Strng::from("deep-stack"),
             cache_control: CacheControl::default(),
             meta: ar_tokens::ResponseMeta::default(),
+            session_rejected: false,
         };
         let throttle = decorate(
             AttemptOutcome::Retry {
@@ -7384,9 +7620,10 @@ mod tests {
                 cache_key: None,
                 planned_target: None,
                 cache: None,
-                model: Strng::from("large-stack"),
+                model: Strng::from("deep-stack"),
                 cache_control: CacheControl::default(),
                 meta: ar_tokens::ResponseMeta::default(),
+                session_rejected: false,
             },
             &chain,
         );
@@ -7477,7 +7714,7 @@ mod tests {
             .expect("response builds");
 
         note_failure(&state, &response, Some("key-id"), || {
-            "large-stack".to_owned()
+            "deep-stack".to_owned()
         });
 
         let filter = ar_tokens::LogFilter {
@@ -7495,7 +7732,7 @@ mod tests {
             .expect("failure row");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].provider, "nvidia");
-        assert_eq!(rows[0].model, "large-stack");
+        assert_eq!(rows[0].model, "deep-stack");
         assert_eq!(rows[0].attempted_model, "minimaxai/minimax-m3.1-flash");
         assert_eq!(rows[0].attempt, 1);
         assert_eq!(rows[0].attempt_status, 400);
@@ -8172,6 +8409,10 @@ mod tests {
                     br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#
                 }
                 Dialect::OpenAi => br#"{"model":"m","messages":[]}"#,
+                // Never reached: Gemini is not in the list above because its
+                // route is dynamic and `to_canonical_for_route` does not
+                // serve it. The arm exists for exhaustiveness only.
+                Dialect::Gemini => br#"{"contents":[]}"#,
             };
             assert!(
                 crate::translate::to_canonical_for_route(path, probe).is_ok(),
@@ -12784,6 +13025,621 @@ mod tests {
         let cut_items: Vec<_> = super::abort_on_cut(chunks(), cut).collect().await;
         assert!(matches!(cut_items.last(), Some(Err(_))));
     }
+    // --- EXEC-03C: native Gemini inbound (`/v1beta`) -------------------
+
+    /// A POST to `path` with extra headers — [`post_to`] plus the header list
+    /// the auth cases need.
+    fn gemini_post(
+        path: &str,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut req = post_to(path, body);
+        for (name, value) in extra {
+            req.headers_mut().insert(
+                axum::http::HeaderName::try_from(*name).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            );
+        }
+        req
+    }
+
+    /// The smallest valid Gemini request body.
+    const GEMINI_CHAT: &str = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+
+    /// The OpenAI completion `unwrap_response` produces for a Gemini upstream,
+    /// origin carrier included — built by the real translator so the fixture
+    /// cannot drift from what `ar-exec` actually hands the pipeline.
+    fn gemini_sourced_completion() -> &'static str {
+        let reply = serde_json::json!({
+            "responseId": "gem-r1",
+            "modelVersion": "gemini-2.5-flash",
+            "candidates": [{
+                "content": {"role": "model", "parts": [
+                    {"text": "thinking", "thought": true},
+                    {"text": "answer", "thoughtSignature": "sig-text"},
+                    {"functionCall": {"name": "read", "args": {"p": 1}},
+                     "thoughtSignature": "sig-call"}
+                ]},
+                "finishReason": "STOP",
+                "index": 0
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 5,
+                "candidatesTokenCount": 3,
+                "totalTokenCount": 8,
+                "thoughtsTokenCount": 2
+            }
+        });
+        let openai = ar_translate::gemini_response_to_openai(&reply, "m")
+            .expect("a Gemini reply renders as a completion");
+        Box::leak(serde_json::to_string(&openai).expect("json").into_boxed_str())
+    }
+
+    /// [`CannedExec`] for the non-stream arm: answers with one whole
+    /// completion body instead of an SSE chunk.
+    struct CompletionExec(&'static str);
+
+    impl ArExec for CompletionExec {
+        fn post_chat<'a>(
+            &'a self,
+            _provider: &'a ProviderId,
+            _canonical: &'a CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Upstream, ExecError>> + Send + 'a>> {
+            let body = self.0;
+            Box::pin(async move {
+                Ok(Upstream::success(Box::pin(futures::stream::once(
+                    async move { Bytes::from_static(body.as_bytes()) },
+                ))))
+            })
+        }
+
+        fn post_media<'a>(
+            &'a self,
+            _provider: &'a ProviderId,
+            _model: Option<&'a str>,
+            _endpoint: &'a str,
+            _content_type: &'a str,
+            _body: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<MediaReply, ExecError>> + Send + 'a>> {
+            Box::pin(async move {
+                Err(ExecError::Transport(
+                    "no media dispatch in this fixture".to_owned(),
+                ))
+            })
+        }
+    }
+
+    /// [`CompletionExec`] that also records the canonical body it was handed,
+    /// for the request-side pairing assertions.
+    struct RecordingCompletionExec {
+        seen: Arc<Mutex<Vec<Bytes>>>,
+        reply: &'static str,
+    }
+
+    impl ArExec for RecordingCompletionExec {
+        fn post_chat<'a>(
+            &'a self,
+            _provider: &'a ProviderId,
+            canonical: &'a CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Upstream, ExecError>> + Send + 'a>> {
+            self.seen
+                .lock()
+                .expect("recorder lock")
+                .push(canonical.body.clone());
+            let reply = self.reply;
+            Box::pin(async move {
+                Ok(Upstream::success(Box::pin(futures::stream::once(
+                    async move { Bytes::from_static(reply.as_bytes()) },
+                ))))
+            })
+        }
+
+        fn post_media<'a>(
+            &'a self,
+            _provider: &'a ProviderId,
+            _model: Option<&'a str>,
+            _endpoint: &'a str,
+            _content_type: &'a str,
+            _body: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<MediaReply, ExecError>> + Send + 'a>> {
+            Box::pin(async move {
+                Err(ExecError::Transport(
+                    "no media dispatch in this fixture".to_owned(),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_generate_content_answers_in_the_gemini_shape_for_an_openai_upstream() {
+        let exec = Arc::new(CompletionExec(OPENAI_COMPLETION));
+        let router = crate::app::app(routed_under(exec));
+        let resp = drive(
+            &router,
+            gemini_post("/v1beta/models/m:generateContent", GEMINI_CHAT, &[]),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_of(resp).await;
+        assert_eq!(body["candidates"][0]["content"]["role"], "model", "{body}");
+        assert_eq!(
+            body["candidates"][0]["content"]["parts"][0]["text"], "hi",
+            "{body}"
+        );
+        assert_eq!(body["candidates"][0]["finishReason"], "STOP", "{body}");
+        assert_eq!(body["usageMetadata"]["promptTokenCount"], 2, "{body}");
+        assert_eq!(body["usageMetadata"]["candidatesTokenCount"], 1, "{body}");
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_generate_content_emits_gemini_sse_for_an_openai_upstream() {
+        let exec = Arc::new(CannedExec(vec![
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        ]));
+        let router = crate::app::app(routed_under(exec));
+        // `?alt=sse` is the spelling the SDK sends; SSE is the only stream
+        // encoding the method defines, so the suffix alone decided streaming.
+        let resp = drive(
+            &router,
+            gemini_post(
+                "/v1beta/models/m:streamGenerateContent?alt=sse",
+                GEMINI_CHAT,
+                &[],
+            ),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body reads")
+                .to_vec(),
+        )
+        .expect("the stream is UTF-8");
+        assert!(text.contains("\"candidates\""), "{text}");
+        assert!(text.contains("\"finishReason\":\"STOP\""), "{text}");
+        assert!(text.contains("\"usageMetadata\""), "{text}");
+        assert!(!text.contains("[DONE]"), "{text}");
+        assert!(!text.contains("chat.completion.chunk"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn gemini_generate_content_replays_thought_signatures_for_a_gemini_upstream() {
+        // The whole point of the origin carrier: `unwrap_response` normalises
+        // the reply to OpenAI on the way in, and a Gemini client still gets
+        // its own `thought`/`thoughtSignature` parts back verbatim.
+        let exec = Arc::new(CompletionExec(gemini_sourced_completion()));
+        let router = crate::app::app(routed_on_wire(
+            exec,
+            ar_registry::WireFormat::Gemini,
+        ));
+        let resp = drive(
+            &router,
+            gemini_post("/v1beta/models/m:generateContent", GEMINI_CHAT, &[]),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body reads")
+                .to_vec(),
+        )
+        .expect("body is UTF-8");
+        assert!(!text.contains("x_gemini_origin"), "{text}");
+        let body: serde_json::Value = serde_json::from_str(&text).expect("JSON body");
+        let parts = body["candidates"][0]["content"]["parts"]
+            .as_array()
+            .expect("parts array");
+        assert_eq!(parts.len(), 3, "{body}");
+        assert_eq!(parts[0]["thought"], true, "{body}");
+        assert_eq!(parts[1]["thoughtSignature"], "sig-text", "{body}");
+        assert_eq!(parts[2]["functionCall"]["name"], "read", "{body}");
+        assert_eq!(parts[2]["thoughtSignature"], "sig-call", "{body}");
+        assert_eq!(
+            body["usageMetadata"]["thoughtsTokenCount"], 2,
+            "{body}"
+        );
+        assert_eq!(body["candidates"][0]["finishReason"], "STOP", "{body}");
+    }
+
+    #[tokio::test]
+    async fn openai_chat_strips_the_gemini_origin_carrier_for_a_gemini_upstream() {
+        // The cross-provider strip: an OpenAI client on the same Gemini-served
+        // reply must never see the carrier key the Gemini dialect reads.
+        let exec = Arc::new(CompletionExec(gemini_sourced_completion()));
+        let router = crate::app::app(routed_on_wire(
+            exec,
+            ar_registry::WireFormat::Gemini,
+        ));
+        let resp = drive(
+            &router,
+            chat(
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                &[],
+            ),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_of(resp).await;
+        assert_eq!(body["object"], "chat.completion", "{body}");
+        assert!(
+            body.get("x_gemini_origin").is_none(),
+            "the carrier leaked to an OpenAI client: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_generate_content_passes_a_gemini_upstream_through() {
+        // Gemini wire to Gemini dialect is the one pair that needs no lift:
+        // the frames the upstream wrote are the frames the client reads, so
+        // signatures and thought parts survive byte for byte.
+        let frames = [
+            "data: {\"responseId\":\"g1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\",\"thoughtSignature\":\"sig-1\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n\n",
+        ];
+        let exec = Arc::new(CannedExec(frames.to_vec()));
+        let router = crate::app::app(routed_on_wire(
+            exec,
+            ar_registry::WireFormat::Gemini,
+        ));
+        let resp = drive(
+            &router,
+            gemini_post(
+                "/v1beta/models/m:streamGenerateContent",
+                GEMINI_CHAT,
+                &[],
+            ),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body reads")
+                .to_vec(),
+        )
+        .expect("the stream is UTF-8");
+        assert!(text.contains("sig-1"), "{text}");
+        assert!(text.contains("\"finishReason\":\"STOP\""), "{text}");
+        assert!(text.contains("usageMetadata"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn gemini_function_call_and_response_pair_through_the_canonical_turn() {
+        // A `functionCall` the model made and the `functionResponse` the
+        // client sends back must arrive upstream as one assistant tool_calls
+        // turn and one tool result, ids paired by the call's name.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let exec = Arc::new(RecordingCompletionExec {
+            seen: Arc::clone(&seen),
+            reply: OPENAI_COMPLETION,
+        });
+        let router = crate::app::app(routed_under(exec));
+        let body = r#"{"contents":[
+            {"role":"user","parts":[{"text":"run it"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"read","args":{"p":"x"}}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"read","response":{"ok":true}}}]}
+        ]}"#;
+        let resp = drive(
+            &router,
+            gemini_post("/v1beta/models/m:generateContent", body, &[]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let recorded = seen.lock().expect("recorder lock");
+        assert_eq!(recorded.len(), 1, "one dispatch expected");
+        let canonical: serde_json::Value =
+            serde_json::from_slice(&recorded[0]).expect("canonical body is JSON");
+        let messages = canonical["messages"].as_array().expect("messages");
+        let tool_call = messages
+            .iter()
+            .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+            .expect("an assistant tool_calls turn");
+        assert_eq!(tool_call["tool_calls"][0]["function"]["name"], "read");
+        let tool_result = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("a tool result turn");
+        assert_eq!(
+            tool_result["tool_call_id"],
+            tool_call["tool_calls"][0]["id"],
+            "the response must answer the call it names"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_path_edge_cases_and_gemini_shaped_errors() {
+        let exec = Arc::new(CompletionExec(OPENAI_COMPLETION));
+        let router = crate::app::app(routed_under(exec));
+
+        // The SDK's `models/` prefix names the same resource.
+        let resp = drive(
+            &router,
+            gemini_post("/v1beta/models/models/m:generateContent", GEMINI_CHAT, &[]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // An unknown action is a 404 in Google's envelope, not the OpenAI one.
+        let resp = drive(
+            &router,
+            gemini_post(
+                "/v1beta/models/m:bogusAction",
+                GEMINI_CHAT,
+                &[],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_of(resp).await;
+        assert_eq!(body["error"]["code"], 404, "{body}");
+        assert_eq!(body["error"]["status"], "NOT_FOUND", "{body}");
+
+        // No colon at all: the route itself does not exist.
+        let resp = drive(
+            &router,
+            gemini_post("/v1beta/models/m", GEMINI_CHAT, &[]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // An empty model id is a malformed request, not a missing route.
+        let resp = drive(
+            &router,
+            gemini_post("/v1beta/models/:generateContent", GEMINI_CHAT, &[]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_of(resp).await;
+        assert_eq!(body["error"]["status"], "INVALID_ARGUMENT", "{body}");
+    }
+
+    /// 32 bytes, the length `ar-keys` requires of a master key.
+    const GEMINI_MASTER: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+
+    /// A token the armed gate accepts, minted through the gate itself.
+    fn gemini_token() -> String {
+        crate::keys::AuthGate::new(GEMINI_MASTER)
+            .expect("master key")
+            .issue_for_tests("key-1")
+            .expect("token mints")
+            .access
+    }
+
+    /// The one-provider server with the bearer gate armed in `Required` mode.
+    fn gated_gemini_router(exec: Arc<dyn ArExec>) -> axum::Router {
+        let mut config = one_provider_config();
+        config.auth_mode = crate::config::AuthMode::Required;
+        crate::app::app(
+            Components {
+                exec,
+                master_key: Some(GEMINI_MASTER.to_vec()),
+                ..Components::unconfigured(config)
+            }
+            .into_state(),
+        )
+    }
+
+    #[tokio::test]
+    async fn gemini_auth_accepts_x_goog_api_key_and_bearer() {
+        for header in ["x-goog-api-key", "authorization"] {
+            let exec = Arc::new(CompletionExec(OPENAI_COMPLETION));
+            let router = gated_gemini_router(exec);
+            let value = if header == "authorization" {
+                format!("Bearer {}", gemini_token())
+            } else {
+                gemini_token()
+            };
+            let resp = drive(
+                &router,
+                gemini_post(
+                    "/v1beta/models/m:generateContent",
+                    GEMINI_CHAT,
+                    &[(header, &value)],
+                ),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{header} refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_auth_refuses_missing_bad_and_query_credentials() {
+        // No credential at all.
+        let router = gated_gemini_router(Arc::new(CompletionExec(OPENAI_COMPLETION)));
+        let resp = drive(
+            &router,
+            gemini_post("/v1beta/models/m:generateContent", GEMINI_CHAT, &[]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // A credential the gate did not sign.
+        let router = gated_gemini_router(Arc::new(CompletionExec(OPENAI_COMPLETION)));
+        let resp = drive(
+            &router,
+            gemini_post(
+                "/v1beta/models/m:generateContent",
+                GEMINI_CHAT,
+                &[("x-goog-api-key", "not-a-token")],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // `?key=` is the spelling the real API accepts and this proxy does
+        // not: the token is valid, the header is absent, so the gate refuses.
+        let router = gated_gemini_router(Arc::new(CompletionExec(OPENAI_COMPLETION)));
+        let resp = drive(
+            &router,
+            gemini_post(
+                &format!("/v1beta/models/m:generateContent?key={}", gemini_token()),
+                GEMINI_CHAT,
+                &[],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn gemini_overlong_session_is_dropped_and_noted() {
+        let exec = Arc::new(CompletionExec(OPENAI_COMPLETION));
+        let router = crate::app::app(routed_under(exec));
+        let session = "a".repeat(129);
+        let resp = drive(
+            &router,
+            gemini_post(
+                "/v1beta/models/m:generateContent",
+                GEMINI_CHAT,
+                &[("x-ar-session", &session)],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decision = header_of(resp.headers(), DECISION_HEADER);
+        assert!(decision.contains("session=rejected"), "{decision}");
+    }
+}
+
+/// A server whose combo table is `combo`, over providers `gemini`
+/// (verified $0), `mistral` (D10 paid — `tosTier: "dead"`), and `alpha`
+/// (unknown cost). Shared shape for the admission-gate tests.
+#[cfg(test)]
+mod gate_tests {
+    use super::{chain, combo_gate};
+    use crate::app::{AppState, Components};
+    use crate::config::{ComboTarget, RouteCombo, ServerConfig};
+    use ar_route::{CostCeiling, ProviderId, RouteGate, Strategy};
+
+    fn gated_state(combo: RouteCombo) -> AppState {
+        let mut config = ServerConfig::single(
+            0,
+            Strategy::Priority,
+            vec![
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("gemini"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("gemini-2.5-flash"),
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("mistral"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("mistral-small-latest"),
+                crate::exec::ProviderConfig::new(
+                    ProviderId::new("alpha"),
+                    "http://127.0.0.1:1/v1",
+                    "k",
+                )
+                .with_model("m"),
+            ],
+        );
+        config.combos = vec![combo];
+        Components {
+            ..Components::unconfigured(config)
+        }
+        .into_state()
+    }
+
+    fn gated_combo() -> RouteCombo {
+        RouteCombo::new(
+            "gated",
+            Strategy::Priority,
+            vec![
+                ComboTarget::new(ProviderId::new("gemini"), "gemini-2.5-flash"),
+                ComboTarget::new(ProviderId::new("mistral"), "mistral-small-latest"),
+                ComboTarget::new(ProviderId::new("alpha"), "m"),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_free_only_combo_keeps_only_the_verified_free_leg() {
+        let mut combo = gated_combo();
+        combo.free_only = true;
+        // The bench is gated too: a paid pool entry must not fail over in.
+        combo.pool = vec![ComboTarget::new(
+            ProviderId::new("mistral"),
+            "mistral-small-latest",
+        )];
+        assert_eq!(
+            combo_gate(&combo),
+            RouteGate {
+                privacy: ar_registry::free::PrivacyTier::FreeOpen,
+                cost: CostCeiling::Zero,
+            }
+        );
+        let state = gated_state(combo);
+        let combo = state.config.combo("gated").expect("combo exists").clone();
+        let chain = chain(&state, &combo, None, "gated");
+        let providers: Vec<&str> = chain.iter().map(|t| t.provider.as_str()).collect();
+        assert_eq!(
+            providers,
+            ["gemini"],
+            "paid (mistral, D10) and unknown-cost (alpha) legs must not survive a $0 gate, pool included: {providers:?}"
+        );
+    }
+
+    #[test]
+    fn a_free_only_combo_with_no_free_leg_answers_an_empty_chain() {
+        let mut combo = gated_combo();
+        combo.free_only = true;
+        // Drop the one free target: what remains is paid + unknown only.
+        combo.targets = vec![
+            ComboTarget::new(ProviderId::new("mistral"), "mistral-small-latest"),
+            ComboTarget::new(ProviderId::new("alpha"), "m"),
+        ];
+        let state = gated_state(combo);
+        let combo = state.config.combo("gated").expect("combo exists").clone();
+        assert!(
+            chain(&state, &combo, None, "gated").is_empty(),
+            "an exhausted $0 gate is the explicit empty chain — the attempt loop's 503 — never a paid fallback"
+        );
+    }
+
+    #[test]
+    fn a_zdr_combo_admits_nothing_until_a_provider_declares_zero_training() {
+        let mut combo = gated_combo();
+        combo.privacy_tier = Some(ar_registry::free::PrivacyTier::Zdr);
+        let state = gated_state(combo);
+        let combo = state.config.combo("gated").expect("combo exists").clone();
+        assert!(
+            chain(&state, &combo, None, "gated").is_empty(),
+            "no shipped provider declares dataPolicy zero_training, so the zdr lane is honestly empty"
+        );
+    }
+
+    #[test]
+    fn an_ungated_combo_routes_paid_and_unknown_legs_as_before() {
+        let state = gated_state(gated_combo());
+        let combo = state.config.combo("gated").expect("combo exists").clone();
+        let chain = chain(&state, &combo, None, "gated");
+        let providers: Vec<&str> = chain.iter().map(|t| t.provider.as_str()).collect();
+        assert_eq!(
+            providers,
+            ["gemini", "mistral", "alpha"],
+            "RouteGate::open must be a no-op: {providers:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -12856,7 +13712,7 @@ mod lane_tests {
     /// already known dead must not lead the chain.
     ///
     /// This is the `kilocode` shape from the audit — the provider at the head
-    /// of `small-stack` whose every credential answers 401, so the router was
+    /// of `quick-stack` whose every credential answers 401, so the router was
     /// refusing requests at the head before any round trip. Before this gate
     /// was wired, `priority` put the dead target first and the attempt loop
     /// discovered what `Resilience` already knew.
@@ -12874,7 +13730,7 @@ mod lane_tests {
         use crate::app::Components;
         use crate::config::{ComboTarget, ServerConfig};
         use crate::routes::order;
-        use ar_route::{ProviderId, Strategy};
+        use ar_route::{ProviderId, RouteGate, Strategy};
         let mut config = ServerConfig::single(
             0,
             Strategy::Priority,
@@ -12900,7 +13756,7 @@ mod lane_tests {
             ],
         );
         config.combos = vec![crate::config::RouteCombo::new(
-            "small-stack",
+            "quick-stack",
             Strategy::Priority,
             vec![
                 ComboTarget::new(ProviderId::new("kilocode"), "nemotron"),
@@ -12914,7 +13770,7 @@ mod lane_tests {
         .into_state();
         let combo = state
             .config
-            .combo("small-stack")
+            .combo("quick-stack")
             .expect("combo exists")
             .clone();
 
@@ -12922,7 +13778,7 @@ mod lane_tests {
         state.resilience.retire_model("kilocode", "nemotron");
 
         let cands = state.config.candidates(Some(&combo));
-        let chain = order(&state, combo.strategy, cands, None, "nemotron");
+        let chain = order(&state, combo.strategy, cands, None, "nemotron", RouteGate::open());
         let models: Vec<&str> = chain.iter().map(|t| t.model.as_ref()).collect();
         assert!(
             !models.contains(&"nemotron"),
@@ -12940,7 +13796,7 @@ mod lane_tests {
         use crate::app::Components;
         use crate::config::{ComboTarget, ServerConfig};
         use crate::routes::order;
-        use ar_route::{BreakerClass, ProviderId, Strategy};
+        use ar_route::{BreakerClass, ProviderId, RouteGate, Strategy};
         let mut config = ServerConfig::single(
             0,
             Strategy::Priority,
@@ -12960,7 +13816,7 @@ mod lane_tests {
             ],
         );
         config.combos = vec![crate::config::RouteCombo::new(
-            "small-stack",
+            "quick-stack",
             Strategy::Priority,
             vec![
                 ComboTarget::new(ProviderId::new("kilocode"), "nemotron"),
@@ -12973,7 +13829,7 @@ mod lane_tests {
         .into_state();
         let combo = state
             .config
-            .combo("small-stack")
+            .combo("quick-stack")
             .expect("combo exists")
             .clone();
 
@@ -12986,7 +13842,7 @@ mod lane_tests {
         }
 
         let cands = state.config.candidates(Some(&combo));
-        let chain = order(&state, combo.strategy, cands, None, "nemotron");
+        let chain = order(&state, combo.strategy, cands, None, "nemotron", RouteGate::open());
         let providers: Vec<&str> = chain.iter().map(|t| t.provider.as_str()).collect();
         assert!(
             !providers.contains(&"kilocode"),
@@ -13004,7 +13860,7 @@ mod lane_tests {
         use crate::app::Components;
         use crate::config::ServerConfig;
         use crate::routes::order;
-        use ar_route::{ProviderId, Strategy};
+        use ar_route::{ProviderId, RouteGate, Strategy};
         let config = || {
             ServerConfig::single(
                 0,
@@ -13033,7 +13889,7 @@ mod lane_tests {
         };
         let head = |state: &crate::app::AppState, session: Option<&str>| {
             let cands = state.config.candidates(None);
-            let chain = order(state, Strategy::CacheOptimized, cands, session, "m");
+            let chain = order(state, Strategy::CacheOptimized, cands, session, "m", RouteGate::open());
             chain
                 .first()
                 .map(|t| t.provider.as_str().to_owned())
@@ -13099,4 +13955,59 @@ mod lane_tests {
             4_096
         );
     }
+
+    // --- EXEC-01 INV-5: `x-ar-session` is bounded ---------------------
+
+    use super::{SESSION_HEADER, session_header};
+    use axum::http::HeaderMap;
+
+    /// One `x-ar-session` header through [`session_header`].
+    fn session_of(value: &str) -> (Option<String>, bool) {
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION_HEADER, value.parse().expect("header value"));
+        let (session, rejected) = session_header(&headers, 128);
+        (
+            session.map(|s| s.to_string()),
+            rejected,
+        )
+    }
+
+    #[test]
+    fn session_header_accepts_a_printable_ascii_id_at_the_bound() {
+        let id = "a".repeat(128);
+        let (session, rejected) = session_of(&id);
+        assert_eq!(session.as_deref(), Some(id.as_str()));
+        assert!(!rejected);
+    }
+
+    #[test]
+    fn session_header_drops_an_overlong_id_without_a_400() {
+        // 129 bytes: one over the bound. The session is a routing hint, so the
+        // request is served as if the header were absent — with the decision
+        // header free to note the drop.
+        let id = "a".repeat(129);
+        let (session, rejected) = session_of(&id);
+        assert_eq!(session, None);
+        assert!(rejected);
+    }
+
+    #[test]
+    fn session_header_drops_control_and_non_ascii_bytes() {
+        // `\n` cannot appear in a header value at all, so the invalid shapes a
+        // client can actually send are space, tab, and obs-text UTF-8.
+        for bad in ["has space", "tab\there", "caf\u{e9}", "snowman\u{2603}"] {
+            let (session, rejected) = session_of(bad);
+            assert_eq!(session, None, "{bad:?} must be dropped");
+            assert!(rejected, "{bad:?} must be noted as rejected");
+        }
+    }
+
+    #[test]
+    fn session_header_treats_absent_and_empty_as_no_session() {
+        assert_eq!(session_of(""), (None, false));
+        let (session, rejected) = session_header(&HeaderMap::new(), 128);
+        assert_eq!(session, None);
+        assert!(!rejected);
+    }
+
 }

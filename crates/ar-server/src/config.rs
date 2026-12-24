@@ -71,6 +71,7 @@ use ar_compress::Step;
 use ar_config::{Config, Limits, ModelVisibility, ProviderSettings};
 use ar_exec::oauth::{OAuthKind, Session};
 use ar_keys::{CredentialStore, Secret};
+use ar_registry::free::CostClass;
 use ar_registry::WireFormat;
 use ar_route::{Candidate, ProviderId, QuotaWindow, Strategy};
 use ar_tokens::{NormalizedUsage, PricingTable};
@@ -143,6 +144,53 @@ pub const DISCOVERY_VAR: &str = "AR_MODEL_DISCOVERY";
 /// edge has no reason to give up a real status code, and the default must
 /// leave every existing behaviour exactly as it was.
 pub const DEFERRED_HEADERS_VAR: &str = "AR_DEFERRED_HEADERS_SECS";
+
+/// Environment variable making the auth requirement explicit.
+///
+/// `1`/`true`/`on`/`yes` arms it, a clear no (`0`/`false`/`off`/`no`) records an
+/// explicit *not-required*, and anything else is ignored. It is a declaration,
+/// not an override: [`ServerConfig::auth_required_effective`] still forces the
+/// requirement on for a routable bind or [`EDGE_VAR`] = `tunnel`, because an
+/// explicit "no" must not be the spelling that publishes an ungated proxy.
+pub const AUTH_REQUIRED_VAR: &str = "AR_AUTH_REQUIRED";
+
+/// Environment variable naming the deployment edge.
+///
+/// `tunnel` — case-insensitive — means the listener sits behind a tunnel or
+/// other non-loopback edge, so the bearer gate is required exactly as a
+/// routable bind requires it. Any other value changes nothing.
+pub const EDGE_VAR: &str = "AR_EDGE";
+
+/// Environment variable listing the CORS origin allowlist, comma-separated.
+///
+/// Each entry is matched byte-for-byte against the request's `Origin` header —
+/// scheme, host and port included, so `https://app.example.com` and
+/// `https://app.example.com:8443` are different entries. Empty — the default —
+/// keeps the legacy echo on an open loopback server and allows no cross-origin
+/// reads on a gated one; there is no wildcard spelling.
+pub const CORS_ORIGINS_VAR: &str = "AR_CORS_ORIGINS";
+
+/// Environment variable bounding `x-ar-session` in bytes.
+///
+/// A session id over the bound — or carrying a byte outside printable ASCII —
+/// is ignored as if the header were absent: no pin, no 400. The default is
+/// [`DEFAULT_SESSION_MAX_LEN`].
+pub const SESSION_MAX_LEN_VAR: &str = "AR_SESSION_MAX_LEN";
+
+/// Environment variable bounding each session pin table's entry count.
+///
+/// [`ar_route::LkgpPins`] and [`ar_route::PrefixPins`] evict their least
+/// recently used entry past this cap. The default is
+/// [`DEFAULT_LKGP_MAX_ENTRIES`]; a value that is not a positive integer is
+/// ignored with a warning rather than refusing the config, on the same grounds
+/// as [`STREAM_TIMEOUT_VAR`].
+pub const LKGP_MAX_ENTRIES_VAR: &str = "AR_LKGP_MAX_ENTRIES";
+
+/// Default `x-ar-session` bound: 128 bytes of printable ASCII.
+pub const DEFAULT_SESSION_MAX_LEN: usize = 128;
+
+/// Default entry bound for each session pin table.
+pub const DEFAULT_LKGP_MAX_ENTRIES: usize = 10_000;
 
 /// The key [`STREAM_TIMEOUT_VAR`]'s bare-number form writes under.
 ///
@@ -323,7 +371,7 @@ pub struct RouteCombo {
     /// Never eligible for the winner — [`crate::routes::resolve`] picks over
     /// `targets` alone and only then extends the chain with these — so a pool
     /// entry cannot make a cheap provider win a healthy request. It exists to
-    /// widen *failover*, which is audit F-HIGH-2: the live `free-stack` combo
+    /// widen *failover*, which is audit F-HIGH-2: the live `primary-free` combo
     /// lists 2 targets against 7 candidates, and the 5 extras were only ever
     /// reachable by failing over.
     ///
@@ -370,6 +418,20 @@ pub struct RouteCombo {
     /// bounds streams only; non-streamed attempts keep the request deadline
     /// and `stream_start_timeout_secs`.
     pub max_ttft_ms: Option<u32>,
+    /// Strict `$0` admission for this combo's whole dispatch chain, carried
+    /// verbatim from [`ar_config::Combo::free_only`].
+    ///
+    /// `true` gates `targets:`, `pool:`, and every failover leg through
+    /// [`ar_route::RouteGate::free_only`] before ranking: only
+    /// `CostClass::Free` candidates survive, and an exhausted gate is the
+    /// explicit 503 the attempt loop already gives an empty chain — never a
+    /// paid fallback. `false` is every config written before the field.
+    pub free_only: bool,
+    /// The privacy tier this combo's requests require, carried verbatim from
+    /// [`ar_config::Combo::privacy_tier`]. `None`/`free_open` is the
+    /// permissive lane every existing combo routes under; `zdr` admits only
+    /// `zero_training` providers and currently answers the honest empty lane.
+    pub privacy_tier: Option<ar_registry::free::PrivacyTier>,
 }
 
 impl RouteCombo {
@@ -400,6 +462,8 @@ impl RouteCombo {
             context_length: None,
             max_attempts: None,
             max_ttft_ms: None,
+            free_only: false,
+            privacy_tier: None,
         }
     }
 
@@ -562,6 +626,38 @@ pub struct ServerConfig {
     /// [`ar_route::AttemptResilience::legacy`] to restore the single-sweep
     /// behaviour.
     pub resilience: ar_route::AttemptResilience,
+    /// The operator's explicit answer to "must this deployment have a gate".
+    ///
+    /// `None` — the default — declares nothing, and
+    /// [`Self::auth_required_effective`] still derives the requirement from the
+    /// deployment shape (`public`, and [`EDGE_VAR`] once
+    /// [`Self::with_auth_required_from_env`] has folded it in — a tunnel edge
+    /// overwrites even an explicit `Some(false)`, because a contradictory
+    /// config fails closed). `Some(false)` records an explicit *not required*
+    /// that cannot disarm a routable bind: the effective answer is
+    /// `explicit || public`, never the explicit value alone.
+    pub auth_required: Option<bool>,
+    /// Exact-match CORS origin allowlist.
+    ///
+    /// Empty — the default — keeps the pre-allowlist behaviour on an open
+    /// loopback server (the request `Origin` is echoed) and allows *no*
+    /// cross-origin reads on a gated one. A non-empty list is enforced on
+    /// every deployment: only a byte-exact match is echoed, and a preflight
+    /// from anything else is refused. Read from [`CORS_ORIGINS_VAR`] by the
+    /// `with_*_from_env` builders.
+    pub cors_origins: Vec<String>,
+    /// Byte bound for the `x-ar-session` header.
+    ///
+    /// A value over the bound — or one carrying a byte outside printable ASCII
+    /// — is ignored as if the header were absent: no pin, no error. Defaults
+    /// to [`DEFAULT_SESSION_MAX_LEN`]; read from [`SESSION_MAX_LEN_VAR`].
+    pub session_max_len: usize,
+    /// Entry bound for the `LkgpPins` and `PrefixPins` session tables.
+    ///
+    /// Past the bound the tables evict their least recently used entry.
+    /// Defaults to [`DEFAULT_LKGP_MAX_ENTRIES`]; read from
+    /// [`LKGP_MAX_ENTRIES_VAR`].
+    pub lkgp_max_entries: usize,
 }
 
 impl ServerConfig {
@@ -589,7 +685,25 @@ impl ServerConfig {
             provider_settings: BTreeMap::new(),
             deferred_headers: None,
             resilience: ar_route::AttemptResilience::full(),
+            auth_required: None,
+            cors_origins: Vec::new(),
+            session_max_len: DEFAULT_SESSION_MAX_LEN,
+            lkgp_max_entries: DEFAULT_LKGP_MAX_ENTRIES,
         }
+    }
+
+    /// Whether this deployment must refuse to serve without an armed gate.
+    ///
+    /// The effective requirement is `explicit || public` — see
+    /// [`Self::auth_required`] for why an explicit `Some(false)` cannot disarm
+    /// a routable bind. [`EDGE_VAR`] is *not* read here: it is folded into
+    /// [`Self::auth_required`] by [`Self::with_auth_required_from_env`], which
+    /// both shipped constructors chain, so the boot check answers from the
+    /// config alone and a test that never ran the env builders is
+    /// deterministic.
+    #[must_use]
+    pub fn auth_required_effective(&self) -> bool {
+        self.auth_required.unwrap_or(false) || self.public
     }
 
     /// The time-to-response-headers budget for one model.
@@ -752,6 +866,83 @@ impl ServerConfig {
         self
     }
 
+    /// Reads [`AUTH_REQUIRED_VAR`] and [`EDGE_VAR`] into [`Self::auth_required`].
+    ///
+    /// [`EDGE_VAR`] = `tunnel` forces `Some(true)` *after* the explicit variable
+    /// is read, so a tunnel deployment cannot be talked out of its gate by an
+    /// `AR_AUTH_REQUIRED=false` sitting next to it — the same fail-safe
+    /// direction [`Self::auth_required_effective`] keeps for `public`.
+    #[must_use]
+    pub fn with_auth_required_from_env(mut self) -> Self {
+        if let Some(raw) = env(AUTH_REQUIRED_VAR) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => self.auth_required = Some(true),
+                "0" | "false" | "off" | "no" => self.auth_required = Some(false),
+                // Unrecognised is not a "no": it declares nothing, and the
+                // deployment shape still decides.
+                _ => {}
+            }
+        }
+        if edge_is_tunnel() {
+            self.auth_required = Some(true);
+        }
+        self
+    }
+
+    /// Reads [`CORS_ORIGINS_VAR`] into [`Self::cors_origins`].
+    ///
+    /// Comma-separated, each entry trimmed; empty entries are dropped rather
+    /// than honoured, because `"https://a,,https://b"` is a typo and an empty
+    /// origin matches nothing anyway. No wildcard expansion: `*` is stored as
+    /// the literal `*` and matches only an `Origin` that literally reads `*`,
+    /// which no browser sends — the allowlist has no wildcard spelling.
+    #[must_use]
+    pub fn with_cors_origins_from_env(mut self) -> Self {
+        if let Some(raw) = env(CORS_ORIGINS_VAR) {
+            self.cors_origins = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        self
+    }
+
+    /// Reads [`SESSION_MAX_LEN_VAR`] into [`Self::session_max_len`].
+    ///
+    /// A value that is not a positive integer is dropped with a warning and the
+    /// default stands, on the same grounds as [`Self::with_timeouts_from_env`]:
+    /// one typo must not take down a server that was routing fine.
+    #[must_use]
+    pub fn with_session_max_len_from_env(mut self) -> Self {
+        if let Some(raw) = env(SESSION_MAX_LEN_VAR) {
+            match raw.trim().parse::<usize>() {
+                Ok(n) if n > 0 => self.session_max_len = n,
+                _ => eprintln!(
+                    "ar: {SESSION_MAX_LEN_VAR} ignored {raw:?}: not a positive integer; keeping {DEFAULT_SESSION_MAX_LEN}"
+                ),
+            }
+        }
+        self
+    }
+
+    /// Reads [`LKGP_MAX_ENTRIES_VAR`] into [`Self::lkgp_max_entries`].
+    ///
+    /// Same warn-and-keep-default contract as [`Self::with_session_max_len_from_env`].
+    #[must_use]
+    pub fn with_lkgp_max_entries_from_env(mut self) -> Self {
+        if let Some(raw) = env(LKGP_MAX_ENTRIES_VAR) {
+            match raw.trim().parse::<usize>() {
+                Ok(n) if n > 0 => self.lkgp_max_entries = n,
+                _ => eprintln!(
+                    "ar: {LKGP_MAX_ENTRIES_VAR} ignored {raw:?}: not a positive integer; keeping {DEFAULT_LKGP_MAX_ENTRIES}"
+                ),
+            }
+        }
+        self
+    }
+
     /// Reads the File-mode `config.yaml` into a server config.
     ///
     /// The first combo is the default chain, so a listener that is given no
@@ -901,12 +1092,20 @@ impl ServerConfig {
             provider_settings: cfg.provider_settings.clone(),
             deferred_headers: None,
             resilience: ar_route::AttemptResilience::full(),
+            auth_required: None,
+            cors_origins: Vec::new(),
+            session_max_len: DEFAULT_SESSION_MAX_LEN,
+            lkgp_max_entries: DEFAULT_LKGP_MAX_ENTRIES,
         }
         .with_http_master_key_from_env()
         .with_auth_mode_from_env()
         .with_timeouts_from_env()
         .with_model_discovery_from_env()
-        .with_deferred_headers_from_env())
+        .with_deferred_headers_from_env()
+        .with_auth_required_from_env()
+        .with_cors_origins_from_env()
+        .with_session_max_len_from_env()
+        .with_lkgp_max_entries_from_env())
     }
 
     /// The combo a client's `model` names.
@@ -1085,6 +1284,12 @@ impl ServerConfig {
                     .or_else(|| self.combo_context(c, discovered))
                     .unwrap_or(card.context_length);
                 card.lane = self.combo_lane(c);
+                // The card `ModelCard::new` built answered for the combo *id*
+                // as if it were a provider — `unknown`/`free_open` on every
+                // row, which mislabeled paid lanes like `mistral-5-flash`.
+                // The honest verdicts aggregate the legs instead.
+                card.cost_class = self.combo_cost_class(c);
+                card.privacy_tier = self.combo_privacy_tier(c, card.cost_class);
                 card
             })
             .collect()
@@ -1123,6 +1328,65 @@ impl ServerConfig {
         } else {
             Lane::Chat
         }
+    }
+
+    /// The strict-$0 verdict a combo card advertises, aggregated over every
+    /// leg that can serve the request — `targets:` and `pool:` alike, since a
+    /// pool entry is a real failover path.
+    ///
+    /// Uniform legs keep their class (`free`, `paid`, `unknown`); any mix —
+    /// free beside paid, or either beside unknown — reports
+    /// [`CostClass::Mixed`], which says "this chain can spend" without
+    /// hiding which side of $0 each leg sits on. `Mixed` is an advertisement
+    /// only: the `free_only` gate still admits `Free` alone.
+    fn combo_cost_class(&self, combo: &RouteCombo) -> CostClass {
+        let (mut free, mut paid, mut unknown) = (0usize, 0usize, 0usize);
+        for t in combo.targets.iter().chain(combo.pool.iter()) {
+            match ar_registry::free::cost_class(t.provider.as_ref(), &t.model) {
+                CostClass::Free => free += 1,
+                CostClass::Paid => paid += 1,
+                CostClass::Unknown | CostClass::Mixed => unknown += 1,
+            }
+        }
+        match (free > 0, paid > 0, unknown > 0) {
+            (true, false, false) => CostClass::Free,
+            (false, true, false) => CostClass::Paid,
+            (false, false, true) => CostClass::Unknown,
+            // No legs at all cannot reach here — `combo_survives` already
+            // dropped an empty chain — but a defensive `Unknown` keeps the
+            // fail-closed answer if that ever changes.
+            _ => {
+                if free + paid + unknown == 0 {
+                    CostClass::Unknown
+                } else {
+                    CostClass::Mixed
+                }
+            }
+        }
+    }
+
+    /// The `privacy_tier` a combo card advertises, or `None` to omit it.
+    ///
+    /// `free_open` names the *free* open lane, so it is only honest on a
+    /// combo whose aggregate cost verdict is `Free` — a chain that can
+    /// spend money is not confined to that lane and must not claim it
+    /// (the `mistral-5-flash` mislabel this fixes). `zdr` is emitted only
+    /// when *every* leg's provider declares `zero_training`; anything else
+    /// omits the field rather than guessing.
+    fn combo_privacy_tier(
+        &self,
+        combo: &RouteCombo,
+        cost_class: CostClass,
+    ) -> Option<ar_registry::free::PrivacyTier> {
+        let mut legs = combo.targets.iter().chain(combo.pool.iter()).peekable();
+        legs.peek()?;
+        if legs.all(|t| {
+            ar_registry::free::PrivacyTier::capability(t.provider.as_ref())
+                == ar_registry::free::PrivacyTier::Zdr
+        }) {
+            return Some(ar_registry::free::PrivacyTier::Zdr);
+        }
+        (cost_class == CostClass::Free).then_some(ar_registry::free::PrivacyTier::FreeOpen)
     }
 
     /// Whether the operator's `blocked_providers` list drops this provider.
@@ -1358,6 +1622,10 @@ impl ServerConfig {
         .with_timeouts_from_env()
         .with_model_discovery_from_env()
         .with_deferred_headers_from_env()
+        .with_auth_required_from_env()
+        .with_cors_origins_from_env()
+        .with_session_max_len_from_env()
+        .with_lkgp_max_entries_from_env()
     }
 
     /// Builds a single-chain config from already-resolved values.
@@ -1431,6 +1699,15 @@ fn env_public() -> bool {
         let v = v.trim().to_ascii_lowercase();
         matches!(v.as_str(), "1" | "true" | "yes" | "on")
     })
+}
+
+/// Whether [`EDGE_VAR`] declares a tunnel edge, which requires the gate.
+///
+/// Read only inside [`ServerConfig::with_auth_required_from_env`], which folds
+/// the answer into [`ServerConfig::auth_required`] — keeping the boot check
+/// (`auth_required_effective`) a pure function of the config.
+fn edge_is_tunnel() -> bool {
+    env(EDGE_VAR).is_some_and(|v| v.trim().eq_ignore_ascii_case("tunnel"))
 }
 
 /// Parses [`STREAM_TIMEOUT_VAR`]'s value into the deadline table.
@@ -1669,6 +1946,11 @@ pub(crate) fn route_combo(
     // And the first-byte budget: the request path turns it into the attempt
     // loop's `first_byte_window` for this combo's dispatches.
     route.max_ttft_ms = combo.max_ttft_ms;
+    // The admission gate, carried verbatim like the fields above: `routes.rs`
+    // folds it into the `pick_filtered` skip predicate and the pool walk, so
+    // a gated combo can never fall through to a paid or non-zdr leg.
+    route.free_only = combo.free_only;
+    route.privacy_tier = combo.privacy_tier;
     if let Some(compression) = &combo.compression {
         route.compression = Some(compression.step());
     }
@@ -2136,9 +2418,10 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     use super::{
-        AUTH_MODE_VAR, AuthMode, ComboError, ComboTarget, DISCOVERY_VAR, DefaultChain,
-        HTTP_MASTER_KEY_VAR, RouteCombo, STREAM_TIMEOUT_VAR, ServerConfig, provider_headers,
-        split_target,
+        AUTH_MODE_VAR, AUTH_REQUIRED_VAR, AuthMode, ComboError, ComboTarget, CORS_ORIGINS_VAR,
+        CostClass, DISCOVERY_VAR, DefaultChain, EDGE_VAR, HTTP_MASTER_KEY_VAR,
+        LKGP_MAX_ENTRIES_VAR, RouteCombo, SESSION_MAX_LEN_VAR, STREAM_TIMEOUT_VAR, ServerConfig,
+        provider_headers, split_target,
     };
     use crate::exec::ProviderConfig;
 
@@ -2902,6 +3185,68 @@ combos:
         assert_eq!(stack.context_length, 1_000_000);
     }
 
+    /// The R4 regression shape: a combo card must aggregate its legs' verdicts,
+    /// never answer for the combo id as if it were a provider.
+    fn combo_card(yaml: &str, id: &str) -> crate::models::ModelCard {
+        let cfg = parse(yaml).expect("config parses");
+        ServerConfig::from_ar_config(&cfg, None, None, false, None)
+            .expect("combos build")
+            .model_cards()
+            .into_iter()
+            .find(|c| c.id == id)
+            .expect("combo card")
+    }
+
+    #[test]
+    fn a_free_only_combo_card_reports_free_and_free_open() {
+        let card = combo_card(
+            "keys:\n  cline: k\nproviders:\n  - id: cline\n    key: cline\ncombos:\n  - id: primary-free\n    strategy: priority\n    free_only: true\n    targets: [cline/a:free, cline/b:free]\n",
+            "primary-free",
+        );
+        assert_eq!(card.cost_class, CostClass::Free);
+        assert_eq!(
+            card.privacy_tier,
+            Some(ar_registry::free::PrivacyTier::FreeOpen)
+        );
+    }
+
+    #[test]
+    fn a_paid_combo_card_reports_paid_and_omits_free_open() {
+        // The R4 mislabel: `mistral-5-flash` used to emit `free_open` because
+        // the card answered for the combo id, not its paid leg.
+        let card = combo_card(
+            "keys:\n  mistral: k\nproviders:\n  - id: mistral\n    key: mistral\ncombos:\n  - id: mistral-5-flash\n    strategy: priority\n    targets: [mistral/mistral-small-latest]\n",
+            "mistral-5-flash",
+        );
+        assert_eq!(card.cost_class, CostClass::Paid);
+        assert_eq!(card.privacy_tier, None, "a paid chain is not the free lane");
+    }
+
+    #[test]
+    fn a_mixed_combo_card_reports_mixed_and_omits_privacy_tier() {
+        // A `:free` target beside a paid one, with the paid leg only in the
+        // failover `pool:` — the aggregate must count the bench too, or the
+        // card would under-report what the chain can spend.
+        let card = combo_card(
+            "keys:\n  cline: k\n  mistral: k\nproviders:\n  - id: cline\n    key: cline\n  - id: mistral\n    key: mistral\ncombos:\n  - id: mixed-stack\n    strategy: priority\n    targets: [cline/a:free]\n    pool: [mistral/mistral-small-latest]\n",
+            "mixed-stack",
+        );
+        assert_eq!(card.cost_class, CostClass::Mixed);
+        assert_eq!(card.privacy_tier, None);
+    }
+
+    #[test]
+    fn an_unknown_leg_combo_card_reports_unknown_not_free() {
+        // `cline/x` has no `:free` suffix and no budget row: `unknown`, the
+        // fail-closed verdict, must survive aggregation intact.
+        let card = combo_card(
+            "keys:\n  cline: k\nproviders:\n  - id: cline\n    key: cline\ncombos:\n  - id: opaque\n    strategy: priority\n    targets: [cline/x]\n",
+            "opaque",
+        );
+        assert_eq!(card.cost_class, CostClass::Unknown);
+        assert_eq!(card.privacy_tier, None);
+    }
+
     #[test]
     fn reports_no_provider_when_unconfigured() {
         let c = ServerConfig::single(1, Strategy::Priority, vec![]);
@@ -3145,11 +3490,11 @@ combos:
         // Live OmniRoute combos address nested model paths
         // (`nvidia/moonshotai/kimi-k3`); the rsplit half names no provider,
         // so the first slash wins when it names one.
-        let yaml = "keys:\n  nvidia: k\nproviders:\n  - id: nvidia\n    key: nvidia\ncombos:\n  - id: free-stack\n    strategy: least-used\n    targets:\n      - nvidia/moonshotai/kimi-k3\n      - nvidia/z-ai/glm-5.3\n";
+        let yaml = "keys:\n  nvidia: k\nproviders:\n  - id: nvidia\n    key: nvidia\ncombos:\n  - id: primary-free\n    strategy: least-used\n    targets:\n      - nvidia/moonshotai/kimi-k3\n      - nvidia/z-ai/glm-5.3\n";
         let cfg = parse(yaml).expect("config parses");
         let server =
             ServerConfig::from_ar_config(&cfg, None, None, false, None).expect("combos build");
-        let combo = server.combo("free-stack").expect("combo exists");
+        let combo = server.combo("primary-free").expect("combo exists");
         let got: Vec<(String, String)> = server
             .candidates(Some(combo))
             .iter()
@@ -3608,7 +3953,7 @@ combos:
     /// dropped it would silently unscop the pool without a compile error.
     #[test]
     fn keeps_the_credential_names_a_shared_pool_is_derived_from() {
-        let yaml = "keys:\n  shared: k\ncustom_providers:\n  - id: exp-labs\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai/v1\n    key_ref: shared\n  - id: exp-systemone\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai\n    endpoint: /v1/systemone\n    key_ref: shared\n  - id: exp-decisions\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai\n    endpoint: /v1/decisions\n    key_ref: shared\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - exp-labs/gpt-6-luna\n      - exp-systemone/systemone\n      - exp-decisions/decisions\n";
+        let yaml = "keys:\n  shared: k\ncustom_providers:\n  - id: exp-labs\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai/v1\n    key_ref: shared\n  - id: exp-alpha\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai\n    endpoint: /v1/systemone\n    key_ref: shared\n  - id: exp-beta\n    protocol: openai-compatible\n    base_url: https://api.experientiallabs.ai\n    endpoint: /v1/decisions\n    key_ref: shared\ncombos:\n  - id: c\n    strategy: priority\n    targets:\n      - exp-labs/gpt-6-luna\n      - exp-alpha/systemone\n      - exp-beta/decisions\n";
         let cfg = parse(yaml).expect("config parses");
         let server =
             ServerConfig::from_ar_config(&cfg, None, None, false, None).expect("the node merges");
@@ -3911,6 +4256,101 @@ combos:
         let _held = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = ServerConfig::from_env();
         assert!(!cfg.model_discovery, "an unset variable arms nothing");
+    }
+
+    /// EXEC-01 INV-4: `AR_EDGE=tunnel` is auth-required spelled in env, and it
+    /// has to survive into the field the boot check reads — a tunnel edge
+    /// serves non-loopback callers by definition.
+    #[test]
+    fn a_tunnel_edge_marks_auth_required() {
+        let cfg = with_env(&[(EDGE_VAR, "tunnel")], || {
+            ServerConfig::from_env().auth_required
+        });
+        assert_eq!(cfg, Some(true));
+    }
+
+    #[test]
+    fn a_tunnel_edge_is_case_and_space_insensitive() {
+        let cfg = with_env(&[(EDGE_VAR, "  Tunnel ")], || {
+            ServerConfig::from_env().auth_required
+        });
+        assert_eq!(cfg, Some(true));
+    }
+
+    #[test]
+    fn a_non_tunnel_edge_leaves_auth_required_to_other_signals() {
+        for v in ["direct", "", "tunnelx"] {
+            let cfg = with_env(&[(EDGE_VAR, v)], || {
+                ServerConfig::from_env().auth_required
+            });
+            assert_ne!(cfg, Some(true), "{v:?} must not arm the requirement");
+        }
+    }
+
+    /// A tunnel edge outranks even an explicit opt-out: `auth_required=false`
+    /// on `AR_EDGE=tunnel` is a contradictory config, and the safe reading of
+    /// a contradiction is the one that keeps the gate armed.
+    #[test]
+    fn a_tunnel_edge_overrides_an_explicit_opt_out() {
+        let cfg = with_env(&[(AUTH_REQUIRED_VAR, "false"), (EDGE_VAR, "tunnel")], || {
+            ServerConfig::from_env().auth_required
+        });
+        assert_eq!(cfg, Some(true));
+    }
+
+    /// The effective check is `explicit || public`: `Some(false)` still cannot
+    /// disarm a routable bind, but on loopback it is a real opt-out.
+    #[test]
+    fn auth_required_effective_ors_public_with_the_explicit_flag() {
+        let mut cfg = ServerConfig::single(0, Strategy::Priority, Vec::new());
+        assert!(!cfg.auth_required_effective(), "loopback default is open");
+        cfg.auth_required = Some(false);
+        assert!(!cfg.auth_required_effective());
+        cfg.public = true;
+        assert!(
+            cfg.auth_required_effective(),
+            "a public bind requires auth regardless of the explicit flag"
+        );
+        cfg.auth_required = Some(true);
+        assert!(cfg.auth_required_effective());
+    }
+
+    #[test]
+    fn cors_origins_parses_a_comma_separated_list() {
+        let origins = with_env(&[(CORS_ORIGINS_VAR, "https://a.test, https://b.test")], || {
+            ServerConfig::from_env().cors_origins
+        });
+        assert_eq!(origins, ["https://a.test", "https://b.test"]);
+    }
+
+    #[test]
+    fn cors_origins_defaults_empty_so_nothing_is_wildcarded() {
+        let origins = with_env(&[], || ServerConfig::from_env().cors_origins);
+        assert!(origins.is_empty());
+    }
+
+    #[test]
+    fn session_and_lkgp_caps_take_env_overrides_with_safe_floors() {
+        let (session, lkgp) = with_env(
+            &[(SESSION_MAX_LEN_VAR, "64"), (LKGP_MAX_ENTRIES_VAR, "500")],
+            || {
+                let cfg = ServerConfig::from_env();
+                (cfg.session_max_len, cfg.lkgp_max_entries)
+            },
+        );
+        assert_eq!((session, lkgp), (64, 500));
+        let (session, lkgp) = with_env(
+            &[(SESSION_MAX_LEN_VAR, "0"), (LKGP_MAX_ENTRIES_VAR, "garbage")],
+            || {
+                let cfg = ServerConfig::from_env();
+                (cfg.session_max_len, cfg.lkgp_max_entries)
+            },
+        );
+        assert_eq!(
+            (session, lkgp),
+            (128, 10_000),
+            "bad values must fall back to the defaults"
+        );
     }
 
     /// Sets every named variable, builds, then clears them all.

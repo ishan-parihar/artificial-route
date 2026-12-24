@@ -4,17 +4,22 @@
 # ledger. A smoke reply is not enough — the tool has to actually run.
 set -uo pipefail
 
-BIN=/home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-route/target/release/aroute
+# Environment:
+#   AR_REPO_ROOT     repo checkout            (default: parent of this script)
+#   AROUTE_BIN       built aroute binary      (default: $AR_REPO_ROOT/target/release/aroute)
+#   AR_E2E_SSH       ssh prefix reaching the ROUTER host, e.g. "ssh -p 2222 user@host"
+#   AR_E2E_MODEL     combo id the run should land on
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${AR_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+BIN="${AROUTE_BIN:-$REPO/target/release/aroute}"
+MODEL="${AR_E2E_MODEL:?set AR_E2E_MODEL to the combo id this check should land on}"
+SSH="${AR_E2E_SSH:?set AR_E2E_SSH to an ssh prefix that reaches the router host (e.g. ssh -p PORT user@host)}"
 LEDGER="$HOME/.config/ar/usage.sqlite"
 WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/codex-e2e.XXXXXX")
 
 fail=0
 ok()  { echo "PASS: $1"; }
 bad() { echo "FAIL: $1"; fail=1; }
-
-# The base config points Codex at the VPS router, so the VPS is where the rows
-# land — the local ledger is a different install's and does not move.
-SSH="ssh -p 00000 -o ConnectTimeout=15 -o BatchMode=yes nerd@192.0.2.1"
 
 # The last row id before the run, so the new row is identifiable.
 before=$($SSH 'sqlite3 ~/.config/ar/usage.sqlite "select coalesce(max(id),0) from usage;"' 2>/dev/null || echo 0)
@@ -24,7 +29,7 @@ PROMPT='Use the sourcehound MCP server to search for news about the Rust foundat
 
 # Codex refuses to run outside a trusted directory, so the run happens in the
 # repo, which the base config already trusts.
-cd /home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-route
+cd "$REPO"
 
 # The key is *removed* from the environment rather than exported into it.
 # Exporting it is the condition that hid the bug: a shell that sources the
@@ -33,13 +38,13 @@ cd /home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-rout
 # and a turn has to work with no key in the environment at all.
 unset AROUTE_API_KEY
 
-out=$(env -u AROUTE_API_KEY timeout 600 codex exec -m large-stack "$PROMPT" < /dev/null 2>&1)
+out=$(env -u AROUTE_API_KEY timeout 600 codex exec -m "$MODEL" "$PROMPT" < /dev/null 2>&1)
 rc=$?
 
 if [ "$rc" = 0 ]; then
-  ok "plain 'codex exec -m large-stack' exited 0"
+  ok "plain 'codex exec' run exited 0"
 else
-  bad "plain 'codex exec -m large-stack' exited $rc: $out"
+  bad "plain 'codex exec' run exited $rc: $out"
 fi
 
 # The tool must have run: Codex prints the server and tool names.
@@ -78,17 +83,17 @@ else
   bad "no new ledger row (before=$before after=$after)"
 fi
 
-newrows=$($SSH "sqlite3 ~/.config/ar/usage.sqlite \"select count(*) from usage where id > $before and combo='large-stack';\"" 2>/dev/null || echo 0)
+newrows=$($SSH "sqlite3 ~/.config/ar/usage.sqlite \"select count(*) from usage where id > $before and combo='$MODEL';\"" 2>/dev/null || echo 0)
 if [ "$newrows" -gt 0 ]; then
-  ok "$newrows new large-stack row(s) on the router's ledger"
+  ok "$newrows new lane row(s) on the router's ledger"
 else
-  bad "no new large-stack row on the router's ledger"
+  bad "no new lane row on the router's ledger"
 fi
 
 # The row's token count has to match what Codex reported, or the traffic went
 # somewhere else. Codex prints the label and the number on separate lines.
 reported=$(printf '%s\n' "$out" | grep -A1 -E '^tokens used$' | tail -1 | grep -oE '[0-9,]+' | tr -d ,)
-ledger_tokens=$($SSH "sqlite3 ~/.config/ar/usage.sqlite \"select coalesce(sum(total_tokens),0) from usage where id > $before and combo='large-stack';\"" 2>/dev/null || echo 0)
+ledger_tokens=$($SSH "sqlite3 ~/.config/ar/usage.sqlite \"select coalesce(sum(total_tokens),0) from usage where id > $before and combo='$MODEL';\"" 2>/dev/null || echo 0)
 if [ -n "$reported" ] && [ "$ledger_tokens" != "0" ]; then
   # The ledger records each upstream call the turn made, and Codex's number
   # is the whole turn, so the ledger's total is at least the reported one.

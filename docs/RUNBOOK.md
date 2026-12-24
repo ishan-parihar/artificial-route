@@ -3,7 +3,7 @@
 | task | command | traps |
 |---|---|---|
 
-## Deploying to the edge-node VPS (`edge-node`, Debian 12, glibc 2.36)
+## Deploying to the edge VPS (`edge`, Debian 12, glibc 2.36)
 
 - **Build the static musl binary, never the host build.** The local release build links
   glibc 2.39 and fails on the VPS with `GLIBC_2.39 not found`. Use the release recipe:
@@ -32,16 +32,16 @@
   sed -i "s|^AR_HTTP_MASTER_KEY=.*|AR_HTTP_MASTER_KEY=$NEW|" ~/.config/ar/ar.env
   sed -i "s|^AR_MASTER_KEY=.*|AR_MASTER_KEY=$NEW|" ~/.config/ar/ar.env
   set -a; . ~/.config/ar/ar.env; set +a
-  aroute keys arm-gate --key-id edge-node-harness --key "$NEW"
+  aroute keys arm-gate --key-id edge-harness --key "$NEW"
   systemctl --user restart aroute
-  aroute keys mint --key-id edge-node-harness   # the new token
+  aroute keys mint --key-id edge-harness   # the new token
   ```
-  Then copy the token into the three harness configs (opencode `provider.ar.options.apiKey`, omp `models.yml` `providers.aroute.apiKey`, `~/.jcode/provider-omniroute.env`) and `~/.config/ar/edge-node-gate-token.jwt`.
+  Then copy the token into the three harness configs (opencode `provider.ar.options.apiKey`, omp `models.yml` `providers.aroute.apiKey`, `~/.jcode/provider-omniroute.env`) and `~/.config/ar/edge-gate-token.jwt`.
 - **Recovery when the store exists but no master is exported (2026-11-30, verified live).** The
   VPS had a `credentials.db` and an `ar.env` with no `AR_MASTER_KEY`, so `doctor` reported
   `store,fail ... master key unavailable` and the gate resolved to *loopback only* — while cloudflared
-  reached it, which left `aroute.redacted-user.com` serving `/v1/models` and dispatching
-  `/v1/chat/completions` **anonymously**. `aroute keys arm-gate --key-id edge-node-harness` run with
+  reached it, which left `aroute.example.test` serving `/v1/models` and dispatching
+  `/v1/chat/completions` **anonymously**. `aroute keys arm-gate --key-id edge-harness` run with
   the service environment recovered it: it wrote a fresh `http-gate` row encrypted under the
   `AR_MASTER_KEY` appended first, and `crates/ar-cli/src/serve.rs:146` makes the store row win over
   any env-derived key, so an unset `AR_HTTP_MASTER_KEY` cannot desync the server. After the restart

@@ -358,7 +358,7 @@ pub enum Command {
     /// Write a Codex `model_catalog_json` listing this router's combos.
     ///
     /// Codex CLI refuses to *recognise* a model it has no metadata for: it
-    /// prints `Model metadata for `large-stack` not found`, serves the model at
+    /// prints `Model metadata for `alpha-lane` not found`, serves the model at
     /// a fallback 272K window instead of the lane's real one, and adds a hosted
     /// `web_search` tool to every request — a tool this router cannot run, so
     /// the request is refused outright.
@@ -429,6 +429,35 @@ pub enum Command {
     ///   aroute token --env-file /path/to/key.env
     #[command(verbatim_doc_comment)]
     Token(crate::codex::TokenArgs),
+
+    /// Artificial Analysis model rankings: refresh, show, compare.
+    ///
+    /// `refresh` pulls the public v2 model list into a dated, versioned cache
+    /// (`${AR_STATE_DIR:-~/.local/state/ar}/aa-rankings.json`, 7-day freshness
+    /// guidance); `show` and `compare` answer from that cache with no network
+    /// and no key. A refresh that would cross an `intelligence_index_version`
+    /// boundary is refused unless `--allow-version-change` is passed — scores
+    /// from different index versions are not comparable.
+    ///
+    /// Examples:
+    ///   aroute rankings refresh
+    ///   aroute rankings show --min-score 30 --json
+    ///   aroute rankings compare glm-5-4 kimi-k3-1-pro
+    #[command(verbatim_doc_comment)]
+    Rankings(crate::rankings::RankingsArgs),
+
+    /// The embedded `router-ops` skill: list, print, install.
+    ///
+    /// The skill payload is compiled into the binary, so it works from any
+    /// install with no checkout. `install` writes it under an agent-skills
+    /// directory (`~/.agents/skills` by default).
+    ///
+    /// Examples:
+    ///   aroute skill list
+    ///   aroute skill print --file references/operator-rules.md
+    ///   aroute skill install --dir ~/.agents/skills
+    #[command(verbatim_doc_comment)]
+    Skill(crate::skill::SkillArgs),
 
     /// Support development 💜
     Donate,

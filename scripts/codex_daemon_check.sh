@@ -12,12 +12,23 @@
 # would only prove the catalog file is right, not that Codex reads it.
 set -uo pipefail
 
-BIN=/home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-route/target/release/aroute
-HOME_DIR="$HOME/.codex"
+# Environment:
+#   AR_REPO_ROOT   repo checkout            (default: parent of this script)
+#   AROUTE_BIN     built aroute binary      (default: $AR_REPO_ROOT/target/release/aroute)
+#   AR_CODEX_HOME  codex home dir           (default: ~/.codex)
+#   AR_ROUTER_CONFIG  router config.yaml    (default: ~/.config/ar/config.yaml)
+#   AR_E2E_MODEL   a lane slug the picker must list
+#   AR_EXPECT_LANES  minimum 'via aroute' lanes expected (default 13)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${AR_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+BIN="${AROUTE_BIN:-$REPO/target/release/aroute}"
+ROUTER_CONFIG="${AR_ROUTER_CONFIG:-$HOME/.config/ar/config.yaml}"
+MODEL_SLUG="${AR_E2E_MODEL:?set AR_E2E_MODEL to a lane slug the picker must list}"
+EXPECT_LANES="${AR_EXPECT_LANES:-13}"
+HOME_DIR="${AR_CODEX_HOME:-$HOME/.codex}"
 CATALOG="$HOME_DIR/aroute-models.json"
 PROBE="zzprobe-daemon-test"
 SESSION="codex-daemon-check"
-REPO=/home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-route
 
 fail=0
 ok()  { echo "PASS: $1"; }
@@ -82,8 +93,8 @@ if printf '%s' "$before" | grep -q "$PROBE"; then
 else
   ok "the long-running daemon's picker does not list the probe lane"
 fi
-if printf '%s' "$before" | grep -q "large-stack"; then
-  ok "the long-running daemon's picker already lists the 13 lanes"
+if printf '%s' "$before" | grep -q "$MODEL_SLUG"; then
+  ok "the long-running daemon's picker already lists the expected lanes"
 else
   bad "the long-running daemon's picker does not list the lanes"
 fi
@@ -108,10 +119,10 @@ fi
 # counts the repeats.
 lane_names=$(printf '%s\n' "$after" | grep -oE "[a-z0-9./-]+ +via aroute" | awk '{print $1}' | sort -u)
 listed=$(printf '%s\n' "$lane_names" | grep -c . || true)
-if [ "$listed" -ge 13 ]; then
+if [ "$listed" -ge "$EXPECT_LANES" ]; then
   ok "the picker lists $listed 'via aroute' lanes"
 else
-  bad "the picker lists only $listed 'via aroute' lanes, not 13: $lane_names"
+  bad "the picker lists only $listed 'via aroute' lanes, not $EXPECT_LANES: $lane_names"
 fi
 
 # --- 5. the command does the restart itself, and says so -------------------
@@ -120,7 +131,7 @@ fi
 # both `env_key` and `auth` — `provider auth cannot be combined with
 # env_key` — so the *next* session fails to load its config at all. The
 # credential has to come from the same place every time.
-out=$("$BIN" codex --codex-home "$HOME_DIR" --config "$HOME/.config/ar/config.yaml" --auth-command --force 2>&1)
+out=$("$BIN" codex --codex-home "$HOME_DIR" --config "$ROUTER_CONFIG" --auth-command --force 2>&1)
 if printf '%s' "$out" | grep -qi "daemon: restarted"; then
   ok "the command reports the daemon as restarted"
 else
@@ -136,7 +147,7 @@ d["models"] = [x for x in d["models"] if x.get("slug") != probe]
 json.dump(d, open(path, "w"), indent=2)
 print("probe lane removed")
 PY
-"$BIN" codex --codex-home "$HOME_DIR" --config "$HOME/.config/ar/config.yaml" --auth-command --force >/dev/null 2>&1
+"$BIN" codex --codex-home "$HOME_DIR" --config "$ROUTER_CONFIG" --auth-command --force >/dev/null 2>&1
 
 echo
 if [ "$fail" = 0 ]; then echo "CODEX_DAEMON_CHECK: PASS"; else echo "CODEX_DAEMON_CHECK: FAIL"; fi

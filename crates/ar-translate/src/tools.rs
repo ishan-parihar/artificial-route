@@ -326,6 +326,7 @@ pub(crate) fn openai_tool_calls(rest: &Value) -> Result<Vec<ToolCall>, Translate
                 name: name.to_owned(),
                 arguments,
                 namespace: None,
+                thought_signature: None,
             })
         })
         .collect()

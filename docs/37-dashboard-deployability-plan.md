@@ -235,7 +235,7 @@ operator must stay inside; anything outside it is simply ignored, but anything
 
 | var | value | why |
 |---|---|---|
-| `DATA_DIR` | `/home/user/.config/ar/dashboard-data` | the dashboard's own store; must match `crates/ar-cli/src/dashboard.rs:25` so `aroute sync` finds the same DB (`commands.rs:2078`) |
+| `DATA_DIR` | `$HOME/.config/ar/dashboard-data` | the dashboard's own store; must match `crates/ar-cli/src/dashboard.rs:25` so `aroute sync` finds the same DB (`commands.rs:2078`) |
 | `JWT_SECRET` | `openssl rand -base64 48` | signs the dashboard session cookie (30 d, chunk `[root-of-the-server]__1xc1lr1._.js` `mintDashboardSessionToken`) |
 | `API_KEY_SECRET` | `openssl rand -hex 32` | HMAC secret for the `sk-` key CRC — **required, minLength 16** |
 | `INITIAL_PASSWORD` | a strong operator password | makes `setupComplete` true and forces the management tier to demand auth; without it the panel tier is exempt for bootstrap (chunk `src_18fjw2y._.js`) |
@@ -424,7 +424,7 @@ each option gets the orchestrator's added note.
 
 ### Option 1 — Publish nothing; SSH-forward the dashboard
 
-`ssh -L 20149:127.0.0.1:20149 edge-node`.
+`ssh -L 20149:127.0.0.1:20149 edge`.
 *Changes:* none to the code; one operator habit.
 *Blast radius:* zero — the dashboard's own loopback bind
 (`crates/ar-cli/src/dashboard.rs:111` `.env("HOSTNAME","127.0.0.1")`) is the
@@ -439,9 +439,9 @@ to be forwarded to. §4 is its prerequisite.
 
 ### Option 2 — Separate hostname + Cloudflare Access, no path mount
 
-`dashboard.redacted-user.com` → `http://127.0.0.1:20149`, wrapped in a
+`dashboard.example.com` → `http://127.0.0.1:20149`, wrapped in a
 Cloudflare Access policy, plus `REQUIRE_API_KEY=true` and
-`OMNIROUTE_PUBLIC_BASE_URL=https://dashboard.redacted-user.com` in the
+`OMNIROUTE_PUBLIC_BASE_URL=https://dashboard.example.com` in the
 dashboard unit's environment.
 *Changes:* DNS record; one ingress rule; an Access app; the env vars in §B2's
 table.
@@ -452,7 +452,7 @@ hostname is untouched, so a mistake here cannot expose the proxy.
 own keys are used; (iii) the **`via-proxy` locality question** (§7) must be
 settled first; (iv) `httpHostHeader` must be **omitted** for this rule so the
 app sees the public host, or the browser-write origin check 403s.
-*Verify:* `curl -I https://dashboard.redacted-user.com/` from outside → 302 to
+*Verify:* `curl -I https://dashboard.example.com/` from outside → 302 to
 the Access login; an anonymous `POST /api/v1/chat/completions` → **401**; the
 UI's own API calls still work from a browser.
 
@@ -462,7 +462,7 @@ UI's own API calls still work from a browser.
 time, `dashboard/dist/server.js:12`) — a **build-machine artifact change**, so
 it is a *different* tarball from §4's, and the release must carry both or the
 option must be re-cut per release; a new ingress rule **before** the catch-all;
-`OMNIROUTE_PUBLIC_BASE_URL=https://aroute.redacted-user.com/dash`.
+`OMNIROUTE_PUBLIC_BASE_URL=https://aroute.example.test/dash`.
 *Blast radius:* **the highest of the three** — the dashboard's second gateway
 would live on the same origin as `/v1`, so one Access/ingress mistake exposes
 the proxy too.
@@ -545,7 +545,7 @@ any row is FALSE, the dashboard does not get an ingress rule.
 | C5 | **`OMNIROUTE_TRUST_PROXY` is `none`** (the default), and `OMNIROUTE_PUBLIC_BASE_URL` is set to the dashboard's **public** origin so the browser-origin check passes without trusting forwarded headers. | `grep OMNIROUTE_TRUST_PROXY` in the unit's environment → `none`; `grep OMNIROUTE_PUBLIC_BASE_URL` → the exact public origin. A browser write from the public origin → **not 403 `INVALID_ORIGIN`**. |
 | C6 | **The dashboard's credential store is NOT the provider keys.** The dashboard must hold no `provider_connections.api_key` rows, or must hold them under a `STORAGE_ENCRYPTION_KEY` the operator controls and rotates. Otherwise publishing it publishes a second copy of the provider keys (`enc:v1:`). | `sqlite3 ~/.config/ar/dashboard-data/storage.sqlite "select count(*) from provider_connections where api_key like 'enc:v1:%';"` → **0**, or the operator accepts and owns that copy explicitly. |
 | C7 | **The dashboard's gateway cannot spend the operator's money anonymously.** If C1 is FALSE, the only remaining control is that the dashboard holds no working provider credentials (C6) and/or that the ingress rule blocks `/api/v1/*`, `/v1/*`, `/chat/*`, `/responses/*`, `/embeddings/*` outright. | `curl` each rewritten path from outside → **404** at the edge (ingress-blocked) or **401** (auth-required). Note `public/openapi.yaml` lists 201 paths; the four rewritten families are the spend surface. |
-| C8 | **The dashboard's own `sk-` keys are worthless against the proxy.** They must never be pasted into a harness config as a `/v1` bearer. | `curl -s -o /dev/null -w '%{http_code}' https://aroute.redacted-user.com/v1/models -H 'Authorization: Bearer sk-…'` → **401** (expected, and load-bearing). |
+| C8 | **The dashboard's own `sk-` keys are worthless against the proxy.** They must never be pasted into a harness config as a `/v1` bearer. | `curl -s -o /dev/null -w '%{http_code}' https://aroute.example.test/v1/models -H 'Authorization: Bearer sk-…'` → **401** (expected, and load-bearing). |
 | C9 | **No `limits:` block is re-created.** `aroute sync` carries the dashboard's `api_keys.max_requests_per_minute` into `limits:` (`crates/ar-cli/src/import/limits.rs:35-38` → `crates/ar-cli/src/commands.rs:2126-2151`). | After any `aroute sync`, `grep -A2 '^limits:' ~/.config/ar/config.yaml` → **absent**. The condition is precise: it fires only if the dashboard DB exists **and** has active keys with `max_requests_per_minute > 0` (recon `CLAIMS_TO_VERIFY` #6). |
 | C10 | **The dashboard unit does not inherit the proxy's master keys.** `install.sh:513` writes `EnvironmentFile=$ENV_FILE` — aroute's own `ar.env`, which carries `AR_HTTP_MASTER_KEY` and `AR_MASTER_KEY`. The Node child does not need them; it should not have them. | `systemctl --user show aroute-dashboard -p Environment` → the master keys are **absent**. This requires a separate environment file for the dashboard unit — a real installer change. |
 | C11 | **The ingress rule for `/ui` (the panel) and the rule for the dashboard do not overlap**, and the dashboard rule is ordered **before** the aroute catch-all. | Read `~/.cloudflared/hermes-config.yml`; confirm the rule order; then `sudo systemctl restart cloudflared` (ingress is read at **startup** — `docs/RUNBOOK.md:40-41`) and re-probe. |
@@ -577,11 +577,11 @@ which opens the LOCAL_ONLY route tier and the `!s` branch of `isAuthRequired`
 is not in the recognised list, and it is what cloudflared normally sends.
 
 **How to settle it:** read `~/.cloudflared/hermes-config.yml` on the VPS
-(ssh `edge-node`), and `curl -sv` through the tunnel to a route that echoes
+(ssh `edge`), and `curl -sv` through the tunnel to a route that echoes
 the request headers it receives.
 
 **Partially settled, 2026-10-20, by the orchestrator.** The ingress config was
-read (`~/.cloudflared/hermes-config.yml`): the `aroute.redacted-user.com` rule
+read (`~/.cloudflared/hermes-config.yml`): the `aroute.example.test` rule
 sets **only** `originRequest.httpHostHeader: 127.0.0.1:20128` and **no**
 `originRequest` header injection, and the other three rules set only
 `noTLSVerify` / `http2Origin`. Cloudflared is **2026.7.3**. So the tunnel
@@ -624,7 +624,7 @@ http.server.HTTPServer(("127.0.0.1",20399),H).serve_forever()' &
 # 2. a temporary ingress rule for  ^/__o1probe$  ->  http://127.0.0.1:20399
 sudo systemctl restart cloudflared
 # 3. the measurement
-curl -s https://aroute.redacted-user.com/__o1probe | python3 -m json.tool
+curl -s https://aroute.example.test/__o1probe | python3 -m json.tool
 # 4. restore the ingress config and restart again
 ```
 
@@ -826,7 +826,7 @@ If the operator agrees to converge:
 | C5 | a browser write from the public origin | not `403 INVALID_ORIGIN` |
 | C6 | `sqlite3 storage.sqlite "select count(*) from provider_connections where api_key like 'enc:v1:%';"` | `0`, or explicitly owned |
 | C7 | anonymous POST to each of `/api/v1/chat/completions`, `/v1/chat/completions`, `/chat/completions`, `/responses`, `/embeddings` | `401` (or `404` at the edge) |
-| C8 | `GET https://aroute.redacted-user.com/v1/models` with a dashboard `sk-` bearer | `401` |
+| C8 | `GET https://aroute.example.test/v1/models` with a dashboard `sk-` bearer | `401` |
 | C9 | `grep -A2 '^limits:' ~/.config/ar/config.yaml` after a sync | absent |
 | C10 | `systemctl --user show aroute-dashboard -p Environment` | no `AR_HTTP_MASTER_KEY`, no `AR_MASTER_KEY` |
 | C11 | read `~/.cloudflared/hermes-config.yml`; rule order; restart cloudflared; re-probe | the dashboard path reaches :20149, `/ui` still 404s, `/v1` still 401s |
@@ -839,7 +839,7 @@ If the operator agrees to converge:
    `checksum verified` (mirroring `install.sh:594`) **before** unpacking.
 3. After the swap: `ls ~/.config/ar/dashboard/server.js` exists; `du -sh` matches
    the published size.
-4. `node -e "require('/home/user/.config/ar/dashboard/node_modules/keytar')"` →
+4. `node -e "require('$HOME/.config/ar/dashboard/node_modules/keytar')"` →
    **no throw**. This is the native-module check that the tarball's portability
    rests on (§4.4). `[INFERENCE]` — a direct require is the cheapest proof that
    the packaged `keytar.node` loads on this host; a dashboard boot is the
@@ -855,16 +855,16 @@ If the operator agrees to converge:
 
 ### 9.3 Live check list — the order to run them in
 
-1. `ssh edge-node 'grep -A20 "ingress:" ~/.cloudflared/hermes-config.yml'` — **O1**,
+1. `ssh edge 'grep -A20 "ingress:" ~/.cloudflared/hermes-config.yml'` — **O1**,
    and the current state of the `/ui` block.
-2. `ssh edge-node 'node --version; which node'` — confirm Node ≥ 18 (the
+2. `ssh edge 'node --version; which node'` — confirm Node ≥ 18 (the
    orchestrator measured v22.22.2).
-3. `ssh edge-node 'ss -ltn | grep -E "20128|20149"'` — what is listening.
-4. `ssh edge-node 'systemctl --user list-units "aroute*"'` — the units in play.
-5. `ssh edge-node 'ls ~/.config/ar/'` — is there a `dashboard-data/`? (There should
+3. `ssh edge 'ss -ltn | grep -E "20128|20149"'` — what is listening.
+4. `ssh edge 'systemctl --user list-units "aroute*"'` — the units in play.
+5. `ssh edge 'ls ~/.config/ar/'` — is there a `dashboard-data/`? (There should
    not be — `docs/34:46`.)
-6. `curl -s -o /dev/null -w '%{http_code}' https://aroute.redacted-user.com/v1/models` → 401.
-7. `curl -s -o /dev/null -w '%{http_code}' https://aroute.redacted-user.com/ui/` → 404 (the
+6. `curl -s -o /dev/null -w '%{http_code}' https://aroute.example.test/v1/models` → 401.
+7. `curl -s -o /dev/null -w '%{http_code}' https://aroute.example.test/ui/` → 404 (the
    ingress block is live) — and **do not remove it** until §8.4 step 2 is
    decided.
 8. `curl -sv https://<candidate-host>/api/health/ping 2>&1 | grep -i forwarded`

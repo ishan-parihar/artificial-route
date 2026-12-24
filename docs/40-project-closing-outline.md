@@ -113,7 +113,7 @@ time (`docs/35` §0, `docs/36` §4 preamble, project memory #226):
 > commit the change → bump the workspace version in `Cargo.toml` and refresh
 > `Cargo.lock` → a `chore(release): vN` commit → an **annotated** tag `vN` →
 > push `origin main` and the tag → `.github/workflows/release.yml` builds and
-> publishes the static **musl** asset → install on the VPS over `ssh edge-node`.
+> publishes the static **musl** asset → install on the VPS over `ssh edge`.
 
 **Never `scp` a locally built binary to the VPS.** The host's glibc is **2.36**;
 a local release build links 2.39 and dies with `GLIBC_2.39 not found`. The
@@ -448,7 +448,7 @@ that owns the question (`docs/28` §H item 5).
 
 | Ask | Ledger / register | Where the answer already lives |
 |---|---|---|
-| **Q4** | `docs/22` D10 | **Ruled**: keep the per-combo 150 s for `free-stack`; the global 120 s stays. |
+| **Q4** | `docs/22` D10 | **Ruled**: keep the per-combo 150 s for `primary-free`; the global 120 s stays. |
 | **Q5** | `docs/24` E2 | **Ruled**: keep the GitLab Duo tool refusal; the port waits for the reference on disk. |
 | **Q6** | `docs/kb/WORKLOG.md` | **Ruled**: the push was approved. |
 | — | **B4** / `DEC-03` | `Limit.model` scopes **when** a row applies, not **what it counts** — recorded in `docs/23` G3, and the `--model` help text says so. The ledger row is open only because it has no way to record "settled by precedent". |
@@ -595,7 +595,7 @@ ledger's own.
 | `doctor` reporting the gate from the row's *name* | **A3** | `UI-07` | `d24e854` | The row now **decrypts**: no row → `skip`, decrypts → `ok`, will not decrypt → **`fail`** ("the server is serving UNGATED"). |
 | The per-target token ceiling, the per-target failover, the rolling spend window | **D10** | `LIMIT-01` | `8405006`, `ddb6e58`, `b105b9b` | Deployed as **v0.1.20**. The key-wide `SUM` was **0.030–0.056 s**; the grouped query that replaces it is **0.017 s warm** on the VPS's 32 988-row ledger. An over-budget target is **dropped from the chain** and the request is served by a sibling. |
 | The context-window floor and the two drifted harness model lists | **F2.1**–**F2.4** | `CTX-01`…`CTX-03` | — | Every affected combo now carries a `context_length:` in the config (the operator-owned place — the registry is **generated**). `~/.local/bin/harness-models-sync` renders the harness lists from the live gateway. |
-| The `/ui` exposure, closed on two layers | **A1**, **F1** | `SEC-01`, `UI-00` | `d24e854` (deployed as v0.1.20) | The VPS runs **`aroute 0.1.20`**; an anonymous `POST http://127.0.0.1:20128/ui/api/keys/mint` → **401 `credential_rejected`**; `GET https://aroute.redacted-user.com/ui/` → **404**. |
+| The `/ui` exposure, closed on two layers | **A1**, **F1** | `SEC-01`, `UI-00` | `d24e854` (deployed as v0.1.20) | The VPS runs **`aroute 0.1.20`**; an anonymous `POST http://127.0.0.1:20128/ui/api/keys/mint` → **401 `credential_rejected`**; `GET https://aroute.example.test/ui/` → **404**. |
 
 ### 6.2 Closed by an operational fix
 

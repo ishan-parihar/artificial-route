@@ -548,7 +548,7 @@ pub struct Combo {
     /// target chain, so a strategy still scores only `targets` and a pool entry
     /// cannot change which provider serves a healthy request. It widens what
     /// happens once the targets refuse, which is the whole of audit F-HIGH-2 —
-    /// the live `free-stack` combo lists 2 targets against 7 candidates.
+    /// the live `primary-free` combo lists 2 targets against 7 candidates.
     ///
     /// A bare `provider` with no `/model` is accepted and resolves to that
     /// provider's first model in the registry catalog (`ProviderDef::models`) —
@@ -635,6 +635,26 @@ pub struct Combo {
     /// measured ~97 s TTFT bench entry) will fail over instead of serving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ttft_ms: Option<u32>,
+    /// Strict `$0` admission for this combo's whole dispatch chain (D6/D7).
+    ///
+    /// `true` removes every candidate `ar_registry::free::strictly_free`
+    /// cannot prove free — paid SKUs, ToS-dead providers (`mistral`, D10),
+    /// and unknown-cost targets alike — *before* the strategy ranks, across
+    /// `targets:`, `pool:`, and the failover bench. An exhausted gate is an
+    /// explicit `NoCandidates`/503, never a silent fall into a paid
+    /// provider. `false` and absent are identical: every config written
+    /// before this field existed routes exactly as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_only: bool,
+    /// The privacy tier this combo's requests require (D5).
+    ///
+    /// `zdr` admits only candidates whose provider declares
+    /// `dataPolicy: "zero_training"` in `providerQuirks.json`; every shipped
+    /// provider is `logs_or_trains` or unset, so a `zdr` combo currently
+    /// answers the honest empty lane rather than admitting on a guess.
+    /// Absent and `free_open` are the same permissive lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_tier: Option<ar_registry::free::PrivacyTier>,
 }
 
 impl<'de> Deserialize<'de> for Combo {
@@ -668,6 +688,10 @@ impl<'de> Deserialize<'de> for Combo {
             max_ttft_ms: Option<u32>,
             #[serde(default)]
             steps: Vec<ComboStep>,
+            #[serde(default)]
+            free_only: bool,
+            #[serde(default)]
+            privacy_tier: Option<ar_registry::free::PrivacyTier>,
         }
 
         let wire = Wire::deserialize(d)?;
@@ -695,6 +719,8 @@ impl<'de> Deserialize<'de> for Combo {
             context_length: wire.context_length,
             max_attempts: wire.max_attempts,
             max_ttft_ms: wire.max_ttft_ms,
+            free_only: wire.free_only,
+            privacy_tier: wire.privacy_tier,
         })
     }
 }
@@ -3257,5 +3283,26 @@ combos:
         let err = Config::parse(yaml, stub_lookup)
             .expect_err("there is no device code yet to place there");
         assert!(err.to_string().contains("device_auth_url"), "{err}");
+    }
+
+    #[test]
+    fn combo_gate_fields_default_off_and_parse_when_named() {
+        // Absent fields are the pre-EXEC-05 contract: no gate, permissive
+        // privacy. Named fields carry through verbatim.
+        let yaml = concat!(
+            "keys:\n  k: v\ncombos:\n",
+            "  - id: open\n    strategy: priority\n    targets: [a/m]\n",
+            "  - id: gated\n    strategy: priority\n    targets: [a/m]\n",
+            "    free_only: true\n    privacy_tier: zdr\n",
+        );
+        let cfg = Config::parse(yaml, |_| Ok(Some("v".to_owned()))).expect("config parses");
+        let (open, gated) = (&cfg.combos[0], &cfg.combos[1]);
+        assert!(!open.free_only, "absent free_only is off");
+        assert_eq!(open.privacy_tier, None, "absent privacy_tier is the open lane");
+        assert!(gated.free_only);
+        assert_eq!(
+            gated.privacy_tier,
+            Some(ar_registry::free::PrivacyTier::Zdr)
+        );
     }
 }

@@ -4,10 +4,26 @@
 # the live ledger.
 set -uo pipefail
 
-BIN=/home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-route/target/release/aroute
-CATALOG="$HOME/.codex/aroute-models.json"
-PROFILE="$HOME/.codex/aroute.config.toml"
-LEDGER="$HOME/.config/ar/usage.sqlite"
+# Environment:
+#   AR_REPO_ROOT   repo checkout              (default: parent of this script)
+#   AROUTE_BIN     built aroute binary        (default: $AR_REPO_ROOT/target/release/aroute)
+#   AR_CODEX_HOME  codex home dir             (default: ~/.codex)
+#   AR_LEDGER      usage.sqlite path          (default: ~/.config/ar/usage.sqlite)
+#   AR_E2E_MODEL   lane slug to verify        (required)
+#   AR_EXPECT_WINDOW  expected context window (required)
+#   AR_EXPECT_LIMIT   expected compact limit  (required)
+#   AR_EXPECT_LANES   expected lane count     (default: 13)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${AR_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+BIN="${AROUTE_BIN:-$REPO/target/release/aroute}"
+CODEX_HOME="${AR_CODEX_HOME:-$HOME/.codex}"
+CATALOG="$CODEX_HOME/aroute-models.json"
+PROFILE="$CODEX_HOME/aroute.config.toml"
+LEDGER="${AR_LEDGER:-$HOME/.config/ar/usage.sqlite}"
+MODEL_SLUG="${AR_E2E_MODEL:?set AR_E2E_MODEL to the lane slug to verify}"
+EXPECT_WINDOW="${AR_EXPECT_WINDOW:?set AR_EXPECT_WINDOW to the the context window expected for the lane}"
+EXPECT_LIMIT="${AR_EXPECT_LIMIT:?set AR_EXPECT_LIMIT to the the compact token limit expected}"
+EXPECT_LANES="${AR_EXPECT_LANES:-13}"
 
 fail=0
 ok()  { echo "PASS: $1"; }
@@ -20,48 +36,49 @@ else
   bad "the catalog is missing at $CATALOG"
 fi
 
-# The catalog carries the 13 aroute lanes plus clones of the bundled Codex
+# The catalog carries the router's lanes plus clones of the bundled Codex
 # models, so the *lane* count is what matters, not the raw model count. The
-# lanes are the ones the router serves: their priority is 1..13 and their
-# slug is one the router knows.
+# lanes are the ones the router serves: priorities 1..N and slugs the router
+# knows.
 lanes=$(python3 -c "
 import json
 d=json.load(open('$CATALOG'))
 m=d['models']
-aroute=[x for x in m if isinstance(x.get('priority'), int) and x['priority'] <= 13]
+aroute=[x for x in m if isinstance(x.get('priority'), int) and x['priority'] <= "$EXPECT_LANES"]
 print(len(aroute))
 ")
-if [ "$lanes" = "13" ]; then
-  ok "the catalog carries 13 aroute lanes"
+if [ "$lanes" = "$EXPECT_LANES" ]; then
+  ok "the catalog carries $EXPECT_LANES aroute lanes"
 else
-  bad "the catalog carries $lanes aroute lanes, not 13"
+  bad "the catalog carries $lanes aroute lanes, not $EXPECT_LANES"
 fi
 
 prios=$(python3 -c "
 import json
 d=json.load(open('$CATALOG'))
 m=d['models']
-aroute=sorted([x for x in m if isinstance(x.get('priority'), int) and x['priority'] <= 13], key=lambda x: x['priority'])
+aroute=sorted([x for x in m if isinstance(x.get('priority'), int) and x['priority'] <= "$EXPECT_LANES"], key=lambda x: x['priority'])
 print(','.join(str(x['priority']) for x in aroute))
 ")
-if [ "$prios" = "1,2,3,4,5,6,7,8,9,10,11,12,13" ]; then
-  ok "the lanes' priorities are 1..13, one per lane"
+want_prios=$(seq -s, 1 "$EXPECT_LANES")
+if [ "$prios" = "$want_prios" ]; then
+  ok "the lanes' priorities are 1..$EXPECT_LANES, one per lane"
 else
   bad "the lanes' priorities are $prios"
 fi
 
-# --- the large-stack lane's window and the hosted-tool flag -----------------
+# --- the target lane's window and the hosted-tool flag ----------------------
 ctx=$(python3 -c "
 import json
 d=json.load(open('$CATALOG'))
 for x in d['models']:
-    if x['slug']=='large-stack':
+    if x['slug']=='$MODEL_SLUG':
         print(x.get('context_window'))
 ")
-if [ "$ctx" = "1048576" ]; then
-  ok "large-stack's context window is 1048576"
+if [ "$ctx" = "$EXPECT_WINDOW" ]; then
+  ok "$MODEL_SLUG's context window is $EXPECT_WINDOW"
 else
-  bad "large-stack's context window is $ctx"
+  bad "$MODEL_SLUG's context window is $ctx"
 fi
 
 sw=$(python3 -c "
@@ -82,8 +99,8 @@ else
   bad "the profile is missing at $PROFILE"
 fi
 limit=$(grep -oE 'model_auto_compact_token_limit[[:space:]]*=[[:space:]]*[0-9]+' "$PROFILE" | grep -oE '[0-9]+')
-if [ "$limit" = "891289" ]; then
-  ok "the profile's compact limit is 891289 (85% of 1048576)"
+if [ "$limit" = "$EXPECT_LIMIT" ]; then
+  ok "the profile's compact limit is $EXPECT_LIMIT"
 else
   bad "the profile's compact limit is $limit"
 fi
@@ -103,11 +120,11 @@ fi
 
 # --- the router saw the traffic -------------------------------------------
 if [ -f "$LEDGER" ]; then
-  rows=$(sqlite3 "$LEDGER" "select count(*) from usage where combo='large-stack';" 2>/dev/null || echo "?")
+  rows=$(sqlite3 "$LEDGER" "select count(*) from usage where combo='$MODEL_SLUG';" 2>/dev/null || echo "?")
   if [ "$rows" != "0" ] && [ "$rows" != "?" ]; then
-    ok "the ledger has $rows large-stack rows"
+    ok "the ledger has $rows $MODEL_SLUG rows"
   else
-    bad "the ledger has no large-stack rows"
+    bad "the ledger has no $MODEL_SLUG rows"
   fi
 else
   bad "the ledger is missing at $LEDGER"

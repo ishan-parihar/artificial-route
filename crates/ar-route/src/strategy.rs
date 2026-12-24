@@ -2164,6 +2164,122 @@ fn affinity_leader<'a, I: IntoIterator<Item = &'a Candidate>>(
     best.map(|(c, _)| c)
 }
 
+// ─── admission gates: privacy tier + strict $0 (D5/D6/D7) ───────────
+//
+// `pick_filtered`'s `skip` predicate is the seam every gate in this crate
+// already uses — the cooling gate in `routes.rs` is the live example. The
+// two gates ARCH-01 freezes are *admission* questions, not ranking ones:
+// they remove candidates before any strategy sees them, and when they
+// empty the pool the answer is `RouteError::NoCandidates` — the explicit
+// exhausted verdict D6/D7 require, never a silent fall into a paid
+// provider.
+//
+// The verdicts themselves live in `ar-registry::free` (`cost_class`,
+// `PrivacyTier::admits`) because they are data lookups against
+// `freeBudgets.json` + `providerQuirks.json`; this module only composes
+// them into the `skip` shape `pick_filtered` takes.
+// ─────────────────────────────────────────────────────────────────
+
+/// How much a candidate may cost a `$0`-gated stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CostCeiling {
+    /// No cost constraint — every candidate stays eligible. The default,
+    /// and what every existing call site already gets.
+    #[default]
+    Any,
+    /// Only [`ar_registry::free::CostClass::Free`] candidates: verified
+    /// $0 spend. `Paid` *and* `Unknown` are both refused — unknown cost
+    /// on a `$0` path is not eligible (D6/D7 fail-closed).
+    Zero,
+}
+
+/// The admission gate a [`pick_filtered`] `skip` predicate enforces.
+///
+/// Composes the two frozen axes — [`ar_registry::free::PrivacyTier`] (D5)
+/// and [`CostCeiling`] (D6/D7) — into one `skip(c) -> bool`. Build the
+/// permissive gate with [`Self::open`] (identical to passing no gate at
+/// all) or the strict-$0 free stack with [`Self::free_only`]; the
+/// `zdr` variants cover the private-traffic lane.
+///
+/// Note on reachability: `strategy` is a private module; [`crate::RouteGate`]
+/// is the public spelling. Callers that cannot name `RouteGate` can compose
+/// the identical predicate from `ar_registry::free::strictly_free` and
+/// `PrivacyTier::admits` directly — the verdicts are the public surface,
+/// this is only the composition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteGate {
+    /// The privacy tier requests under this gate must satisfy.
+    pub privacy: ar_registry::free::PrivacyTier,
+    /// The cost ceiling candidates must fit.
+    pub cost: CostCeiling,
+}
+
+impl RouteGate {
+    /// The permissive gate: `free-open` privacy, no cost ceiling — what
+    /// every pre-EXEC-04 call site already routes under.
+    #[must_use]
+    pub fn open() -> Self {
+        Self::default()
+    }
+
+    /// The strict-$0 free stack (D6/D7 option A): non-sensitive privacy,
+    /// `CostCeiling::Zero`. Paid providers (`mistral`, D10), paid
+    /// OpenRouter SKUs, and unknown-cost targets are all skipped; an
+    /// empty survivor set surfaces as [`RouteError::NoCandidates`].
+    #[must_use]
+    pub fn free_only() -> Self {
+        Self {
+            privacy: ar_registry::free::PrivacyTier::FreeOpen,
+            cost: CostCeiling::Zero,
+        }
+    }
+
+    /// The private-traffic lane at any cost: `zdr` privacy only — every
+    /// candidate must come from a `zero_training` provider, and the cost
+    /// axis stays unconstrained.
+    #[must_use]
+    pub fn zdr() -> Self {
+        Self {
+            privacy: ar_registry::free::PrivacyTier::Zdr,
+            cost: CostCeiling::Any,
+        }
+    }
+
+    /// Private traffic *and* strict $0: the narrowest gate — only a
+    /// `zero_training` provider serving a verified-$0 model survives.
+    #[must_use]
+    pub fn zdr_free_only() -> Self {
+        Self {
+            privacy: ar_registry::free::PrivacyTier::Zdr,
+            cost: CostCeiling::Zero,
+        }
+    }
+
+    /// Whether `candidate` may serve under this gate — `true` admits.
+    ///
+    /// The privacy arm delegates to [`ar_registry::free::PrivacyTier::admits`]
+    /// (fail-closed on `zdr`); the cost arm delegates to
+    /// [`ar_registry::free::FreeBudgets::strictly_free`] when the ceiling
+    /// is [`CostCeiling::Zero`]. Neither arm reads `Candidate`'s price
+    /// hint: `input_usd_per_mtok` is a *reported* figure, and a `$0` gate
+    /// that trusted it would admit exactly the unpriced-and-expensive
+    /// targets the fail-closed rule exists to refuse.
+    #[must_use]
+    pub fn admit(&self, candidate: &Candidate) -> bool {
+        let provider = candidate.provider.as_str();
+        self.privacy.admits(provider)
+            && (self.cost != CostCeiling::Zero
+                || ar_registry::free::strictly_free(provider, candidate.model.as_ref()))
+    }
+
+    /// The [`pick_filtered`] `skip` polarity: `true` removes the
+    /// candidate before ranking.
+    #[must_use]
+    pub fn skip(&self, candidate: &Candidate) -> bool {
+        !self.admit(candidate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -3900,5 +4016,142 @@ mod tests {
         )
         .expect("candidates present");
         assert_eq!(got.as_str(), "openai");
+    }
+}
+
+#[cfg(test)]
+mod exec04_tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::{CostCeiling, RouteGate};
+    use crate::contract::{Candidate, ProviderId};
+    use crate::error::RouteError;
+    use crate::strategy::pick_filtered;
+    use crate::Strategy;
+
+    fn cand(provider: &str, model: &str) -> Candidate {
+        Candidate::new(ProviderId::new(provider), model)
+    }
+
+    #[test]
+    fn open_gate_admits_everything_like_no_gate_at_all() {
+        let gate = RouteGate::open();
+        assert!(gate.admit(&cand("mistral", "mistral-small-latest")));
+        assert!(gate.admit(&cand("no-such-provider", "m")));
+        assert!(!gate.skip(&cand("anything", "m")));
+    }
+
+    #[test]
+    fn free_only_excludes_paid_openrouter_and_unknown_but_admits_free() {
+        let gate = RouteGate::free_only();
+        // D10: mistral is paid despite its stale budget rows.
+        assert!(gate.skip(&cand("mistral", "mistral-small-latest")));
+        // OpenRouter bills every non-:free SKU.
+        assert!(gate.skip(&cand("openrouter", "stealth/ox-alpha")));
+        assert!(gate.skip(&cand("openrouter", "auto")));
+        // No metadata proves $0: fail closed.
+        assert!(gate.skip(&cand("no-such-provider", "m")));
+        assert!(gate.skip(&cand("kilocode", "anthropic/claude-opus-5")));
+        // Verified free: budget rows, `:free` suffixes, keyless regimes.
+        assert!(gate.admit(&cand("gemini", "gemini-2.5-flash")));
+        assert!(gate.admit(&cand("groq", "openai/gpt-oss-120b")));
+        assert!(gate.admit(&cand("openrouter", "liquid/lfm-2.5-2.6b:free")));
+        assert!(gate.admit(&cand("kilocode", "baidu/ernie-5.5-flash-preview:free")));
+    }
+
+    #[test]
+    fn free_only_admits_dec2026_verified_rows_and_excludes_retired() {
+        // EXEC-07: the refreshed freeBudgets.json must let the verified
+        // Dec-2026 $0 legs through the gate while retired/paid/unknown
+        // ids stay out (D7 fail-closed).
+        let gate = RouteGate::free_only();
+        for (provider, model) in [
+            ("gemini", "gemini-helium"),
+            ("nvidia", "thinkingmachines/inkling-2-small"),
+            (
+                "nvidia",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ),
+        ] {
+            assert!(gate.admit(&cand(provider, model)), "{provider}/{model}");
+        }
+        for (provider, model) in [
+            ("gemini", "gemini-4-carbon"),
+            ("gemini", "gemini-4-neon"),
+            ("gemini", "gemini-4-argon"),
+            ("mistral", "mistral-5-flash"),
+            ("mistral", "mistral-large"),
+            ("nvidia", "google/gemma-4-31b-it"),
+            ("nvidia", "openai/gpt-oss-120b"),
+            ("gemini", "gemini-2.5-flash-lite"),
+        ] {
+            assert!(gate.skip(&cand(provider, model)), "{provider}/{model}");
+        }
+    }
+
+    #[test]
+    fn free_only_returns_exhausted_when_nothing_is_free() {
+        // The D6/D7 verdict: an all-paid candidate set produces
+        // NoCandidates — the explicit exhausted answer — rather than
+        // leaking to a paid provider as fallback.
+        let cands = vec![
+            cand("mistral", "mistral-small-latest"),
+            cand("openrouter", "openai/gpt-5"),
+            cand("unknown-prov", "m"),
+        ];
+        let gate = RouteGate::free_only();
+        let got = pick_filtered(
+            Strategy::Priority,
+            None,
+            "m",
+            &cands,
+            &AtomicU64::new(0),
+            None,
+            &|c| gate.skip(c),
+        );
+        assert!(matches!(got, Err(RouteError::NoCandidates)), "{got:?}");
+    }
+
+    #[test]
+    fn zdr_gate_excludes_training_unknown_and_unconfigured_providers() {
+        let gate = RouteGate::zdr();
+        // Every shipped provider is logs_or_trains / undeclared / dead —
+        // none may serve private traffic until a zero_training quirk lands.
+        for provider in ["gemini", "groq", "nvidia", "openrouter", "mistral"] {
+            assert!(gate.skip(&cand(provider, "m")), "{provider}");
+        }
+        assert!(gate.skip(&cand("no-such-provider", "m")));
+        // Cost axis is unconstrained under zdr(): a paid provider would be
+        // admitted *if* it declared zero_training — none does, so the
+        // empty lane is the honest current answer.
+        assert_eq!(gate.cost, CostCeiling::Any);
+    }
+
+    #[test]
+    fn zdr_free_only_is_the_intersection_of_both_gates() {
+        let gate = RouteGate::zdr_free_only();
+        assert!(gate.skip(&cand("gemini", "gemini-2.5-flash")));
+        assert!(gate.skip(&cand("mistral", "mistral-small-latest")));
+    }
+
+    #[test]
+    fn free_only_still_picks_a_free_winner_from_a_mixed_pool() {
+        let cands = vec![
+            cand("mistral", "mistral-small-latest"),
+            cand("gemini", "gemini-2.5-flash"),
+            cand("openrouter", "stealth/ox-alpha"),
+        ];
+        let gate = RouteGate::free_only();
+        let got = pick_filtered(
+            Strategy::Priority,
+            None,
+            "m",
+            &cands,
+            &AtomicU64::new(0),
+            None,
+            &|c| gate.skip(c),
+        )
+        .expect("one free candidate survives");
+        assert_eq!(got.as_str(), "gemini");
     }
 }

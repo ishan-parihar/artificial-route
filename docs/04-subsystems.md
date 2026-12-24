@@ -1,5 +1,5 @@
 ---
-verified: "4ed3c02"
+verified: "2b9a85b"
 covers: "crates/**"
 ---
 
@@ -151,7 +151,7 @@ cached token without refreshing *or* writing the rotation pool.
 
 A combo's `targets:` is the chain; an optional `pool:` is the **bench** (audit
 F-HIGH-2). Targets are the whole universe in the reference's terms — live
-`free-stack` lists 2 targets against 7 candidate providers, and the 5 that are
+`primary-free` lists 2 targets against 7 candidate providers, and the 5 that are
 not targets are already wired upstream of a failover. The split here is the same
 one, stated once: `pool:` entries are **appended after the target chain**, in
 declaration order, and are *not* eligible for `pick`. So a strategy still scores

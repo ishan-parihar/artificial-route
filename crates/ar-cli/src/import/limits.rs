@@ -82,11 +82,11 @@ mod tests {
             "k".to_owned(),
             Limit {
                 tokens: Some(5),
-                model: Some("jev".to_owned()),
+                model: Some("test-model".to_owned()),
                 ..Limit::default()
             },
         );
-        assert!(render(&limits).ends_with("      tokens: 5\n      model: \"jev\"\n"));
+        assert!(render(&limits).ends_with("      tokens: 5\n      model: \"test-model\"\n"));
     }
 
     #[test]

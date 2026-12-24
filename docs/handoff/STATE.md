@@ -20,19 +20,19 @@ manifest, and atomically upgraded itself to v0.1.26. The resulting binary SHA
 matches the published asset digest. Both deployed v0.1.26 binaries also report
 `aroute upgrade: current 0.1.26; latest 0.1.26` without changing the file.
 
-**Local testing install:** `/home/user/.local/bin/aroute` is v0.1.26,
+**Local testing install:** `$HOME/.local/bin/aroute` is v0.1.26,
 `aroute.service` is active, and `http://127.0.0.1:20128/healthz` returns `ok`.
 `router-ops-doctor --brief` reports READY, 12 checks passed, including 18 models,
 18 byte-identical combos, and matching local consumers. Rollback binary retained
-at `/home/user/.local/bin/aroute.pre-v0.1.26-20261029`.
+at `$HOME/.local/bin/aroute.pre-v0.1.26-20261029`.
 
-**edge-node production install:** `/home/user/.local/bin/aroute` is v0.1.26,
+**Edge production install:** `$HOME/.local/bin/aroute` is v0.1.26,
 `aroute.service` is active, and the loopback health check returns `ok`.
 `router-ops-doctor --vps --brief` reports READY, 13 checks passed, including
 18 models, 18 byte-identical combos, and matching consumers. Rollback binary
-retained at `/home/user/.local/bin/aroute.pre-v0.1.26-20261029`.
+retained at `$HOME/.local/bin/aroute.pre-v0.1.26-20261029`.
 
-The v0.1.24 release was rejected on edge-node because its CPU lacks BMI2 and the
+The v0.1.24 release was rejected on Edge because its CPU lacks BMI2 and the
 binary hit `SIGILL` at `shlx`. v0.1.26 was built with a generic x86-64 CPU
 baseline; the release install passed checksum, static-link, and host execution
 checks. Existing model, combo, and harness configuration was preserved. The only
@@ -63,7 +63,7 @@ and `crates/ar-cli/tests/cli.rs`. A 180-second loopback success-path soak passed
 RSS plateau 35,456 KiB, final 35,916 KiB, zero health failures. CSV:
 `/tmp/ar-routeops-soak-20261029.csv`.
 
-**Scope and remaining evidence:** this was a source-only change. edge-node,
+**Scope and remaining evidence:** this was a source-only change. Edge,
 router configuration, and local harnesses were not changed or restarted. The
 retained NVIDIA response does not include its original error body, so the exact
 rejected field remains unknown; do not invent or configure a provider-specific
@@ -124,28 +124,28 @@ Date: 2026-10-21. Branch `feat/per-model-token-budgets` @ `15f027c` (local `main
 `ad233e7`; `origin/main` is `15f027c`). The three plans were committed at `638a284`.
 **19 commits after `v0.1.20` are unreleased** — all 19 are already on `origin/main`,
 none are unpushed (`git rev-list --count origin/main..HEAD` = 0; measure with
-`git rev-list --count`). The proxy runs **only** on the VPS (`edge-node`), public at
-`https://aroute.redacted-user.com/v1` behind a cloudflared tunnel; the gate is armed
+`git rev-list --count`). The proxy runs **only** on the VPS (`edge`), public at
+`https://aroute.example.test/v1` behind a cloudflared tunnel; the gate is armed
 and every harness holds a non-expiring token.
 
-**What is deployed.** `aroute 0.1.20` on `edge-node`, installed from the **published
+**What is deployed.** `aroute 0.1.20` on `edge`, installed from the **published
 release asset** — never a locally built binary (the host's glibc is 2.36 and a glibc
 build fails there). Verified on the box: `aroute --version` → `aroute 0.1.20`;
 `file -b ~/.local/bin/aroute` → `ELF 64-bit LSB pie executable, x86-64, … static-pie
 linked, stripped`. The unit is `aroute.service` (systemd `--user`), config
-`~/.config/ar/config.yaml`, env `ar.env`. `GET https://aroute.redacted-user.com/ui/`
+`~/.config/ar/config.yaml`, env `ar.env`. `GET https://aroute.example.test/ui/`
 → **404**: the tunnel's `^/ui(/.*)?$` → `http_status:404` rule is live, applied by
 the cloudflared restart at **13:54:59 IST** (the tunnel is a root system unit and
 reads its ingress at startup). The panel is reached over an SSH port-forward —
-`ssh -L 20129:127.0.0.1:20128 edge-node`, then `http://127.0.0.1:20129/ui/?token=<jwt>`
-with the token from `~/.config/ar/edge-node-gate-token.jwt` on the VPS. **Use a local
+`ssh -L 20129:127.0.0.1:20128 edge`, then `http://127.0.0.1:20129/ui/?token=<jwt>`
+with the token from `~/.config/ar/edge-gate-token.jwt` on the VPS. **Use a local
 port other than 20128**: a local aroute **v0.1.17** still listens on `127.0.0.1:20128`
 on the dev box and answers first. The panel's own gate is armed: an anonymous
 `POST http://127.0.0.1:20128/ui/api/keys/mint` → **401** `credential_rejected`.
 
 **The 2026-10-21 public outage — measured, and it RECOVERED.** A ~15-minute total
 outage: `2026-10-20T23:59:27Z` cloudflared logged `Failed to refresh DNS … i/o
-timeout`; `00:29–00:31Z` the VPS **refused every TCP port with RST** (00000, 22, 80,
+timeout`; `00:29–00:31Z` the VPS **refused every TCP port with RST** (18080, 22, 80,
 443, 8080 and a 17-port scan — the host's own sshd was not accepting) while **ICMP
 still answered** (rtt ~267 ms), so the guest kernel was up; and every public path
 answered **530 / Cloudflare 1033** (v4 and v6 alike). The tunnel was restarted at
@@ -208,7 +208,7 @@ anchored to the restart.) The live failover probe
 passed: a target's per-target ceiling set below its current spend served the request
 from a **sibling** — `model_tokens["nvidia/z-ai/glm-5.3"]` set to `1` against a spend
 already past it was answered `x-ar-decision: …;provider=kilocode;model=minimax/minimax-m3.1-flash:free`
-rather than refused (`docs/33` step 8). `large-stack` was **never** refused by the
+rather than refused (`docs/33` step 8). `deep-stack` was **never** refused by the
 per-target arm — it holds **zero** of the 9 (`docs/38` §0): it would have failed over.
 
 **Resolved — the `limits:` block is GONE, and the writer that kept putting it back
@@ -236,7 +236,7 @@ YAML text edit was ever made**; the diff after the removal was **11 lines**
 (`932,941d931` — the 10-line `limits:` block deleted, nothing else changed). The writer was a **5-minute systemd `--user`
 timer** `aroute-limits-guard.timer` (enabled) running
 `~/.local/bin/aroute-limits-guard.py`, which did a whole-file `yaml.safe_load` →
-inject `limits.keys.edge-node-harness` → `yaml.safe_dump` → `os.replace`; that
+inject `limits.keys.edge-harness` → `yaml.safe_dump` → `os.replace`; that
 whole-file rewrite is exactly why the block always reappeared with **unquoted**
 `model_tokens` and the arm order `tokens, spend_window, model_tokens`. It was
 disabled with `systemctl --user disable --now aroute-limits-guard.timer`, then
@@ -284,7 +284,7 @@ on the VPS, not fetched to it — and it pre-dates the timer. (2) The
 every five minutes; its own unit journal records `limits missing or drifted —
 restoring` at **19:23:36 IST**, and it is the writer that kept re-arming the
 block after it was installed at **19:19:13** (commit `99f89e5` in
-`/home/user/Documents/github/my-projects/paperclip-zeroclaw-adapter`) as a
+`$HOME/Documents/github/my-projects/paperclip-zeroclaw-adapter`) as a
 deliberate fault-injection attempt to prove the block would be restored — and it
 succeeded. The three earlier re-arms (**15:42:40**, **19:07:58**, **19:13:59**)
 all pre-date that install, so the timer cannot be their writer; they are the
@@ -384,8 +384,8 @@ above) — the watchdog log holds the transition timestamps.
 
 ## Earlier state — 2026-10-19 (the `/ui` panel audit)
 
-Branch `main` @ 8784b3f. The proxy runs **only** on the VPS (`edge-node`),
-public at `https://aroute.redacted-user.com/v1` behind a cloudflared tunnel; the gate is
+Branch `main` @ 8784b3f. The proxy runs **only** on the VPS (`edge`),
+public at `https://aroute.example.test/v1` behind a cloudflared tunnel; the gate is
 armed and every harness holds a non-expiring token.
 
 **That iteration audited the `/ui` control panel** (the request: contrast the OmniRoute
@@ -411,7 +411,7 @@ Three findings, all verified against the live VPS on 2026-10-19:
    reads the row's *name*, not whether it decrypts.
 
 **The fix that needs no code: the panel works completely over an SSH port-forward**
-(`ssh -L 20199:127.0.0.1:20128 edge-node`) — verified in a real browser: both font faces
+(`ssh -L 20199:127.0.0.1:20128 edge`) — verified in a real browser: both font faces
 load, a write returns 200, the computed font is the real one. **The fix that needs a
 release: bearer-gate the panel** so it can be published deliberately.
 
@@ -525,7 +525,7 @@ Repo branch `main`, HEAD `5d3b9e56ee536d56519d4ba3b0786d83f3c5cc0e`. Working tre
 - **2026-12-19T06:39** — 2026-12-19 Phase 0 request/dispatch correlation: local telemetry-only checkpoint prepared for ar-route, ar-tokens, ar-obs and ar-server. Persists trace/chain/dispatch joins and serving usage correlation, adds fallback/dispatch counters, migrations and deterministic route/server/ledger tests. Hedge AttemptOutcome attribution deliberately unchanged pending separate behavior review. Deferred usage correlation, drop/re-ask validation and relay phase persistence remain open; no lane, order or timeout changes, no deployment or live verification. Scope: docs/plans/2026-12-19-phase0-request-dispatch-correlation.md.
 - **2026-12-19T08:01** · `Jcode` — Phase 0 deferred and continuation usage correlation Deferred replacement/re-ask chains and whole-answer/prefill healing now correlate the single final client-visible usage row to the actual serving dispatch. Direct prefill dispatch observes exactly one executor call without retry, cooldown, or breaker policy. Deterministic tests prove fresh re-ask chain joins, in-flight cancellation terminal/aborted with no usage, clean heal transfer, failed-heal suppression, and client-drop no-usage. Full locked workspace tests and all-target/all-feature clippy with -D warnings passed; graphify update and genome close are green. Relay stream-phase persistence remains Phase 3. Hedge AttemptOutcome attribution remains separately gated. No routing, lane order, timeout, configuration, deployment, restart, push, or live verification change. Unrelated config/harness and ar-exec work and generated graph files remain unstaged.
 - **2026-12-19T** — ROUTE-23 / ledger E1+E2: cline is now a canonical OAuth provider. ar-exec: HttpRefresher branches on OAuthKind::Cline — JSON POST {refreshToken,grantType} to api.cline.bot/api/v1/auth/refresh (not RFC6749 form), parses data.{accessToken,expiresAt,refreshToken}, stores the token under the mandatory workos: prefix, hand-rolled ISO-8601 expiry parse; refresh token measured non-rotating → NON_ROTATING_REFRESH_LEAD_SECS=900; alias() maps clinepass→cline. unwrap_cline refactor: resolve_cline_failure_status shared with new public cline_failure_status(body) — non-2xx cline bodies now resolve status from data.error.code / embedded 'status NNN' / '"code":NNN' prose, and cline_retry_after surfaces retry_after_seconds as the attempt Retry-After. ar-route: 'insufficient_credits' added to QUOTA_EXHAUSTED_SIGNALS so a 429-riding credit body classifies QuotaExhausted. Measured live 2026-12-19: refresh failure = HTTP 400 invalid_grant (already terminal); insufficient_credits = direct 402; upstream-429 rides HTTP 500 envelope whose prose carries 'status 429' + retry_after_seconds — pre-fix it classified as 500/3000ms, post-fix 429/cooldown_ms=5000 (verified live via /v1/status model lock). Stream probe: plain OpenAI SSE, errors arrive as {"type":"stream_error"} events — no streamed envelope exists; ledger E1/E2 resolved. Estate: cline provider switched apikey→oauth (key cline, refresh_key cline_refresh, token_url cline refresh endpoint); cline-glm combo seated (cline/z-ai/glm-5.3:free); six dead AR_KEY_CLINE_* apikey rows + ernie combo retired (archived to ~/.config/ar/archive/); cline.models pruned to measured-live z-ai/glm-5.3:free; both hosts seeded, services restarted, 18 combos each, config-drift canonicals re-armed. Honest caveat: Cline balance -$0.39 → only glm-5.3:free routes, same Decart upstream as kilocode = gateway-path redundancy, not capacity diversity. Gates: clippy -D warnings clean, workspace tests green (254+363+666), docs 21/22/28 + TODO ROUTE-23 + docs/04 oauth wire-profile paragraph updated; manuals 00/04/06 verified.
-- **2026-12-20T** — ROUTE-23 follow-through / cline failure-status precision + JWT-bounded expiry: (1) `cline_failure_status` refactored onto `cline_failure_status_inner` returning Option — a `success:false` envelope that names no status now keeps the socket's verdict, so the measured 404 model-not-supported body is no longer relabelled 502 on the non-2xx arm (unwrap_cline's BAD_GATEWAY fallback unchanged for its own path). (2) `parse_cline_token` bounds expiry at `min(expiresAt, jwt exp)` and falls back to the JWT `exp` alone when `expiresAt` is absent — an overstated gateway expiry was a doomed dispatch per cycle; regression test `the_jwt_exp_claim_bounds_the_declared_expiry` covers all three arms. Gates: clippy -D warnings clean, workspace tests green (255 ar-exec + full suite), genome close green after manuals 00/04/06 reviewed (04 gained the min-expiry sentence). Deployed both hosts: local gnu aef0cc4c…, edge-node musl 0a69803a…, both active on 18 combos.
+- **2026-12-20T** — ROUTE-23 follow-through / cline failure-status precision + JWT-bounded expiry: (1) `cline_failure_status` refactored onto `cline_failure_status_inner` returning Option — a `success:false` envelope that names no status now keeps the socket's verdict, so the measured 404 model-not-supported body is no longer relabelled 502 on the non-2xx arm (unwrap_cline's BAD_GATEWAY fallback unchanged for its own path). (2) `parse_cline_token` bounds expiry at `min(expiresAt, jwt exp)` and falls back to the JWT `exp` alone when `expiresAt` is absent — an overstated gateway expiry was a doomed dispatch per cycle; regression test `the_jwt_exp_claim_bounds_the_declared_expiry` covers all three arms. Gates: clippy -D warnings clean, workspace tests green (255 ar-exec + full suite), genome close green after manuals 00/04/06 reviewed (04 gained the min-expiry sentence). Deployed both hosts: local gnu aef0cc4c…, edge musl 0a69803a…, both active on 18 combos.
 
 Regenerate with `genome handoff --write`.
 <!-- genome:end handoff -->

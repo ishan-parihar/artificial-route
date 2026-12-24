@@ -1,105 +1,75 @@
-# Mirror of the OmniRoute combos that ran on this machine (PORT 20129, v16.3.1),
-# read 2026-09-30 from its storage.sqlite `combos` table.
-#
-# STALE as of 2026-10-04. The live OmniRoute no longer holds these rows. Its
-# process (pid 2637203) runs with DATA_DIR=/home/user/.local/share/omniroute-data,
-# and that database has zero rows in `combos`, `provider_connections`,
-# `registered_keys` and `api_keys`; "small-stack" appears nowhere in any of its
-# 129 tables. `/home/user/.omniroute/storage.sqlite`, the other candidate, is
-# likewise empty, and the live server answers 500 on both /health and
-# /v1/models. So the instance is running but unconfigured, and this file
-# describes a state that no longer exists on disk. It is kept as a record of the
-# shape OmniRoute produced on this box, not as a description of it today.
+# Template mirroring the shape an OmniRoute `combos` table produces, kept as a
+# worked example of the fidelity rules `aroute import --from omniroute`
+# applies. The live personal mirror is private (ops overlay); this file is the
+# generic version: neutral combo ids, the standard provider set, and the same
+# documented transformations.
 #
 # Fidelity notes (deliberate, documented):
 # - Same combo ids, same strategies, same targets in the same order. Model
 #   spellings drop the redundant `<providerId>/` prefix OmniRoute stores
-#   (`nvidia/moonshotai/kimi-k3` -> target `nvidia/moonshotai/kimi-k3`
-#   would rsplit to provider `nvidia/moonshotai`; the first-slash fallback
-#   in ServerConfig handles the rest).
-# - small-stack's `openai-compatible-chat-<uuid>` target is EXCLUDED: it is a
-#   user-defined custom provider with no compiled-in registry entry, and an
-#   unknown provider fails the whole file loudly. Custom-provider import is
-#   the known gap (see README parity notes).
-# - paper-stack `strategy: auto` parses to Deferred("auto"): with all five
-#   targets on one provider the auto pool and config order pick identically,
-#   so routing is the same; multi-provider auto pools fall back to config
-#   order (request-time auto scoring engages only for literal `auto/*`
-#   model names).
-# - All three live combos carry `compressionMode: lite`, mirrored as
-#   `compression: { engine: lite }`. No `intensity:` line: `lite` is the one
-#   engine with no dial, and naming a level on it is a load error rather than a
-#   silent no-op.
-# - Port differs (22128 vs 20129) so both servers run side by side.
+#   (`acme/provider/model` -> target `acme/provider/model` would rsplit to
+#   provider `acme/provider`; the first-slash fallback in ServerConfig handles
+#   the rest).
+# - A target on a user-defined custom provider with no compiled-in registry
+#   entry is EXCLUDED: an unknown provider fails the whole file loudly.
+#   Custom-provider import is the known gap (see README parity notes).
+# - `strategy: auto` parses to Deferred("auto"): with all targets on one
+#   provider the auto pool and config order pick identically, so routing is
+#   the same; multi-provider auto pools fall back to config order
+#   (request-time auto scoring engages only for literal `auto/*` model names).
+# - `compressionMode: lite` mirrors as `compression: { engine: lite }`. No
+#   `intensity:` line: `lite` is the one engine with no dial, and naming a
+#   level on it is a load error rather than a silent no-op.
+# - Port differs (22128 vs the usual 20128) so both servers run side by side.
 # - Keys stay in the environment; dummy values boot/serve, real values route.
 #
-#   export AR_KEY_NVIDIA=... AR_KEY_CLINE=... AR_KEY_KILOCODE=... \
-#          AR_KEY_OPENROUTER=... AR_KEY_GEMINI=... AR_KEY_ZENMUX_FREE=...
-#   ar --config config.omni-mirror.yaml doctor
-#   ar --config config.omni-mirror.yaml serve
+#   export AR_KEY_ACME=... AR_KEY_GAMMA=... AR_KEY_CUSTOM_FREE=...
+#   aroute --config config.omni-mirror.yaml doctor
+#   aroute --config config.omni-mirror.yaml serve
 
 server:
   host: 127.0.0.1
   port: 22128
 
 keys:
-  nvidia: $AR_KEY_NVIDIA
-  cline: $AR_KEY_CLINE
-  kilocode: $AR_KEY_KILOCODE
-  openrouter: $AR_KEY_OPENROUTER
-  gemini: $AR_KEY_GEMINI
-  zenmux-free: $AR_KEY_ZENMUX_FREE
+  acme: $AR_KEY_ACME
+  gamma: $AR_KEY_GAMMA
+  custom-free: $AR_KEY_CUSTOM_FREE
 
 providers:
-  - id: nvidia
-    key: nvidia
-  - id: cline
-    key: cline
-  - id: kilocode
-    key: kilocode
-  - id: openrouter
-    key: openrouter
-  - id: gemini
-    key: gemini
-  - id: zenmux-free
-    key: zenmux-free
+  - id: acme
+    key: acme
+  - id: gamma
+    key: gamma
+  - id: custom-free
+    key: custom-free
 
 combos:
-  - id: free-stack
+  - id: tier-free
     strategy: least-used
     compression:
       engine: lite
     targets:
-      - nvidia/z-ai/glm-5.3
-      - nvidia/moonshotai/kimi-k3
+      - acme/example/model-a
+      - acme/example/model-b
 
-  - id: small-stack
+  - id: tier-fast
     strategy: priority
     compression:
       engine: lite
     targets:
-      - cline/stealth/space-bunny-alpha
-      - kilocode/stealth/space-bunny-alpha
-      - openrouter/stealth/space-bunny-alpha
-      - cline/cline-free/mimo-v2.6-flash
-      - cline/cline-free/deepseek-v4.1-flash
-      - gemini/gemini-3.8-flash
-      - kilocode/nex-agi/nex-n2.5-pro:free
-      - cline/nex-agi/nex-n2.5-pro:free
-      - kilocode/poolside/laguna-s-2.1:free
-      - cline/poolside/laguna-s-2.1:free
-      - kilocode/nvidia/nemotron-3-ultra-550b-a55b:free
-      - cline/nvidia/nemotron-3-ultra-550b-a55b:free
-      - kilocode/dots-studio/dots-3-note-preview:free
-      - cline/dots-studio/dots-3-note-preview:free
+      - gamma/stealth/model-alpha
+      - gamma/stealth/model-alpha
+      - acme/fast/model-c
+      - gamma/fast/model-d
 
-  - id: paper-stack
+  - id: tier-auto
     strategy: auto
     compression:
       engine: lite
     targets:
-      - zenmux-free/z-ai/glm-5.3-flash
-      - zenmux-free/deepseek/deepseek-v4.1-flash
-      - zenmux-free/sakana/fugu-ultra-v2
-      - zenmux-free/qwen/qwen3.8-flash
-      - zenmux-free/openai/gpt-5.6-luna
+      - custom-free/vendor/model-e
+      - custom-free/vendor/model-f
+      - custom-free/vendor/model-g
+      - custom-free/vendor/model-h
+      - custom-free/vendor/model-i

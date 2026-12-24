@@ -35,7 +35,7 @@ consequence of a local pool, either.
 
 Experiential-labs enforces **two** independent limits on the one credential the
 provider entry names (`openai-compatible-chat-f63e4c1e…`, one key shared by
-`experiential-labs`, `exp-systemone` and `exp-decisions`), and they send
+`experiential-labs`, `exp-alpha` and `exp-beta`), and they send
 *different bodies* with *different windows*:
 
 | Limit | Body prefix | `Retry-After` | aroute charges |
@@ -77,7 +77,7 @@ Not a code difference. A **volume and shape** difference:
   10 req/min and far under the token pool. Only the RPM arm could fire.
 * edge-node: `axe smoke` runs a 48-manifest sweep every 10 minutes (confirmed
   live via `pgrep -af "axe smoke"`), and requests routed through the
-  `small-stack` combo. `small-stack`'s first target is
+  `quick-stack` combo. `quick-stack`'s first target is
   `kilocode/nvidia/nemotron-3.5-super-vl:free`, whose 11 keys are all
   `401 INVALID_TOKEN`, so each request pays one auth lockout before the chain
   reaches EL. The day-cap arm is the one that fires on that load shape.
@@ -107,9 +107,9 @@ the classification, which is already correct:
 
 1. `axe-smoke-warmer` runs every 10 minutes and its manifests are re-verified
    with a 690 s cache TTL. Lowering the cadence, or pointing the warmer at a
-   cheaper combo than `small-stack`, removes the dominant consumer. This is an
+   cheaper combo than `quick-stack`, removes the dominant consumer. This is an
    operator decision on the organism's schedule, not a router-ops lane edit.
-2. `small-stack`'s head target is a dead kilocode key, so every request pays a
+2. `quick-stack`'s head target is a dead kilocode key, so every request pays a
    failed first attempt before the chain moves. That is the same fact §4 names.
 
 Neither is a code change; both are recorded here so the next person does not

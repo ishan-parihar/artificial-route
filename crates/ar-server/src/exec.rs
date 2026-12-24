@@ -268,7 +268,7 @@ pub struct ProviderConfig {
     /// are what two providers sharing one credential have in common. Sealing
     /// the resolved list inside [`Self::api_keys`] meant nothing above the
     /// credential layer could tell that `experiential-labs` and
-    /// `exp-systemone` are the same account — the fact a shared billing pool
+    /// `exp-alpha` are the same account — the fact a shared billing pool
     /// needs.
     ///
     /// Parallel to [`Self::api_keys`] by construction, so a caller can zip

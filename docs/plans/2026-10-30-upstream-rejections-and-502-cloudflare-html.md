@@ -10,19 +10,19 @@
 ## 1. Executive Summary & Incident Overview
 
 ### The Incident
-Clients calling `https://aroute.redacted-user.com/v1/chat/completions` (notably `jcode` and `opencode`) using `minimax-m3.1-flash` and other single-target combos encountered sudden, fatal request crashes formatted as:
+Clients calling `https://aroute.example.test/v1/chat/completions` (notably `jcode` and `opencode`) using `minimax-m3.1-flash` and other single-target combos encountered sudden, fatal request crashes formatted as:
 
 ```text
-OpenAI-compatible chat request failed endpoint: https://aroute.redacted-user.com/v1/chat/completions model: minimax-m3.1-flash auth: AROUTE_API_KEY status: 502 Bad Gateway response: <!DOCTYPE html> <!--[if lt IE 7]> <html class="no-js ie6 ol"
+OpenAI-compatible chat request failed endpoint: https://aroute.example.test/v1/chat/completions model: minimax-m3.1-flash auth: AROUTE_API_KEY status: 502 Bad Gateway response: <!DOCTYPE html> <!--[if lt IE 7]> <html class="no-js ie6 ol"
 ```
 
 Because the response was HTML rather than OpenAI-compatible JSON (`{"error": {...}}`), client parsers threw unhandled exceptions and sessions stalled.
 
 ### Summary of Findings
-Empirical investigation and live red-teaming across the local host, edge-node VPS, Cloudflare tunnel, and upstream providers (`integrate.api.nvidia.com`, `api.kilo.ai`) revealed **six interrelated failure layers**:
+Empirical investigation and live red-teaming across the local host, Edge VPS, Cloudflare tunnel, and upstream providers (`integrate.api.nvidia.com`, `api.kilo.ai`) revealed **six interrelated failure layers**:
 
 1. **400 -> 502 Status Mutation in `ar-server`:** When all combo targets reject a request with HTTP 400, `crates/ar-server/src/routes.rs:3381` explicitly rewrites `status = StatusCode::BAD_REQUEST` to `StatusCode::BAD_GATEWAY` (502).
-2. **Cloudflare Tunnel Edge Interception:** Cloudflare edge fronting `aroute.redacted-user.com` intercepts HTTP 502 from origin, discards the origin's JSON error payload, and substitutes Cloudflare's default HTML error page. (HTTP 400, by contrast, passes straight through with its JSON payload intact).
+2. **Cloudflare Tunnel Edge Interception:** Cloudflare edge fronting `aroute.example.test` intercepts HTTP 502 from origin, discards the origin's JSON error payload, and substitutes Cloudflare's default HTML error page. (HTTP 400, by contrast, passes straight through with its JSON payload intact).
 3. **Hardware / KV-Cache Limit on NVIDIA NIM (`262,144` Tokens):** Although MiniMax-M3.1-Flash model architecture supports 1M tokens, NVIDIA's hosted NIM trial API at `integrate.api.nvidia.com` deploys containers with a strict 256K (`262,144`) total token ceiling (`prompt_tokens + max_tokens`). Requests exceeding 262,144 tokens are rejected with HTTP 400:
    `{"message":"Invalid request","type":"Bad Request","code":400,"details":{"type":"context_length","limit":262144,"actual":...}}`.
 4. **False Context Advertising in `config.yaml`:** `config.yaml` advertised `context_length: 1000000`. Clients (`jcode`, `opencode`) used this value to size their context buffers and compaction thresholds, allowing histories to grow to ~300k–400k tokens before compacting. These oversized prompts inevitably tripped NVIDIA's 262,144 token limit.
@@ -37,11 +37,11 @@ Empirical investigation and live red-teaming across the local host, edge-node VP
 ## 2. Empirical Red-Team Findings & Validation Evidence
 
 ### 2.1 Direct Reproduction via Public Cloudflare Endpoint
-Sending a prompt with `max_tokens: 270000` to `https://aroute.redacted-user.com/v1/chat/completions`:
+Sending a prompt with `max_tokens: 270000` to `https://aroute.example.test/v1/chat/completions`:
 
 ```bash
 # Request to public endpoint
-curl -s -X POST https://aroute.redacted-user.com/v1/chat/completions \
+curl -s -X POST https://aroute.example.test/v1/chat/completions \
   -H "Authorization: Bearer $AROUTE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model":"minimax-m3.1-flash","messages":[{"role":"user","content":"hi"}],"max_tokens":270000}'
@@ -57,13 +57,13 @@ curl -s -X POST https://aroute.redacted-user.com/v1/chat/completions \
   <!--[if IE 8]>    <html class="no-js ie8 oldie" lang="en-US"> <![endif]-->
   <!--[if gt IE 8]><!--> <html class="no-js" lang="en-US"> <!--<![endif]-->
   <head>
-  <title>aroute.redacted-user.com | 502: Bad gateway</title>
+  <title>aroute.example.test | 502: Bad gateway</title>
   ...
   ```
 This reproduces the exact user error verbatim.
 
 ### 2.2 Loopback Verification on VPS (Origin Truth)
-Running the exact same request directly against the origin server at `http://127.0.0.1:20128/v1/chat/completions` on the edge-node VPS:
+Running the exact same request directly against the origin server at `http://127.0.0.1:20128/v1/chat/completions` on the Edge VPS:
 
 ```bash
 # Loopback request directly to aroute
@@ -90,7 +90,7 @@ curl -i -X POST http://127.0.0.1:20128/v1/chat/completions \
 
 ### 2.3 Cloudflare Passthrough Behavior on HTTP 400
 To prove that Cloudflare does *not* intercept HTTP 400:
-Sending an invalid JSON request to `https://aroute.redacted-user.com/v1/chat/completions`:
+Sending an invalid JSON request to `https://aroute.example.test/v1/chat/completions`:
 - **Status:** `HTTP/2 400 Bad Request`
 - **Content-Type:** `application/json`
 - **Body:**
@@ -133,7 +133,7 @@ Probes against other models configured in `config.yaml`:
    - Intermittently rate limited (429) or unavailable (503/400).
 
 ### 2.6 VPS SQLite Telemetry Audit
-Querying the `failures` table in `/home/user/.config/ar/usage.sqlite`:
+Querying the `failures` table in `$HOME/.config/ar/usage.sqlite`:
 - 119 recorded failures for `minimax-m3.1-flash` with `status: 502, attempt_status: 400, classifier_rule: unclassified_400`.
 - Over 3,400 failures on `glm-5.3` (429 and 502).
 - Over 2,700 failures on `step-5-preview` (429 and 502 transport timeout).
@@ -238,14 +238,14 @@ In `crates/ar-route/src/attempt.rs`:
 ### Phase 2: Configuration & Target Resiliency
 
 #### 2.1 Align Advertised Context Length
-In `~/.config/ar/config.yaml` (both local and edge-node VPS):
+In `~/.config/ar/config.yaml` (both local and Edge VPS):
 - Set `context_length: 262144` for combos targeting `nvidia/minimaxai/minimax-m3.1-flash`.
 - Update any other NVIDIA-hosted models with their empirical limits.
 
 #### 2.2 Add Redundant Fallbacks to Single-Target Combos
 Combos must not rely on a single upstream target.
 - For `minimax-m3.1-flash`: Add secondary fallback targets (e.g. `kilocode` or `openrouter` when keys exist).
-- For `large-stack`: Remove retired `nvidia/z-ai/glm-5.3` (EOL 410); substitute working models such as `nvidia/deepseek-ai/deepseek-v4.1-flash`.
+- For `deep-stack`: Remove retired `nvidia/z-ai/glm-5.3` (EOL 410); substitute working models such as `nvidia/deepseek-ai/deepseek-v4.1-flash`.
 - For hanging models: Remove or place behind fast fallback timeouts `nvidia/stepfun-ai/step-5-preview` and `nvidia/z-ai/glm-5.3-flash`.
 
 ### Phase 3: Automated Verification Gates
@@ -258,7 +258,7 @@ Combos must not rely on a single upstream target.
    - Run `cargo clippy --all-targets --all-features --locked -- -D warnings`.
 2. **Loopback & Public Probe Verification:**
    - Send oversized mock request to loopback server; confirm response is HTTP 400 with `application/json` error envelope.
-   - Deploy to edge-node VPS; repeat probe through `https://aroute.redacted-user.com/v1/chat/completions`. Confirm Cloudflare passes through HTTP 400 JSON and no HTML 502 is emitted.
+   - Deploy to Edge VPS; repeat probe through `https://aroute.example.test/v1/chat/completions`. Confirm Cloudflare passes through HTTP 400 JSON and no HTML 502 is emitted.
    - Verify `jcode` and `opencode` client interactions succeed cleanly.
 
 ---

@@ -7,7 +7,7 @@ through the public endpoint.
 
 **On attribution — stated plainly, and it matters here.** The fix was **not** run by
 this session. It was applied by a session working in the
-`/home/user/Documents/github/my-projects/paperclip-zeroclaw-adapter` repo, and that repo's
+`$HOME/Documents/github/my-projects/paperclip-zeroclaw-adapter` repo, and that repo's
 history records it: commit **`99f89e5`** (19:19:13) *installed* `aroute-limits-guard.py` +
 `aroute-limits-guard.timer` as **deliberate fault injection** ("Fault-injection proof on the
 live host: the block was dropped by hand, the guard reported 'restoring', and the read view
@@ -23,11 +23,11 @@ of why a **402** reached the user's model request at all, the code path that pro
 block unusually destructive. Neither repo holds all three. **The lesson, once: a config can be
 re-armed by something OUTSIDE the application, so the code's write paths are not the whole
 attack surface, and a config that silently reverts is a timer or a script, not a mystery.**
-**Measured:** 2026-10-20 18:54–19:49 IST (VPS `edge-node`, hostname `edge-node-f59f9fc`).
+**Measured:** 2026-10-20 18:54–19:49 IST (VPS `edge`, hostname `edge-f59f9fc`).
 **Symptom (reproduced live, before the fix):**
 
 ```
-POST https://aroute.redacted-user.com/v1/chat/completions
+POST https://aroute.example.test/v1/chat/completions
   model: minimax-m3.1-flash   auth: OMNIROUTE_API_KEY
   -> HTTP 402
      {"error":{"type":"billing_error","code":"payment_required",
@@ -49,7 +49,7 @@ this model."*
 ## 0. The one-line cause
 
 `~/.config/ar/config.yaml` on the VPS carries a `limits:` block at **line 932** that caps
-`edge-node-harness` at 6 B tokens/24 h with four per-model ceilings, one of which is
+`edge-harness` at 6 B tokens/24 h with four per-model ceilings, one of which is
 `kilocode/minimax/minimax-m3.1-flash:free` at **5 000 000 000**. That model's measured
 24 h spend crossed it, so `spent >= cap` is true and the target is dropped from the chain.
 The `minimax-m3.1-flash` combo has **exactly one** target, so with that target gone the
@@ -64,10 +64,10 @@ document, and a second validation pass corrected it.** The `limits:` block arms 
 | key-wide (`Limit.tokens`) | `token_cap` | *"this key has spent N tokens, which reaches its M-token ceiling"* | **478** | 2026-10-19 20:43:06 → 2026-10-20 13:43:45 |
 | per-target (`Limit.model_tokens`) | `model_token_cap` | *"every model this key may use has reached its own token ceiling: …"* | **9** | 2026-10-20 15:43:04 → 19:30:02 |
 
-**Every one of the 9 per-target 402s is `minimax-m3.1-flash`, and `large-stack` has ZERO
+**Every one of the 9 per-target 402s is `minimax-m3.1-flash`, and `deep-stack` has ZERO
 of them.** So the refusal the operator saw, and the refusal this document is about, is the
 **per-target** arm firing on a **single-target combo** — not a chain being emptied. The
-`large-stack` 402s (170 of them) all carry the **key-wide** wording, the **5 B** ceiling, and
+`deep-stack` 402s (170 of them) all carry the **key-wide** wording, the **5 B** ceiling, and
 stop at **13:43:45**, which is *before* the per-target block existed (the 15:42 write) and
 *before* the guard (19:19). They belong to the earlier incident, not this one.
 
@@ -76,7 +76,7 @@ The per-target figures, measured on the VPS `~/.config/ar/usage.sqlite`:
 ```sql
 -- measured on the VPS, ~/.config/ar/usage.sqlite
 SELECT provider||'/'||model, SUM(total_tokens) FROM usage
-WHERE key_id='edge-node-harness' AND created_at > now-86400;
+WHERE key_id='edge-harness' AND created_at > now-86400;
 kilocode/minimax/minimax-m3.1-flash:free | 5542205019   <-- cap 5000000000  >=  REFUSED
 nvidia/z-ai/glm-5.3                       |  395632699   <-- cap  500000000  ok
 nvidia/stepfun-ai/step-5-preview           |   94086021   <-- cap  200000000  ok
@@ -87,7 +87,7 @@ kilocode/nvidia/nemotron-3.5-super-vl:free |      23519   (no ceiling)       ok
 **Only `minimax` was over its own per-target ceiling.** The other three capped targets were
 well inside theirs. The chain emptied for a different reason: `minimax-m3.1-flash` is a
 **one-target** combo (`targets: [kilocode/minimax/minimax-m3.1-flash:free]`), so dropping it
-left nothing to fail over to. `large-stack` — which has four targets and three of them
+left nothing to fail over to. `deep-stack` — which has four targets and three of them
 under budget — was **not** refused by this arm at all.
 
 The key-wide arm was over too (**6 039 651 311** against the 6 B key cap), and it runs
@@ -110,15 +110,15 @@ was unknown. **This investigation identifies the writer.**
 ### 1.1 `aroute-limits-guard.py` — a sixth, out-of-tree writer
 
 ```
-/home/user/.local/bin/aroute-limits-guard.py          written 2026-10-20 19:18
-/home/user/.config/systemd/user/aroute-limits-guard.service
-/home/user/.config/systemd/user/aroute-limits-guard.timer   OnUnitActiveSec=5min
+$HOME/.local/bin/aroute-limits-guard.py          written 2026-10-20 19:18
+$HOME/.config/systemd/user/aroute-limits-guard.service
+$HOME/.config/systemd/user/aroute-limits-guard.timer   OnUnitActiveSec=5min
 ```
 
 The script's own docstring states the intent (quoted, not paraphrased):
 
 > the `limits:` block was dropped from `~/.config/ar/config.yaml` twice in one day …
-> Both times the effect was the same: the `edge-node-harness` key became **uncapped**,
+> Both times the effect was the same: the `edge-harness` key became **uncapped**,
 > spent 5.24e9 tokens against a 5e9 ceiling, and every run in the org failed with
 > "The selected model provider rejected the request."
 > This **restores** the block if it is missing or has drifted.
@@ -185,7 +185,7 @@ disable it, and nothing in the tree will ever detect it.
 These are pre-existing and recorded, and they shape how the incident reads — but the first
 draft of this document claimed they produced a *"total inability to use any of the four main
 models"*, and **a second validation pass found that overstated**. Measured: the per-target
-arm refused **only** `minimax-m3.1-flash` (9 rows). `large-stack` — which has four targets,
+arm refused **only** `minimax-m3.1-flash` (9 rows). `deep-stack` — which has four targets,
 three of them under budget — was never refused by it. All verified against the running
 `aroute 0.1.20` binary and the VPS's own ledger.
 
@@ -218,7 +218,7 @@ spent; when nothing survives, `budget_filtered_candidates` returns **402** rathe
 letting the request reach an uncapped sibling.
 
 **This gap did not fire in the incident, and the first draft of this document said it did.**
-Measured: `large-stack` has **zero** per-target 402s. Its three sibling targets were all
+Measured: `deep-stack` has **zero** per-target 402s. Its three sibling targets were all
 under their own ceilings (GLM 395 M of 500 M, step-5 94 M of 200 M, beam-free 7 M of
 200 M), so the chain would have failed over to one of them. What actually refused
 `minimax-m3.1-flash` is that the combo has **one** target and it was over its ceiling — the
@@ -250,10 +250,10 @@ config caps chat but not media, so the ceiling is not even a reliable statement 
 
 | Item | State |
 |---|---|
-| `edge-node-harness` key | the only key with a `limits:` row; its key-wide ceiling **and** its four per-model ceilings were all live |
+| `edge-harness` key | the only key with a `limits:` row; its key-wide ceiling **and** its four per-model ceilings were all live |
 | `minimax-m3.1-flash` (combo alias) | **402** — the **per-target** arm, `model_token_cap`, 9 rows 15:43:04 → 19:30:02. A one-target combo whose only target was over its ceiling |
-| `large-stack` combo | **200** under the per-target block — 3 of its 4 targets were under budget and it would have failed over. Its 170 recorded 402s are the **key-wide** arm (`token_cap`, 5 B ceiling) and all stop at **13:43:45**, before the per-target block existed |
-| `small-stack`, `glm-5.3` | **200** — unaffected |
+| `deep-stack` combo | **200** under the per-target block — 3 of its 4 targets were under budget and it would have failed over. Its 170 recorded 402s are the **key-wide** arm (`token_cap`, 5 B ceiling) and all stop at **13:43:45**, before the per-target block existed |
+| `quick-stack`, `glm-5.3` | **200** — unaffected |
 | key-wide arm | **over** — 6 039 651 311 against the 6 B key cap. It runs **first** (`routes.rs:806`), so on the current numbers it is the arm that would refuse |
 | `/v1/*` media family | uncapped by design (§2.4) |
 | `aroute` binary on VPS | `0.1.20` — **same as repo (`git tag v0.1.20`). No version skew. The repo is not the cause.** |
@@ -360,4 +360,4 @@ VPS config, was never an operator decision, and was being re-applied every five 
   `config.yaml.1` (19:30:15) and the two `.bak-limits-guard-*` backups.
 - No upstream provider key or credential is touched. No `usage.sqlite` row is touched
   (the `usage` table is append-only by trigger).
-- The harness key is unaffected — it remains usable on `small-stack` / `glm-5.3` throughout.
+- The harness key is unaffected — it remains usable on `quick-stack` / `glm-5.3` throughout.

@@ -3,7 +3,7 @@
 Status: root-caused and fixed 2026-10-22. Owner of the decision is this
 file; `28-gap-ledger.md` §D points here.
 
-Trigger: the primary gateway (edge-node, `aroute.service`, 0.1.20) logged
+Trigger: the primary gateway (edge, `aroute.service`, 0.1.20) logged
 `upstream stream ended early error=Transport("upstream body idle for 120s")`
 109 times in three days (25 Oct 20, 30 Oct 21, 54 Oct 22 — rising), and every
 cut was followed by the in-band
@@ -35,10 +35,10 @@ occurrence 2026-10-20 17:21 IST, minutes after the 0.1.20 binary replaced
 to guard a *stalled connection* — but a reasoning model that pauses mid-body
 while it thinks is silent in exactly the way the guard cannot distinguish from
 a dead socket. Both cuts and thinking pauses grew together once glm-5.3 and
-step-5-preview became the serving heads of `large-stack`.
+step-5-preview became the serving heads of `deep-stack`.
 
 docs/22 D10 deliberately raised the *per-combo stream deadline*
-(`AR_STREAM_TIMEOUT_SECS=large-stack=150` on the VPS) so slow heads could
+(`AR_STREAM_TIMEOUT_SECS=deep-stack=150` on the VPS) so slow heads could
 finish. That deadline bounds the whole request; the idle ceiling bounds the
 gap between chunks — and the idle ceiling was the one that fired. D10's fix
 could not help because the cut happened inside the body, not at the start.
@@ -61,11 +61,11 @@ they say "these reasoning models think for minutes".
 
 ### VPS deployment (2026-10-22)
 
-`~/.config/ar/ar.env` on edge-node now carries (with `ar.env.bak-20261022-idle`
+`~/.config/ar/ar.env` on edge now carries (with `ar.env.bak-20261022-idle`
 preserved first):
 
 ```
-AR_STREAM_TIMEOUT_SECS=large-stack=600
+AR_STREAM_TIMEOUT_SECS=deep-stack=600
 AR_IDLE_BODY_TIMEOUT_SECS=300
 ```
 
@@ -79,16 +79,16 @@ Three clocks bound one streamed attempt:
 
 1. **Stream start** (`STREAM_START_TIMEOUT_CAP`, 110s): headers must arrive.
 2. **Whole-request deadline** (`AR_STREAM_TIMEOUT_SECS`, 150s for
-   large-stack on the VPS, 120s elsewhere): the router-level cut.
+   deep-stack on the VPS, 120s elsewhere): the router-level cut.
 3. **Mid-body idle** (`AR_IDLE_BODY_TIMEOUT_SECS`, was a fixed 120s): the gap
    between two chunks.
 
 Clock 2 ≥ clock 3 is the invariant a long-thinking stream needs: a pause only
 survives if the *whole request* is allowed to outlast it. On the VPS,
-`AR_STREAM_TIMEOUT_SECS=large-stack=150` still cuts a 3-minute think at 150s
+`AR_STREAM_TIMEOUT_SECS=deep-stack=150` still cuts a 3-minute think at 150s
 — raising the idle ceiling alone cannot save it.
 
-**Ruling: the VPS sets both.** `AR_STREAM_TIMEOUT_SECS=large-stack=600`
+**Ruling: the VPS sets both.** `AR_STREAM_TIMEOUT_SECS=deep-stack=600`
 (10 minutes: a 5-minute think plus a 2–3x answer margin) alongside
 `AR_IDLE_BODY_TIMEOUT_SECS=300`. The idle ceiling is now the *tighter* of the
 two, which is the correct order: the request deadline is the outer bound the
@@ -102,7 +102,7 @@ needs the new one.
 ## Why now (and not at 0.1.17)
 
 The idle ceiling has been 120s since the crate existed. What changed is the
-*traffic*: `large-stack` was rebuilt around nvidia reasoning models
+*traffic*: `deep-stack` was rebuilt around nvidia reasoning models
 (router-ops, 2026-10-19) and they became the serving heads. The cut rate
 tracks that shift — the first cut lands 2026-10-20, the day after the lane
 change settled in, and rises with thinking-heavy usage.
@@ -118,10 +118,10 @@ change settled in, and rises with thinking-heavy usage.
 - **VPS deploy, measured 2026-10-22 22:57–23:06 IST**: static musl build of
   the tree at `485cf8c` installed over `aroute.bak-20261022-pre-idle`;
   `/proc/<pid>/environ` shows `AR_IDLE_BODY_TIMEOUT_SECS=300` and
-  `AR_STREAM_TIMEOUT_SECS=large-stack=600` in the serving process.
+  `AR_STREAM_TIMEOUT_SECS=deep-stack=600` in the serving process.
   Streamed probes through the afflicted lane and its head models all ended
-  at `[DONE]` with zero truncation frames: `large-stack` (served by
-  `stepfun-ai/step-5-preview`), `glm-5.3` direct, `small-stack`, and a
+  at `[DONE]` with zero truncation frames: `deep-stack` (served by
+  `stepfun-ai/step-5-preview`), `glm-5.3` direct, `quick-stack`, and a
   deliberate reasoning probe on `glm-5.3` (TTFB 34.1s, total 52.0s,
   `finish_reason: stop`). Journal from the restart to +8 min: **0**
   `body idle` / `ended early` warns (was ~13/hour before). The watchdog
@@ -157,7 +157,7 @@ non-numeric → disabled with a stderr warning (same policy as
 
 Live value on both hosts: `AR_STREAM_MAX_DURATION_SECS=600` in
 `~/.config/ar/ar.env`, paired with the existing `AR_STREAM_TIMEOUT_SECS`
-per-combo deadlines (large-stack/fast-quality/kimi = 600) — the total cap
+per-combo deadlines (deep-stack/fast-quality/kimi = 600) — the total cap
 sits at the widest lane deadline so it only fires on genuine runaway
 generation, never on a legitimate long stream. A cut stream on a
 `continue_on_cut` provider (nvidia is configured) can be resumed on the

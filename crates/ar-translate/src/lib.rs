@@ -132,6 +132,7 @@ mod anthropic_upstream;
 mod bedrock;
 mod canonical;
 mod gemini;
+mod gemini_response;
 mod gemini_upstream;
 mod gitlab;
 mod media;
@@ -150,13 +151,14 @@ pub use anthropic::{
 pub use anthropic_upstream::{AnthropicStream, anthropic_response_to_openai};
 pub use bedrock::{BedrockStream, bedrock_response_to_openai, render_bedrock_body};
 pub use canonical::{
-    CanonicalChat, CanonicalResponse, CanonicalTool, FinishReason, MediaPart, Msg, ReasoningEffort,
-    Role, ToolCall, ToolChoice, Usage, render_openai_body,
+    CanonicalChat, CanonicalResponse, CanonicalTool, FinishReason, MediaPart, Msg, ReasoningBlock,
+    ReasoningEffort, ReasoningKind, Role, ToolCall, ToolChoice, Usage, render_openai_body,
 };
 pub use gemini::{
     GeminiBlob, GeminiChat, GeminiContent, GeminiFunctionCall, GeminiFunctionResponse,
     GeminiGenerationConfig, GeminiPart,
 };
+pub use gemini_response::{GeminiSseEncoder, openai_reply_to_gemini, strip_gemini_carriers};
 pub use gemini_upstream::GeminiStream;
 pub use gitlab::{completion_chunks, gitlab_response_to_openai, render_gitlab_body};
 pub use media::{

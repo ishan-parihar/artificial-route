@@ -27,7 +27,7 @@
 //! * `dsh` keeps its list inside its own profile patch layer
 //!   (`~/.dsh/profiles/web/cordis.patch.yml`), a hand-edited YAML document that
 //!   also carries unrelated plugin entries, comments and `!!js` expressions.
-//!   That list holds decision lanes (`jev`, `clef`, `span-01-lite`) which the
+//!   That list holds decision lanes (`decision-a`, `decision-b`, `decision-lane-a`) which the
 //!   chat catalog deliberately excludes, so it is **merged**, not replaced: the
 //!   rows this router publishes are written in place, a declared decision combo
 //!   is copied through untouched, any other unpublished row is dropped as a
@@ -37,9 +37,9 @@
 //! A combo with **no** declared window is excluded from the catalog and named
 //! in `check`, rather than published at the server's 128K floor: a lane that
 //! forgot its window is a config bug, and a harness that silently advertises the
-//! floor hides it. This is the `mistral-1t` failure — the lane existed only as a
-//! *target* inside `large-stack`, so no combo id published it and every harness
-//! was correct to omit a model it could never request.
+//! floor hides it. This is the unpublished-target failure — the lane existed
+//! only as a *target* inside another combo, so no combo id published it and
+//! every harness was correct to omit a model it could never request.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1583,7 +1583,7 @@ mod tests {
 
     /// The decision lanes a merged harness may keep.
     fn decisions() -> BTreeSet<String> {
-        ["jev".to_owned()].into()
+        ["decision-a".to_owned()].into()
     }
 
     /// AR-7: the strict flag reports an id this router does not publish, and
@@ -1598,7 +1598,7 @@ mod tests {
         std::fs::create_dir_all(&cat).expect("cat dir");
         std::fs::write(
             cat.join("models.json"),
-            r#"{"models":[{"slug":"large-stack"},{"slug":"laguna-s-2-1"}]}"#,
+            r#"{"models":[{"slug":"alpha-lane"},{"slug":"example-model"}]}"#,
         )
         .expect("catalog");
         std::fs::write(
@@ -1609,7 +1609,7 @@ mod tests {
             ),
         )
         .expect("config.toml");
-        let yaml = "keys:\n  nvidia: k\nproviders:\n  - id: nvidia\n    key: nvidia\ncombos:\n  - id: large-stack\n    strategy: priority\n    context_length: 1048576\n    targets: [nvidia/a]\n";
+        let yaml = "keys:\n  nvidia: k\nproviders:\n  - id: nvidia\n    key: nvidia\ncombos:\n  - id: alpha-lane\n    strategy: priority\n    context_length: 1048576\n    targets: [nvidia/a]\n";
         let cfg = ar_config::Config::parse(yaml, |name| Ok(Some(format!("secret-{name}"))))
             .expect("the doc parses");
         let wanted = catalog(&cfg);
@@ -1633,11 +1633,11 @@ mod tests {
     fn models() -> Vec<Model> {
         vec![
             Model {
-                id: "large-stack".to_owned(),
+                id: "alpha-lane".to_owned(),
                 context: 1_048_576,
             },
             Model {
-                id: "mistral-1t".to_owned(),
+                id: "test-model".to_owned(),
                 context: 1_048_576,
             },
         ]
@@ -1670,11 +1670,11 @@ mod tests {
     #[test]
     fn render_opencode_preserves_operator_output_limit_when_window_changes() {
         let doc: Value = serde_json::from_str(
-            "{\"provider\":{\"ar\":{\"models\":{\"large-stack\":{\"name\":\"Large\",\"limit\":{\"context\":1,\"output\":32768}}}}}}",
+            "{\"provider\":{\"ar\":{\"models\":{\"alpha-lane\":{\"name\":\"Large\",\"limit\":{\"context\":1,\"output\":32768}}}}}}",
         )
         .expect("fixture is JSON");
         let rows = render_opencode(&doc, &models());
-        assert_eq!(rows["large-stack"]["limit"]["output"], json!(32768));
+        assert_eq!(rows["alpha-lane"]["limit"]["output"], json!(32768));
     }
 
     #[test]
@@ -1696,13 +1696,13 @@ mod tests {
     providers:
       aroute:
         models:
-          - id: large-stack
+          - id: alpha-lane
             contextWindow: 1048576
-          - id: jev
+          - id: decision-a
             contextWindow: 128000
 ";
         let models = dsh_models(text);
-        assert_eq!(models.get("jev"), Some(&128_000));
+        assert_eq!(models.get("decision-a"), Some(&128_000));
     }
 
     /// The real patch carries sibling providers under `providers:` — a local
@@ -1717,7 +1717,7 @@ mod tests {
       aroute:
         baseURL: https://example.invalid/v1
         models:
-          - id: large-stack
+          - id: alpha-lane
             contextWindow: 1048576
       llamacpp:
         displayName: llama.cpp (local)
@@ -1729,7 +1729,7 @@ mod tests {
             contextWindow: 262144
 ";
         let models = dsh_models(text);
-        assert_eq!(models.get("large-stack"), Some(&1_048_576));
+        assert_eq!(models.get("alpha-lane"), Some(&1_048_576));
         assert!(
             !models.contains_key("inkling-2-mini-uncensored")
                 && !models.contains_key("qwen4-35b-a3b-uncensored"),
@@ -1740,21 +1740,21 @@ mod tests {
     /// A patch layer shaped like the real one: comments, unrelated patch
     /// entries on both sides of the provider, and a decision lane in the list.
     fn dsh_patch() -> &'static str {
-        "# patch layer comment\n- id: agent-default-model\n  config:\n    provider: aroute\n- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        baseURL: https://example.invalid/v1\n        models:\n          - id: large-stack\n            name: large-stack\n            contextWindow: 1\n          - id: jev\n            name: jev\n            contextWindow: 128000\n- id: ui-settings-general\n  config:\n    welcomeNoticeVersion: 1\n"
+        "# patch layer comment\n- id: agent-default-model\n  config:\n    provider: aroute\n- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        baseURL: https://example.invalid/v1\n        models:\n          - id: alpha-lane\n            name: alpha-lane\n            contextWindow: 1\n          - id: decision-a\n            name: decision-a\n            contextWindow: 128000\n- id: ui-settings-general\n  config:\n    welcomeNoticeVersion: 1\n"
     }
 
     #[test]
     fn render_dsh_corrects_a_window_without_touching_the_row() {
         let out =
             render_dsh(dsh_patch(), &models(), &decisions()).expect("fixture has a provider list");
-        assert_eq!(dsh_models(&out).get("large-stack"), Some(&1_048_576));
+        assert_eq!(dsh_models(&out).get("alpha-lane"), Some(&1_048_576));
     }
 
     #[test]
     fn render_dsh_keeps_a_decision_lane_the_catalog_excludes() {
         let out =
             render_dsh(dsh_patch(), &models(), &decisions()).expect("fixture has a provider list");
-        assert_eq!(dsh_models(&out).get("jev"), Some(&128_000));
+        assert_eq!(dsh_models(&out).get("decision-a"), Some(&128_000));
     }
 
     #[test]
@@ -1762,17 +1762,17 @@ mod tests {
         let out =
             render_dsh(dsh_patch(), &models(), &decisions()).expect("fixture has a provider list");
         let added = out
-            .find("- id: mistral-1t")
+            .find("- id: test-model")
             .expect("the missing lane is added");
-        let foreign = out.find("- id: jev").expect("the decision lane is kept");
+        let foreign = out.find("- id: decision-a").expect("the decision lane is kept");
         assert!(added < foreign);
     }
 
     #[test]
     fn render_dsh_does_not_duplicate_a_lane_that_sits_after_a_foreign_row() {
-        let text = "- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        models:\n          - id: jev\n            contextWindow: 128000\n          - id: large-stack\n            contextWindow: 1\n";
+        let text = "- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        models:\n          - id: decision-a\n            contextWindow: 128000\n          - id: alpha-lane\n            contextWindow: 1\n";
         let out = render_dsh(text, &models(), &decisions()).expect("fixture has a provider list");
-        assert_eq!(out.matches("- id: large-stack").count(), 1);
+        assert_eq!(out.matches("- id: alpha-lane").count(), 1);
     }
 
     #[test]
@@ -1793,7 +1793,7 @@ mod tests {
 
     #[test]
     fn render_dsh_drops_a_row_the_router_no_longer_publishes() {
-        let text = "- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        models:\n          - id: large-stack\n            contextWindow: 1048576\n          - id: retired-lane\n            contextWindow: 1\n";
+        let text = "- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        models:\n          - id: alpha-lane\n            contextWindow: 1048576\n          - id: retired-lane\n            contextWindow: 1\n";
         let out = render_dsh(text, &models(), &decisions()).expect("fixture has a provider list");
         assert!(!out.contains("retired-lane"));
     }
@@ -1820,9 +1820,9 @@ mod tests {
             "providers": {
                 "aroute": {
                     "models": [
-                        {"id": "large-stack", "contextWindow": 1_048_576, "maxTokens": 32_000},
-                        {"id": "mistral-1t", "contextWindow": 1_048_576, "maxTokens": 32_000},
-                        {"id": "large-stack", "contextWindow": 1_048_576, "maxTokens": 32_000},
+                        {"id": "alpha-lane", "contextWindow": 1_048_576, "maxTokens": 32_000},
+                        {"id": "test-model", "contextWindow": 1_048_576, "maxTokens": 32_000},
+                        {"id": "alpha-lane", "contextWindow": 1_048_576, "maxTokens": 32_000},
                     ]
                 }
             }
@@ -1842,7 +1842,7 @@ mod tests {
         std::fs::write(&path, pi_with_duplicate()).expect("fixture is writable");
         let harness = harness_for("pi", &path);
         let repeated = repeated_ids(&harness, &path).expect("the file parses");
-        assert_eq!(repeated, vec!["large-stack".to_owned()]);
+        assert_eq!(repeated, vec!["alpha-lane".to_owned()]);
         // The map itself is blind to the repeat, which is the whole defect.
         assert_eq!(
             current_models(&harness, &path)
@@ -1863,8 +1863,8 @@ mod tests {
                 "providers": {
                     "aroute": {
                         "models": [
-                            {"id": "large-stack", "contextWindow": 1_048_576, "maxTokens": 32_000},
-                            {"id": "mistral-1t", "contextWindow": 1_048_576, "maxTokens": 32_000},
+                            {"id": "alpha-lane", "contextWindow": 1_048_576, "maxTokens": 32_000},
+                            {"id": "test-model", "contextWindow": 1_048_576, "maxTokens": 32_000},
                         ]
                     }
                 }
@@ -1893,14 +1893,14 @@ mod tests {
             .iter()
             .filter_map(|row| row.get("id").and_then(Value::as_str))
             .collect();
-        assert_eq!(ids, vec!["large-stack", "mistral-1t"]);
+        assert_eq!(ids, vec!["alpha-lane", "test-model"]);
     }
 
     /// dsh's merge already dropped repeats; the count must agree.
     #[test]
     fn dsh_row_ids_finds_a_repeated_row() {
-        let text = "- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        models:\n          - id: large-stack\n            contextWindow: 1\n          - id: large-stack\n            contextWindow: 1\n";
-        assert_eq!(dsh_row_ids(text), vec!["large-stack", "large-stack"]);
+        let text = "- id: llm-pi-ai\n  config:\n    providers:\n      aroute:\n        models:\n          - id: alpha-lane\n            contextWindow: 1\n          - id: alpha-lane\n            contextWindow: 1\n";
+        assert_eq!(dsh_row_ids(text), vec!["alpha-lane", "alpha-lane"]);
     }
 
     #[test]

@@ -10,12 +10,12 @@ production", with the client-visible error
 
 ```
 model: mistral-1t  status: 503  "every provider in the chain is cooling down"
-endpoint: https://aroute.redacted-user.com/v1/chat/completions
+endpoint: https://aroute.example.test/v1/chat/completions
 ```
 
 plus a general complaint about delayed response-generation timing.
 
-## Evidence (all measured 2026-12-20, edge-node journal + /v1/status + live probes)
+## Evidence (all measured 2026-12-20, edge journal + /v1/status + live probes)
 
 ### E1 — `mistral-1t` is a published combo on a retired model
 
@@ -24,7 +24,7 @@ plus a general complaint about delayed response-generation timing.
 in router-ops `model-relevance.md` as "Broken (Timeout / Stall) — must be
 evicted". On 2026-12-20 02:07 UTC nvidia answered **410 Gone**; the attempt
 classifier retired the model (`retired_models:
-["mistralai/mistral-large-4-1t-a52b"]` on edge-node `/v1/status`). The combo
+["mistralai/mistral-large-4-1t-a52b"]` on edge `/v1/status`). The combo
 still exists in `config.yaml`, `/v1/models`, and every harness model list.
 Every request to it now gets **503 "every provider in the chain is cooling
 down"** — a misleading message: nothing is cooling, the only leg is
@@ -35,7 +35,7 @@ from permanent death, so it retries forever.
 
 The same `/v1/status` on the local host shows
 `retired_models: []` for nvidia. Retirement, breakers, coolings and locks
-are in-memory per process. Local and edge-node therefore disagree about
+are in-memory per process. Local and edge therefore disagree about
 whether `mistral-large-4-1t-a52b` can serve — the same request behaves
 differently depending on which router answers. (Acceptable for breakers;
 questionable for *retirement*, which is a fact about the upstream, not a
@@ -43,7 +43,7 @@ local statistic.)
 
 ### E3 — A 422 storm locked healthy legs for everyone (the big one)
 
-edge-node journal, 13:01–13:06 UTC: real agentic traffic drew repeated
+Edge journal, 13:01–13:06 UTC: real agentic traffic drew repeated
 `status=422` on **both** `mistral/mistral-5-flash` (attempt 1) and
 `nvidia/inkling-2-small` (attempt 2), while
 `kilocode/prime-intellect/intellect-4:free` drew 429s. The 422s charged
@@ -70,7 +70,7 @@ upstream rejected is currently undiagnosable. That is itself a gap (G1).
 `max_ttft_ms`. `AR_STREAM_TIMEOUT_SECS` gives it 330s. A dead-by-hang
 upstream (accepts, sends zero bytes — the measured nvidia failure mode)
 therefore stalls a client for up to **5.5 minutes** before the router
-even classifies the attempt as failed. On `large-stack` the 60s
+even classifies the attempt as failed. On `deep-stack` the 60s
 `max_ttft_ms` bounds each leg, but with several dead-by-hang legs and
 `max_attempts: 5` the worst case is still ~5 × 60s of serial silence
 before `chain_throttled` — the "delayed response generation timing" the
@@ -79,7 +79,7 @@ dispatch) but only *after* the first request has already paid the stall.
 
 ### E5 — Mid-stream model failover produces stitched streams
 
-Observed live on edge-node during this investigation: an SSE stream
+Observed live on edge during this investigation: an SSE stream
 served `model: mistral-5-flash` reasoning deltas, emitted `keepalive`
 chunks, then continued with `model: thinkingmachines/inkling-2-small`
 chunks — `continue_on_cut: [nvidia]` resumed the cut reply on the next
@@ -180,7 +180,7 @@ Retirement is an upstream *fact*; re-learning it after every restart
 wastes attempts and re-trips locks. Persist `retired_models` (and
 optionally long cooldowns) to a small state file under the config dir,
 loaded at boot. Cross-host sharing is probably unnecessary — the public
-endpoint is edge-node-only — but document the divergence (E2) so nobody
+endpoint is edge-only — but document the divergence (E2) so nobody
 reads local `/v1/status` as production truth.
 
 ## Suggested order

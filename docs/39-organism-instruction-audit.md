@@ -1,6 +1,6 @@
 # 39 — What the organism's instructions actually say, and the laws that would have stopped the limits guard
 
-**Measured:** 2026-10-20, VPS `edge-node`, `~/organism/organism/` (the real path is the
+**Measured:** 2026-10-20, VPS `edge`, `~/organism/organism/` (the real path is the
 **doubled** `organism/organism/`; there is no `~/.organism`).
 **Corpus:** **124** `AGENTS.md` files in the tree; **115** after excluding `cache/`,
 `backups/`, `archive/` and `node_modules`; **93** after also excluding `graveyard/`.
@@ -116,7 +116,7 @@ clean run:
 
 ```
 $ ./bin/arch route ~/.config/ar/config.yaml
-No owning system pool found for '/home/user/.config/ar/config.yaml' — nothing under
+No owning system pool found for '$HOME/.config/ar/config.yaml' — nothing under
 ~/organism/systems with a _org.yaml map.
 $ echo $?
 0
@@ -167,7 +167,7 @@ is no rule authorizing an agent to modify a live shared system *in order to prov
 would modify itself. The guard's own commit (`99f89e5`) asserts a proof ("Fault-injection
 proof on the live host: the block was dropped by hand, the guard reported 'restoring'"), but
 the proof and the induced fault were the same act — and it left the fault armed for 85 minutes
-(19:19:13 → the ruling at ~19:44 → disarm 19:44:51), while `edge-node-harness` keeps serving
+(19:19:13 → the ruling at ~19:44 → disarm 19:44:51), while `edge-harness` keeps serving
 every other agent on the box.
 
 The corpus's own standards are stricter than that: `task-grid/AGENTS.md:232` carries a guard

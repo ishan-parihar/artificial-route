@@ -15,17 +15,23 @@
 #   config:, llm.port and llm.policies preserved verbatim. Gateway restarted via `systemctl --user`.
 #
 # Usage:
-#   scripts/sync-models-to-agentgateway.sh [ssh-target] [--dry-run]
-#   Default target: edge-node. --dry-run prints the plan and ships nothing.
+#   scripts/aroute-to-agentgateway.sh [ssh-target] [--dry-run]
+#   Target: positional arg, or $AR_GATEWAY_SSH_TARGET. --dry-run prints the
+#   plan and ships nothing.
+#   Optional env: AR_GATEWAY_KEY_ENV (remote env file the client key resolves
+#   from, default .config/ar/ar.env), AR_GATEWAY_MODELS (space-separated
+#   combo ids to probe after the swap; unset skips the probes).
 #
 # Notes:
-#   - A combo whose targets are all non-portable (e.g. paper-stack → zenmux-free cookie
-#     sessions) is omitted with a warning, not fatal.
+#   - A combo whose targets are all non-portable (e.g. cookie-session providers)
+#     is omitted with a warning, not fatal.
 #   - Deterministic names (sha256 of the api key) → idempotent reruns.
 
 set -euo pipefail
-TARGET="edge-node"; DRY=0
+TARGET="${AR_GATEWAY_SSH_TARGET:-}"; DRY=0
 for a in "$@"; do case "$a" in --dry-run) DRY=1 ;; *) TARGET="$a" ;; esac; done
+[ -n "$TARGET" ] || { echo "usage: $0 [ssh-target] [--dry-run]  (or set AR_GATEWAY_SSH_TARGET)" >&2; exit 2; }
+KEY_ENV="${AR_GATEWAY_KEY_ENV:-.config/ar/ar.env}"
 
 AR_DIR="$HOME/.config/ar"
 WORK="$(mktemp -d)"; chmod 700 "$WORK"; trap 'rm -rf "$WORK"' EXIT
@@ -132,8 +138,10 @@ if [ "$DRY" = 1 ]; then echo "(dry-run: nothing shipped)"; exit 0; fi
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 ssh "$TARGET" "cp ~/.config/agentgateway/config.yaml ~/.config/agentgateway/config.yaml.bak-$TS"
 scp -q "$NEW" "$TARGET:.config/agentgateway/config.yaml"
-ssh "$TARGET" bash -s "$TS" <<'REMOTE' 1>&2
+ssh "$TARGET" bash -s "$TS" "$KEY_ENV" "${AR_GATEWAY_MODELS:-}" <<'REMOTE' 1>&2
 set -e
+KEY_ENV_FILE="$2"
+PROBE_MODELS="$3"
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 chmod 600 ~/.config/agentgateway/config.yaml
 systemctl --user restart agentgateway || true
@@ -148,16 +156,18 @@ fi
 echo 'gateway restarted OK'
 RAW=$(grep -m1 -oE 'key: [^ ]+' ~/.config/agentgateway/config.yaml | cut -d' ' -f2)
 if [ "${RAW#$}" != "$RAW" ]; then
-  KEY=$(sed -n "s/^${RAW#$}=//p" ~/.hermes/.env | head -1)
+  KEY=$(sed -n "s/^${RAW#$}=//p" "$KEY_ENV_FILE" | head -1)
 else
   KEY="$RAW"
 fi
-[ -n "$KEY" ] || { echo 'verify: cannot resolve client key (check ~/.hermes/.env)' >&2; exit 6; }
+[ -n "$KEY" ] || { echo 'verify: cannot resolve client key (check $KEY_ENV_FILE)' >&2; exit 6; }
 echo "model names now: $(curl -s http://127.0.0.1:20129/v1/models -H "Authorization: Bearer $KEY" | grep -o '"id":"[^"]*"' | wc -l)"
-for M in small-stack free-stack; do
-  R=$(curl -s -m 120 http://127.0.0.1:20129/v1/chat/completions \
-      -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" \
-      -d "{\"model\":\"$M\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":5}")
-  if echo "$R" | grep -q '"choices"'; then echo "$M: OK"; else echo "$M: FAIL — $(echo "$R" | head -c 160)"; fi
-done
+if [ -n "$PROBE_MODELS" ]; then
+  for M in $PROBE_MODELS; do
+    R=$(curl -s -m 120 http://127.0.0.1:20129/v1/chat/completions \
+        -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" \
+        -d "{\"model\":\"$M\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":5}")
+    if echo "$R" | grep -q '"choices"'; then echo "$M: OK"; else echo "$M: FAIL — $(echo "$R" | head -c 160)"; fi
+  done
+fi
 REMOTE

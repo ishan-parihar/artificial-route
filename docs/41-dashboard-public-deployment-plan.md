@@ -57,7 +57,7 @@ instrumentation/request time by the compiled chunks (the instrumentation chunk
 sends `X-Forwarded-For`** — proven by inspecting the tunnel binary itself:
 `strings /usr/bin/cloudflared` contains the literals `X-Forwarded-For`,
 `x-forwarded-for`, and the format string `X-Forwarded-For%s %s %s %s %s`
-(measured 2026-10-21 on edge-node, binary at `/usr/bin/cloudflared`, 30 MB,
+(measured 2026-10-21 on edge, binary at `/usr/bin/cloudflared`, 30 MB,
 `30818424` bytes). The dashboard's TCP peer is the on-host tunnel's loopback socket,
 `isTrustedProxyPeer("127.0.0.1")` is true (`peer-stamp-launcher.cjs:51-57`),
 `hasProxyHopHeader` is true, so `viaProxy="1"` → upstream
@@ -107,7 +107,7 @@ an *enablement* task, not a repair task.
 ## §1 — Serving topology: a path on the `aroute` hostname — `/dash`
 
 **Recommendation, AMENDED 2026-10-21 after the operator's ruling: the dashboard is
-integrated INTO `aroute.redacted-user.com` at the path `/dash`.** The first draft
+integrated INTO `aroute.example.test` at the path `/dash`.** The first draft
 of this plan recommended a separate hostname; the operator overruled it, and the
 overrule is cheaper than the first draft believed — because **upstream ships a
 runtime base-path patcher** that the first draft missed:
@@ -140,7 +140,7 @@ So the honest constraint table, corrected:
 | One origin with `/v1` | **yes — managed by ingress ORDER** (below) | no | no |
 | DNS work | **none** — the hostname already resolves | one record | one record + an Access app |
 | Blast radius | a mis-ordered ingress rule could reach the dashboard's gateway — mitigated by `REQUIRE_API_KEY=true` (its gateway 401s) and by control 5's ordering check | isolated | isolated |
-| The operator's URL | `https://aroute.redacted-user.com/dash` — what was asked for | a second name to remember | a second name + an IdP login |
+| The operator's URL | `https://aroute.example.test/dash` — what was asked for | a second name to remember | a second name + an IdP login |
 
 **Why the first draft said no, and why that was wrong.** The draft read only
 `next.config.mjs:111-123` (basePath is a build-time constant) and concluded a path
@@ -157,12 +157,12 @@ only. Shipping the patcher alongside the dist is part of this plan (§4).
 wall in front of `/dash`, independent of the dashboard's own auth.
 
 **The exact change.** Add this block to `~/.cloudflared/hermes-config.yml`,
-BEFORE the existing `aroute.redacted-user.com` passthrough rule (ingress matches
+BEFORE the existing `aroute.example.test` passthrough rule (ingress matches
 in order; the more specific `/dash` rule must come first) and before the
 catch-all:
 
 ```yaml
-  - hostname: aroute.redacted-user.com
+  - hostname: aroute.example.test
     path: ^/dash(/.*)?$
     service: http://127.0.0.1:20149
     originRequest:
@@ -176,7 +176,7 @@ this — re-measured 2026-10-21 by inserting a probe rule via
 ```bash
 sudo systemctl restart cloudflared     # reads ingress at startup
 cloudflared tunnel --config ~/.cloudflared/hermes-config.yml ingress validate
-cloudflared tunnel --config ~/.cloudflared/hermes-config.yml ingress rule https://aroute.redacted-user.com/dash
+cloudflared tunnel --config ~/.cloudflared/hermes-config.yml ingress rule https://aroute.example.test/dash
 ```
 
 **What the rule must NOT do, and why ordering carries the safety.** The dashboard
@@ -188,7 +188,7 @@ existing :20128 rule untouched. The one failure mode is a rule written WITHOUT t
 `path:` selector — that would forward the entire origin to the second gateway.
 Control 5 in §7 catches exactly that: `/dash/*` → the dashboard (2xx/3xx), and
 `/v1/models` at the top level → still the aroute gate's **401**, never the
-dashboard's answer. The existing `aroute.redacted-user.com` rules (the `/ui` 404
+dashboard's answer. The existing `aroute.example.test` rules (the `/ui` 404
 and the :20128 passthrough) are
 untouched by this change.
 
@@ -205,14 +205,14 @@ are upstream, and all are read at launch or request time by the compiled bundle
 | `JWT_SECRET` | generated, ≥32 chars, never in the dist | login **500s** at boot (`login/route.ts:65-80`); a weak value is on the block list in `secretsValidator` (`change-me`, `omniroute-default-secret-change-me`, …) | `login/route.ts:65-80`; `runtimeEnv.ts:59` |
 | `API_KEY_SECRET` | generated, ≥16 chars | key mint/validation breaks; `validateSecrets` marks it `required:!0`, `minLength:16` (compiled `[root-of-the-server]__16g15nu._.js`) | `secretsValidator.ts`; `runtimeEnv.ts:60` |
 | `AUTH_COOKIE_SECURE` | `true` | without it the cookie's `secure` flag depends on `x-forwarded-proto: https` arriving — true through the tunnel, but by inference not configuration | `login/route.ts:228-239`; `pipeline.ts:115-119` |
-| `OMNIROUTE_PUBLIC_BASE_URL` | `https://aroute.redacted-user.com/dash` — the **origin**, and `OMNIROUTE_BASE_PATH=/dash` carries the path. Upstream's `normalizeOrigin` keeps the path when the configured value has one, and the client mirror `NEXT_PUBLIC_OMNIROUTE_BASE_PATH` (patched in by §1's patcher) handles the browser-side prefixes | the CSRF origin check fails or falls through; redirects and OAuth callbacks go to the wrong host | `pipeline.ts:201-205`; `publicOrigin.ts:19-22`; `next.config.mjs:111-123` |
+| `OMNIROUTE_PUBLIC_BASE_URL` | `https://aroute.example.test/dash` — the **origin**, and `OMNIROUTE_BASE_PATH=/dash` carries the path. Upstream's `normalizeOrigin` keeps the path when the configured value has one, and the client mirror `NEXT_PUBLIC_OMNIROUTE_BASE_PATH` (patched in by §1's patcher) handles the browser-side prefixes | the CSRF origin check fails or falls through; redirects and OAuth callbacks go to the wrong host | `pipeline.ts:201-205`; `publicOrigin.ts:19-22`; `next.config.mjs:111-123` |
 | `DATA_DIR` | `~/.config/ar/dashboard-data` (the Rust side already computes it) | a second, empty store on a different path — the dashboard boots "fresh" and loses `api_keys`/history | `crates/ar-cli/src/dashboard.rs:25` |
 | `HOSTNAME` | `127.0.0.1` | binding every interface exposes an **unauthenticated** :20149 to the LAN/internet regardless of the tunnel | `dashboard.rs:111` (already set) |
 | `OMNIROUTE_BASE_PATH` | **`/dash`** — set it in the launch env so `ensure-docker-base-path` patches the root-built bundle at start (§1). It must MATCH what the bundle carries or the patcher throws; with the §5 rebuilt dist it is baked and the patcher is a no-op | a mismatch throws at start (`ensure-docker-base-path.mjs` main); an unset value against a `/dash`-built bundle also throws — the error names the fix | `ensure-docker-base-path.mjs`; `patch-standalone-base-path.mjs:56` |
 | `OMNIROUTE_MEMORY_MB` | **1024** — see §3's arithmetic, NOT upstream's 2048 | too low → V8 OOM → the dashboard dies → the hostname 502s while aroute keeps serving; too high on this box → the dashboard's heap competes with the proxy | `.env.selfhost.example` |
 | `OMNIROUTE_PEER_STAMP_TOKEN` | **pin it** in the env file (the launcher otherwise mints a per-process random, mints a fresh one on every restart, and every restart then re-opens the first-password window) | not pinned → each restart looks like a fresh install to the peer-stamp contract | `peer-stamp-launcher.cjs:30-33` |
 | `OMNIROUTE_TRUST_PROXY` | `true` (upstream default "none") | with "none" the launcher's own relay helpers are inert; see B3 in §6 | upstream `peer-stamp.mjs:396-412` |
-| `NEXT_PUBLIC_LIVE_WS_PUBLIC_URL` | `wss://aroute.redacted-user.com/dash/live-ws` — **PROVEN 2026-10-23 (ledger F13 / register DASH-07):** with this set the handshake advertises the URL, the server mount accepts the `/dash` spelling (`/dash/live-ws` → **101**), and the browser chain handshake → `live.publicUrl` → WebSocket **CONNECTS**. `deriveLiveWsPath()` (`server-ws.mjs:158`) derives the server-side match and the client reads the same env, so ONE variable fixes both ends | unset → the client dials `ws://<hostname>:20132/live-ws`: a port the tunnel never forwards, so the live request feed is dead in the browser; the `/dash` spelling of the mounted path also never matches and times out. Set to the **public** `wss://` URL (not a loopback one), or the browser still cannot reach it | `server-ws.mjs:146-190` (`deriveLiveWsPath`, `proxyLiveWs`); client default `1u-n6dhbqfml9.js`; §7 control 15 |
+| `NEXT_PUBLIC_LIVE_WS_PUBLIC_URL` | `wss://aroute.example.test/dash/live-ws` — **PROVEN 2026-10-23 (ledger F13 / register DASH-07):** with this set the handshake advertises the URL, the server mount accepts the `/dash` spelling (`/dash/live-ws` → **101**), and the browser chain handshake → `live.publicUrl` → WebSocket **CONNECTS**. `deriveLiveWsPath()` (`server-ws.mjs:158`) derives the server-side match and the client reads the same env, so ONE variable fixes both ends | unset → the client dials `ws://<hostname>:20132/live-ws`: a port the tunnel never forwards, so the live request feed is dead in the browser; the `/dash` spelling of the mounted path also never matches and times out. Set to the **public** `wss://` URL (not a loopback one), or the browser still cannot reach it | `server-ws.mjs:146-190` (`deriveLiveWsPath`, `proxyLiveWs`); client default `1u-n6dhbqfml9.js`; §7 control 15 |
 
 **`INITIAL_PASSWORD` vs the bootstrap-token flow — decision: pre-seed
 `INITIAL_PASSWORD`.** Reasons: (1) the bootstrap token is a **one-shot secret
@@ -238,7 +238,7 @@ dist, the store and the env; a system unit would need root to read them. The oth
 units in `~/.config/systemd/user/` (`aroute`, `agentgateway`, `agentmemory-engine`)
 set the precedent.
 
-**The resource arithmetic, measured on edge-node 2026-10-21.** `43 GB` disk with
+**The resource arithmetic, measured on edge 2026-10-21.** `43 GB` disk with
 **`6.9 GB` free (84 % used)**; **`2.4 GiB` RAM total, `844 MiB` available**,
 `3.0 GiB` swap of which `954 MiB` is used; **2 vCPU**. The dist is 1.6 GiB
 (`.build/next/static` 86 M, `node_modules` 284 M, the bulk `.build/next/server`
@@ -296,7 +296,7 @@ The installer is already ready for this: `install.sh:150-160` selects a
 `--dashboard-src` that accepts a `*.tar.gz`/`*.tgz` (else a directory containing
 `server.js`), and `install_dashboard` at `:437-479` checks Node ≥ 18, extracts into
 `${DASH_DEST}.new`, swaps `.new` → (`.old`) → `DASH_DEST` atomically, and writes the
-unit. **Measured: Node v22.22.2 on edge-node satisfies that check.**
+unit. **Measured: Node v22.22.2 on edge satisfies that check.**
 
 The measured sizes set the recipe: `tar.gz` of the dist **without `node_modules`**
 is **280 MB** (measured 2026-10-22 on the rebuilt dist; 1.6 GiB raw after the
@@ -427,21 +427,21 @@ proves it. Gate the publish on all of these.
 
 | # | Condition | Proof command |
 |---|---|---|
-| 1 | The gateway tier refuses anonymous | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.redacted-user.com/dash/api/v1/models` → **401** |
-| 2 | The dashboard requires login | `curl -s -o /dev/null -w "%{http_code}\n" -L https://aroute.redacted-user.com/dash/` → the login page, not the dashboard |
-| 3 | `LOCAL_ONLY` closed to the internet | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.redacted-user.com/dash/api/discovery/` → **403 LOCAL_ONLY** (never 200) |
+| 1 | The gateway tier refuses anonymous | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.example.test/dash/api/v1/models` → **401** |
+| 2 | The dashboard requires login | `curl -s -o /dev/null -w "%{http_code}\n" -L https://aroute.example.test/dash/` → the login page, not the dashboard |
+| 3 | `LOCAL_ONLY` closed to the internet | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.example.test/dash/api/discovery/` → **403 LOCAL_ONLY** (never 200) |
 | 4 | The bootstrap window is closed | a password exists: the unit log shows **no** `[BOOTSTRAP] Fresh install detected` line |
-| 5 | The ingress sends ONLY `/dash/*` to :20149, and `/v1` still reaches the proxy | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.redacted-user.com/v1/models` → **401** (the ARROUTE gate — if this ever answers with the dashboard's shape, the rule is wrong); and `curl .../dash/` → 2xx/3xx |
-| 6 | aroute's own `/v1` is unaffected | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.redacted-user.com/v1/models` → **401** (the ar gate), unchanged from before |
+| 5 | The ingress sends ONLY `/dash/*` to :20149, and `/v1` still reaches the proxy | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.example.test/v1/models` → **401** (the ARROUTE gate — if this ever answers with the dashboard's shape, the rule is wrong); and `curl .../dash/` → 2xx/3xx |
+| 6 | aroute's own `/v1` is unaffected | `curl -s -o /dev/null -w "%{http_code}\n" https://aroute.example.test/v1/models` → **401** (the ar gate), unchanged from before |
 | 7 | The tunnel forwards `x-forwarded-for` | the method in §0b — `strings /usr/bin/cloudflared \| grep -c X-Forwarded-For` ≥ 1; plus (after a temp echo rule with the operator's restart) `curl https://<echo-host>/ \| grep -i x-forwarded-for` non-empty |
-| 8 | The cookie is `secure` | `curl -sI https://aroute.redacted-user.com/dash/ \| grep -i set-cookie` → contains `Secure` and `SameSite` |
+| 8 | The cookie is `secure` | `curl -sI https://aroute.example.test/dash/ \| grep -i set-cookie` → contains `Secure` and `SameSite` |
 | 9 | The store is not world-readable | `stat -c %a ~/.config/ar/dashboard-data` → `700` or `750`; `storage.sqlite` not `-rw-r--r--` |
 | 10 | The dashboard binds loopback | `ss -ltnp \| grep 20149` → `127.0.0.1:20149`, never `0.0.0.0` |
 | 11 | Memory guarded | `systemctl --user show aroute-dashboard -p MemoryMax` → `1536M`; and after 24 h, the proxy's RSS unchanged |
-| 12 | An `sk-` key is useless against the aroute proxy | a dashboard-minted key against `https://aroute.redacted-user.com/v1/chat/completions` → **401** (aroute verifies HS256 JWTs) — proved once, to define the two-store boundary |
+| 12 | An `sk-` key is useless against the aroute proxy | a dashboard-minted key against `https://aroute.example.test/v1/chat/completions` → **401** (aroute verifies HS256 JWTs) — proved once, to define the two-store boundary |
 | 13 | The tarball matches its checksum | `sha256sum -c SHA256SUMS` after download, before extraction |
 | 14 | (after a rebuild) both GHSAs gone | the §0c fingerprints return ZERO matches in the rebuilt bundle |
-| 15 | The live features work, or the publish says they do not | `NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=wss://aroute.redacted-user.com/dash/live-ws` is set on the unit (**PROVEN 2026-10-23, ledger F13/DASH-07: with the env the browser chain handshake → `live.publicUrl` → WS **CONNECTS**, and `/dash/live-ws` upgrades 101**); and the SSE surfaces answer on the mount (`curl -N https://aroute.redacted-user.com/dash/api/gamification/stream` → `text/event-stream` with frames — **PROVEN on the local preview, works on `/dash` because the shim fix patches `EventSource` too**). What stays broken until upstream-shaped fixes land, and must be stated in the publish notes: responses-WS (path spellings + the root-relative internal bridge), the traffic inspector (`e.socket` cannot work in the App Router), and the request-streaming `/v1/ws` (no upgrade handler exists anywhere in the dist) |
+| 15 | The live features work, or the publish says they do not | `NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=wss://aroute.example.test/dash/live-ws` is set on the unit (**PROVEN 2026-10-23, ledger F13/DASH-07: with the env the browser chain handshake → `live.publicUrl` → WS **CONNECTS**, and `/dash/live-ws` upgrades 101**); and the SSE surfaces answer on the mount (`curl -N https://aroute.example.test/dash/api/gamification/stream` → `text/event-stream` with frames — **PROVEN on the local preview, works on `/dash` because the shim fix patches `EventSource` too**). What stays broken until upstream-shaped fixes land, and must be stated in the publish notes: responses-WS (path spellings + the root-relative internal bridge), the traffic inspector (`e.socket` cannot work in the App Router), and the request-streaming `/v1/ws` (no upgrade handler exists anywhere in the dist) |
 
 ## §8 — The phase sequence
 
@@ -491,7 +491,7 @@ optional: the cost of two UIs is a vendored Node app to track, and the rebuild i
 what keeps that cost from becoming a security debt.
 
 **What the operator ends up with** after phases 1 and 3: a public, authenticated,
-122-page control plane at `https://aroute.redacted-user.com/dash` running a current
+122-page control plane at `https://aroute.example.test/dash` running a current
 build; the
 private, live-state `/ui` panel behind an SSH forward; and the aroute inference
 path untouched. Phase 4 then decides whether the panel moves public too.

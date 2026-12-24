@@ -6,8 +6,14 @@
 #      trailing newline does not gain one.
 set -uo pipefail
 
-BIN=/home/user/Documents/github/my-projects/agentic-utility/proxy/artificial-route/target/release/aroute
-ROUTER_CONFIG="$HOME/.config/ar/config.yaml"
+# Environment:
+#   AR_REPO_ROOT   repo checkout            (default: parent of this script)
+#   AROUTE_BIN     built aroute binary      (default: $AR_REPO_ROOT/target/release/aroute)
+#   AR_ROUTER_CONFIG  router config.yaml    (default: ~/.config/ar/config.yaml)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${AR_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+BIN="${AROUTE_BIN:-$REPO/target/release/aroute}"
+ROUTER_CONFIG="${AR_ROUTER_CONFIG:-$HOME/.config/ar/config.yaml}"
 ROOT=$(mktemp -d "${TMPDIR:-/var/tmp}/codex-edit-check.XXXXXX")
 mkdir -p "$ROOT/foreign" "$ROOT/crlf" "$ROOT/nonewline"
 

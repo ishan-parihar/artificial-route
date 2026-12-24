@@ -1,13 +1,15 @@
-# Canonical MCP server registry for every agent harness on this machine.
+# Canonical MCP server registry TEMPLATE.
 #
-# This file is the ONLY place an MCP server is defined. `harness-sync` reads
-# it and writes the per-harness configs, so adding or removing a server is one
-# edit here and one run of the tool.
+# This file is the ONLY place an MCP server is defined for `harness-sync`,
+# which reads it and writes the per-harness configs. Adding or removing a
+# server is one edit here and one run of the tool.
 #
-# Why it exists: the four harnesses each keep MCP servers in their own
-# format (omp json, opencode json, jcode/claude json, codex toml). Before this
-# file they drifted — a server added to one harness was missing from another,
-# and a dead port kept a harness printing a connection error on every start.
+# This is the PUBLIC template: it carries only generic, loopback-or-documented
+# endpoints. Deployment-private rows — absolute binary paths, private hostnames,
+# bearer-shim locations, per-harness overrides that name a private service —
+# belong in the operator's private registry, e.g.
+# `${AR_OPS_OVERLAY:-$HOME/.config/ar/ops-overlay}/mcp-servers.personal.yaml`,
+# used by pointing `HARNESS_MCP_REGISTRY` at it.
 #
 # Fields
 #   name      the id every harness uses
@@ -18,74 +20,39 @@
 #   args      for stdio
 #   env       for stdio
 #   enabled   false -> present in the config but switched off
+#   only/     harness scoping
+#   except
+#   hermes    per-harness override for the Hermes projection
 #
 # `harness-sync check` reports drift; `harness-sync apply` writes.
 
 # Servers that used to be configured and are now gone. A harness carrying one
 # of these is drift to REMOVE, not to keep disabled: a dead entry in an MCP
-# list is a connection error on every start of that harness.
-retired:
-  - cloakctl
-  # Removed from the machine 2026-12-07 (operator ruling): the uv tools are
-  # uninstalled and the hermes entries deleted. Any harness still carrying
-  # one is drift to REMOVE.
-  - headroom
-  - token-savior
+# list is a connection error on every start of that harness. Deployments list
+# their own retired names here.
+retired: []
 
 servers:
-  browseros-neo:
+  # A local MCP server every harness can share over loopback HTTP.
+  example-local-http:
     transport: http
-    url: http://127.0.0.1:9012/mcp
+    url: http://127.0.0.1:9000/mcp
     enabled: true
 
-  # The four harnesses on this box were carrying this one and the registry did
-  # not know it existed, which is the drift the registry is supposed to make
-  # impossible: `harness-sync check` reported it on every run and every apply
-  # would have removed it from four harnesses at once. Added from the shapes
-  # opencode and claude actually carry.
-  gortex:
+  # A stdio server resolved from PATH — the portable form. When a harness
+  # needs an absolute binary path or extra env, that override is deployment
+  # data and belongs in the private registry, not here.
+  example-stdio:
     transport: stdio
-    command: gortex
-    args: [mcp]
+    command: example-mcp-server
+    args: [serve]
     enabled: true
 
-  memory-wire:
+  # A remote MCP endpoint scoped to the harnesses that actually use it —
+  # `only:` keeps it out of the rest, where an unused entry is a connection
+  # error on every start.
+  example-remote:
     transport: http
-    url: http://127.0.0.1:8888/mcp/omp
-    enabled: true
-
-  sourcehound:
-    transport: stdio
-    command: sourcehound
-    args: [mcp]
-    enabled: true
-
-  # The local n8n instance, reached through the bearer shim every harness
-  # already carries identically. Registered 2026-12-07 after `harness-sync
-  # check` flagged it as unregistered drift on all six writable harnesses.
-  n8n:
-    transport: stdio
-    command: node
-    args: [/home/user/.local/bin/mcp-bearer-shim.mjs]
-    env:
-      MCP_HTTP_URL: http://127.0.0.1:5678/mcp-server/http
-      MCP_SECRET_FILE: /home/user/.config/harness/mcp.env
-      MCP_SECRET_KEY: N8N_MCP_KEY
-    enabled: true
-
-  # A project-scoped remote (Supabase project ref) that only opencode carried.
-  # It is in the registry so the harnesses agree on it; `only:` keeps it in the
-  # harness that actually uses it — a server the others load is a connection
-  # error on their every start.
-  supabase:
-    transport: http
-    url: https://mcp.supabase.com/mcp?project_ref=ksdapieyvdmznyowyzbu&features=docs%2Caccount%2Cdatabase%2Cdebugging%2Cdevelopment%2Cfunctions%2Cbranching%2Cstorage
+    url: https://mcp.example.com/mcp
     only: [opencode]
-
-  # A code-navigation server codex carries: it runs through uvx, so the
-  # command is `uvx` and the package is the first argument.
-  serena:
-    transport: stdio
-    command: uvx
-    args: ["--from", "serena-agent", "serena", "start-mcp-server", "--project-from-cwd", "--context", "codex", "--open-web-dashboard", "False"]
-    only: [codex]
+    enabled: true

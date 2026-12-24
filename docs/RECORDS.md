@@ -8,7 +8,7 @@ Topic → governing record notes go above the zones.
 
 | ID | Title | Severity | Description |
 |---|---|---|---|
-| RG-001 | the /ui panel is published without a credential of its own | High | The /ui router carries no credential check; its only guard is loopback_only, a DNS-rebinding defence. When the tunnel published aroute.redacted-user.com, that made every /ui write endpoint reachable fr |
+| RG-001 | the /ui panel is published without a credential of its own | High | The /ui router carries no credential check; its only guard is loopback_only, a DNS-rebinding defence. When the tunnel published aroute.example.test, that made every /ui write endpoint reachable fr |
 <!-- genome:end records -->
 
 <!-- genome:zone idmap sha=a7a72b4c9dd0 -->

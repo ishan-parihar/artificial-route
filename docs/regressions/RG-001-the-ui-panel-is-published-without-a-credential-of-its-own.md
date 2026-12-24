@@ -3,7 +3,7 @@ ID: "RG-001"
 Title: "the /ui panel is published without a credential of its own"
 Status: "Active"
 Date: "2026-10-19"
-Description: "The /ui router carries no credential check; its only guard is loopback_only, a DNS-rebinding defence. When the tunnel published aroute.redacted-user.com, that made every /ui write endpoint reachable from the internet with no token: POST /ui/api/combos rewrote the production config, and with the gate row readable POST /ui/api/keys/mint would issue a token the operator's provider keys honour. The same middleware also refuses exactly the requests a browser makes from a public URL (it forwards Origin while rewriting Host), so the panel was half dead and half open at the same time. The regression is the class: a trust boundary inherited from a bind address does not survive a reverse proxy."
+Description: "The /ui router carries no credential check; its only guard is loopback_only, a DNS-rebinding defence. When the tunnel published aroute.example.test, that made every /ui write endpoint reachable from the internet with no token: POST /ui/api/combos rewrote the production config, and with the gate row readable POST /ui/api/keys/mint would issue a token the operator's provider keys honour. The same middleware also refuses exactly the requests a browser makes from a public URL (it forwards Origin while rewriting Host), so the panel was half dead and half open at the same time. The regression is the class: a trust boundary inherited from a bind address does not survive a reverse proxy."
 Severity: "High"
 ---
 
@@ -15,7 +15,7 @@ Immutable once numbered: a correction is a new record that supersedes this one.
 
 On 2026-10-19, from outside the VPS:
 
-- `POST https://aroute.redacted-user.com/ui/api/combos` with the config's own combo list
+- `POST https://aroute.example.test/ui/api/combos` with the config's own combo list
   returned `{"ok":true,"pending_restart":true}` and **rewrote
   `~/.config/ar/config.yaml`** on the production host. 39 lines changed (the YAML renderer
   emits block-style lists where the hand-written file used flow-style). No credential was
@@ -45,7 +45,7 @@ router's only layer is `ar_server::app::loopback_only`
 
 The reasoning was sound for a loopback bind and stopped being sound when the proxy was
 published through a cloudflared tunnel (`~/.cloudflared/hermes-config.yml`, ingress
-`aroute.redacted-user.com -> http://127.0.0.1:20128` with `httpHostHeader: 127.0.0.1:20128`).
+`aroute.example.test -> http://127.0.0.1:20128` with `httpHostHeader: 127.0.0.1:20128`).
 The tunnel rewrites `Host` to loopback — so the rebinding check's `Host` half passes — and
 forwards `Origin` untouched, so its `Origin` half fires for exactly the requests a browser
 makes and for none of the requests a script makes.

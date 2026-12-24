@@ -151,7 +151,7 @@ mount.
 theory.]** Restarting the preview with
 `NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=ws://127.0.0.1:20149/dash/live-ws`
 (the loopback spelling is what the local preview proves; the publish sets the
-public one — `wss://aroute.redacted-user.com/dash/live-ws`, `docs/41` §2):
+public one — `wss://aroute.example.test/dash/live-ws`, `docs/41` §2):
 - the handshake advertises it (`live.publicUrl` and `live.path` both carry
   the `/dash` spelling),
 - the server mount accepts the `/dash` spelling — `/dash/live-ws` upgrade
@@ -175,7 +175,7 @@ work over SSE; what remains broken is responses-WS, the traffic inspector,
 and the streaming `/v1/ws`.
 
 **Fixes, cheapest first (ours, env-only):** set
-`NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=wss://aroute.redacted-user.com/dash/live-ws` —
+`NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=wss://aroute.example.test/dash/live-ws` —
 `deriveLiveWsPath()` (`server-ws.mjs:158`) derives the server-side match from
 that env and the client reads the same env, so **one variable revives LiveWS
 through the tunnel**. Responses-WS needs the four `/dash` spellings in
@@ -318,7 +318,7 @@ The dashboard costs **~20× the proxy's idle budget**. Levers, ranked:
    remainder stays open (F12): the wrapper still drops a caller-set bare
    `HOSTNAME`.
 2. Before the docs/41 publish: set
-   `NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=wss://aroute.redacted-user.com/dash/live-ws`
+   `NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=wss://aroute.example.test/dash/live-ws`
    (one variable revives LiveWS through the tunnel), and accept that
    responses-WS and the traffic inspector are root-mount-only until the
    upstream-shaped fixes land — then add the §7 control row.

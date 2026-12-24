@@ -594,6 +594,21 @@ impl ArExec {
             // its effort folded onto the field this wire actually reads, so
             // the upstream never sees the spelling it would refuse.
             let canonical = fold_reasoning_envelope(canonical);
+            // Per-message reasoning fields are the second envelope strict
+            // OpenAI-compatible upstreams reject: Mistral answers 422
+            // `extra_forbidden` on `messages[N].reasoning_content` and Groq
+            // 400s the same field, while DeepSeek/Z.ai/Kimi *require* it back
+            // on multi-turn tool calls. The policy is keyed on the target's
+            // base URL — see [`reasoning_message_policy_for_base_url`] — and
+            // bodies without a `messages` array (the `/v1/decisions` shape)
+            // return borrowed without a parse.
+            // The declarative quirks table answers first — a providerQuirks.json
+            // entry is the curated verdict and beats the URL-substring map
+            // below, which remains the fallback for unconfigured targets.
+            let policy = ar_registry::quirks::global()
+                .reasoning_message_policy_for_base_url(d.base_url)
+                .unwrap_or_else(|| reasoning_message_policy_for_base_url(d.base_url));
+            let canonical = strip_message_reasoning(&canonical, policy);
             // The capability row is resolved once so the body render and the
             // usage injection read the same target's declaration: an operator
             // who omits `stream_options` for this model means it for both, and
@@ -973,6 +988,114 @@ fn fold_reasoning_envelope(body: &[u8]) -> Cow<'_, [u8]> {
     reasoning.remove("summary");
     if !reasoning.is_empty() {
         object.insert("reasoning".to_owned(), serde_json::Value::Object(reasoning));
+    }
+    Cow::Owned(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
+}
+
+/// Which per-message reasoning fields an OpenAI-compatible upstream accepts.
+///
+/// The canonical definition lives in `ar-registry`'s quirks table
+/// ([`ar_registry::quirks::ReasoningMessagePolicy`]) so the declarative
+/// `providerQuirks.json` policy and the type the stripper consumes cannot
+/// drift; this re-export keeps the `ar_exec::ReasoningMessagePolicy` path
+/// stable for callers.
+///
+/// EXEC-03's declarative lookup is live: [`Executor::render_request`] asks
+/// [`ar_registry::quirks::QuirkCatalog::reasoning_message_policy_for_base_url`]
+/// first and falls back to [`reasoning_message_policy_for_base_url`] only when
+/// no quirk entry claims the target.
+pub use ar_registry::quirks::ReasoningMessagePolicy;
+
+/// The policy a target's `base_url` implies when `providerQuirks.json` has no
+/// entry claiming it — the fallback half of the lookup `render_request`
+/// performs, kept so an unconfigured or custom provider still gets a sane
+/// default.
+///
+/// The map, by substring of the lowercased URL:
+///
+/// | Match | Policy | Why |
+/// |---|---|---|
+/// | `openrouter` | [`ReasoningMessagePolicy::PreserveReasoningDetails`] | OpenRouter documents `reasoning_details` for ordered replay and passes `reasoning_content` through to reasoning upstreams. |
+/// | `deepseek`, `z.ai`, `bigmodel`, `moonshot`, `kimi`, `minimax`, `nvidia` | [`ReasoningMessagePolicy::PreserveReasoningContent`] | DeepSeek-style reasoning models require `reasoning_content` back on multi-turn tool calls; NVIDIA NIM's DeepSeek-R1 family emits the same field. **Provisional** — unverified per-model, flip via quirks if a target 4xxs. |
+/// | everything else (mistral, groq, openai, kilocode, cline, gemini-compat, unknown custom) | [`ReasoningMessagePolicy::StripAll`] | Strict OpenAI-compatible validators reject the fields; an unknown target is safer stripped than storming. |
+///
+/// `thought_signature` and `thinking` are stripped under *every* policy:
+/// neither is an OpenAI chat-completions spelling, so no target on this wire
+/// can want them.
+#[must_use]
+pub fn reasoning_message_policy_for_base_url(base_url: &str) -> ReasoningMessagePolicy {
+    let url = base_url.to_ascii_lowercase();
+    if url.contains("openrouter") {
+        ReasoningMessagePolicy::PreserveReasoningDetails
+    } else if url.contains("deepseek")
+        || url.contains("z.ai")
+        || url.contains("bigmodel")
+        || url.contains("moonshot")
+        || url.contains("kimi")
+        || url.contains("minimax")
+        || url.contains("nvidia")
+    {
+        ReasoningMessagePolicy::PreserveReasoningContent
+    } else {
+        ReasoningMessagePolicy::StripAll
+    }
+}
+
+/// Removes the policy's reasoning fields from every object in `messages[]`,
+/// leaving `content`, `tool_calls`, `tool_call_id` and every other member —
+/// and every non-`messages` top-level field — untouched.
+///
+/// Two fast paths keep this off the hot path's critical seconds:
+///
+/// * the body must contain a `"messages"` member *and* a quoted spelling of
+///   at least one field the policy strips — a `/v1/decisions` body
+///   (`{state, questions}`) or an ordinary chat request returns
+///   [`Cow::Borrowed`] without a JSON parse;
+/// * a body that parses but whose messages carry none of the fields returns
+///   [`Cow::Borrowed`] too, so the common passthrough stays byte-identical.
+///
+/// A body that is not a JSON object, or whose `messages` is not an array, is
+/// returned unchanged: there is nothing to strip, and a body this cannot
+/// parse is the caller's to fix — the same contract
+/// [`fold_reasoning_envelope`] keeps.
+#[must_use]
+pub fn strip_message_reasoning(
+    body: &[u8],
+    policy: ReasoningMessagePolicy,
+) -> Cow<'_, [u8]> {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Cow::Borrowed(body);
+    };
+    if !text.contains("\"messages\"") {
+        return Cow::Borrowed(body);
+    }
+    if !policy
+        .stripped_needles()
+        .iter()
+        .any(|needle| text.contains(needle))
+    {
+        return Cow::Borrowed(body);
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Cow::Borrowed(body);
+    };
+    let Some(messages) = value
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Cow::Borrowed(body);
+    };
+    let mut changed = false;
+    for message in messages.iter_mut() {
+        let Some(object) = message.as_object_mut() else {
+            continue;
+        };
+        for field in policy.stripped_fields() {
+            changed |= object.remove(*field).is_some();
+        }
+    }
+    if !changed {
+        return Cow::Borrowed(body);
     }
     Cow::Owned(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
 }
@@ -1869,7 +1992,7 @@ mod tests {
     #[test]
     fn adapts_only_declared_optional_parameters_for_the_exact_target_model() {
         let exec = ArExec::new().expect("client");
-        let raw = br#"{"model":"large-stack","messages":[{"role":"user","content":"hi"}],"temperature":0.2,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"vendor_extension":{"keep":true}}"#;
+        let raw = br#"{"model":"deep-stack","messages":[{"role":"user","content":"hi"}],"temperature":0.2,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"vendor_extension":{"keep":true}}"#;
         let mut rows = BTreeMap::new();
         rows.insert(
             "minimax-model".to_owned(),
@@ -2065,6 +2188,207 @@ mod tests {
             rewrite_model(b"[1,2]", "m"),
             Err(ExecError::NotAnObject)
         ));
+    }
+
+    /// A chat body carrying every reasoning spelling on one assistant turn,
+    /// plus the tool call that must survive the strip untouched.
+    const REASONING_BODY: &[u8] = br#"{"model":"m","messages":[
+        {"role":"user","content":"hi"},
+        {"role":"assistant","content":"",
+         "reasoning_content":"deep thoughts",
+         "reasoning_details":[{"type":"reasoning.text","text":"deep thoughts"}],
+         "thought_signature":"sig-1",
+         "thinking":{"type":"thinking","thinking":"hmm"},
+         "tool_calls":[{"id":"c1","type":"function",
+             "function":{"name":"add","arguments":"{\"a\":1}"}}]},
+        {"role":"tool","tool_call_id":"c1","content":"2"}]}"#;
+
+    /// `dispatch_shape` names `api.test`; these tests need real provider hosts,
+    /// so the base URL is swapped on the returned bundle.
+    fn dispatch_at<'a>(base_url: &'a str) -> Dispatch<'a> {
+        let mut d = dispatch_shape(WireFormat::Openai, "m");
+        d.base_url = base_url;
+        d.stream = false;
+        d
+    }
+
+    #[test]
+    fn strips_reasoning_content_for_a_mistral_target() {
+        // The live P1: Mistral's pydantic validator answers 422
+        // `extra_forbidden` on `messages[N].reasoning_content` — 83 of them
+        // before this fix — so the field must never reach the wire.
+        let exec = ArExec::new().expect("client");
+        let d = dispatch_at("https://api.mistral.ai/v1");
+
+        let bytes = exec.render_request(&d, REASONING_BODY).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let message = &value["messages"][1];
+
+        for field in [
+            "reasoning_content",
+            "reasoning_details",
+            "thought_signature",
+            "thinking",
+        ] {
+            assert!(message.get(field).is_none(), "{field} survived: {message}");
+        }
+        // The tool call and its pairing are the request's actual content.
+        assert_eq!(message["tool_calls"][0]["id"], "c1", "{message}");
+        assert_eq!(message["tool_calls"][0]["function"]["name"], "add");
+        assert_eq!(value["messages"][2]["tool_call_id"], "c1");
+        assert_eq!(value["messages"][2]["content"], "2");
+    }
+
+    #[test]
+    fn strips_reasoning_content_for_a_groq_target() {
+        // Groq names the same rejection in prose: `'messages.3' : property
+        // 'reasoning_content' is unsupported` — the 400 the field-downgrade
+        // retry currently spends a round-trip discovering.
+        let exec = ArExec::new().expect("client");
+        let d = dispatch_at("https://api.groq.com/openai/v1");
+
+        let bytes = exec.render_request(&d, REASONING_BODY).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+
+        assert!(
+            value["messages"][1].get("reasoning_content").is_none(),
+            "{value}"
+        );
+        assert!(value["messages"][1].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn preserves_reasoning_content_for_a_deepseek_target() {
+        // DeepSeek-style reasoning models require `reasoning_content` back on
+        // multi-turn tool calls; stripping it would degrade the replay the
+        // client asked for.
+        let exec = ArExec::new().expect("client");
+        let d = dispatch_at("https://api.deepseek.com/v1");
+
+        let bytes = exec.render_request(&d, REASONING_BODY).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let message = &value["messages"][1];
+
+        assert_eq!(message["reasoning_content"], "deep thoughts", "{message}");
+        // The other spellings are not OpenAI chat fields anywhere.
+        assert!(message.get("reasoning_details").is_none(), "{message}");
+        assert!(message.get("thought_signature").is_none(), "{message}");
+        assert!(message.get("thinking").is_none(), "{message}");
+    }
+
+    #[test]
+    fn preserves_reasoning_details_for_an_openrouter_target() {
+        // OpenRouter replays `reasoning_details` for its `:exacto` ordering,
+        // so the details policy keeps both OpenAI spellings and drops only
+        // the foreign-wire ones.
+        let exec = ArExec::new().expect("client");
+        let d = dispatch_at("https://openrouter.ai/api/v1");
+
+        let bytes = exec.render_request(&d, REASONING_BODY).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let message = &value["messages"][1];
+
+        assert_eq!(message["reasoning_content"], "deep thoughts", "{message}");
+        assert_eq!(
+            message["reasoning_details"][0]["type"],
+            "reasoning.text",
+            "{message}"
+        );
+        assert!(message.get("thought_signature").is_none(), "{message}");
+        assert!(message.get("thinking").is_none(), "{message}");
+    }
+
+    #[test]
+    fn strips_every_reasoning_spelling_for_an_unknown_target() {
+        // `api.test` matches no preserve rule, so the safe default applies:
+        // an operator-declared custom endpoint is treated like every other
+        // strict validator until providerQuirks says otherwise.
+        let exec = ArExec::new().expect("client");
+        let d = dispatch_at("https://api.test/v1");
+
+        let bytes = exec.render_request(&d, REASONING_BODY).expect("rendered");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+
+        for field in [
+            "reasoning_content",
+            "reasoning_details",
+            "thought_signature",
+            "thinking",
+        ] {
+            assert!(
+                value["messages"][1].get(field).is_none(),
+                "{field} survived: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn passes_a_decision_body_through_byte_for_byte() {
+        // `/v1/decisions` and `/v1/systemone` share this wire with bodies
+        // like `{state, questions}` — no `messages` member at all. The strip
+        // must not even parse them: the answer is the input bytes.
+        let exec = ArExec::new().expect("client");
+        let mut d = dispatch_at("https://api.mistral.ai/v1");
+        // No provider-local model: `rewrite_model` stays a passthrough, so
+        // the assertion below measures the strip alone.
+        d.upstream_model = "";
+        // `thinking` inside a *value* proves the scan keys on message fields,
+        // not on the word appearing anywhere in the body.
+        let body = br#"{"state":{"context":"is it thinking about rain?"},
+            "questions":[{"id":"q1","text":"thinking cap?"}]}"#;
+
+        let bytes = exec.render_request(&d, body).expect("rendered");
+
+        assert_eq!(bytes.as_ref(), body, "decision bodies pass through verbatim");
+    }
+
+    #[test]
+    fn borrows_the_body_when_no_reasoning_field_is_present() {
+        // The fast path: an ordinary chat body returns `Cow::Borrowed`, so a
+        // request with nothing to strip never pays for a parse-and-reserialize.
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+
+        let stripped = strip_message_reasoning(body, ReasoningMessagePolicy::StripAll);
+
+        assert!(matches!(stripped, Cow::Borrowed(_)), "{stripped:?}");
+        assert_eq!(stripped.as_ref(), body);
+    }
+
+    #[test]
+    fn borrows_a_decision_shaped_body_even_under_strip_all() {
+        let body = br#"{"state":{},"questions":[]}"#;
+
+        let stripped = strip_message_reasoning(body, ReasoningMessagePolicy::StripAll);
+
+        assert!(matches!(stripped, Cow::Borrowed(_)), "{stripped:?}");
+    }
+
+    #[test]
+    fn maps_provider_hosts_onto_the_reasoning_policy() {
+        assert_eq!(
+            reasoning_message_policy_for_base_url("https://api.mistral.ai/v1"),
+            ReasoningMessagePolicy::StripAll
+        );
+        assert_eq!(
+            reasoning_message_policy_for_base_url("https://api.groq.com/openai/v1"),
+            ReasoningMessagePolicy::StripAll
+        );
+        assert_eq!(
+            reasoning_message_policy_for_base_url("https://api.deepseek.com/v1"),
+            ReasoningMessagePolicy::PreserveReasoningContent
+        );
+        assert_eq!(
+            reasoning_message_policy_for_base_url("https://api.z.ai/api/paas/v4"),
+            ReasoningMessagePolicy::PreserveReasoningContent
+        );
+        assert_eq!(
+            reasoning_message_policy_for_base_url("https://openrouter.ai/api/v1"),
+            ReasoningMessagePolicy::PreserveReasoningDetails
+        );
+        assert_eq!(
+            reasoning_message_policy_for_base_url("https://example.com/custom"),
+            ReasoningMessagePolicy::StripAll
+        );
     }
 
     /// A canonical body in the shape `ar-route` hands the executor, carrying a

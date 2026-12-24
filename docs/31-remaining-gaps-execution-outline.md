@@ -59,7 +59,7 @@ would get them executed wrongly:
 
 **The one thing that is true today and was not true yesterday:** the exposure is
 **live and it is not a code problem**. Measured 2026-10-20 against
-`https://aroute.redacted-user.com`:
+`https://aroute.example.test`:
 
 ```
 POST /ui/api/keys/mint   (no credential)  ->  200 + an execute:completions token
@@ -84,9 +84,9 @@ rotation need the VPS.
 |---|---|---|
 | **0.1** back up the ingress config | `cp ~/.cloudflared/hermes-config.yml ~/.cloudflared/hermes-config.yml.bak-$(date +%s)` | the backup exists (there are already three `.bak` files) |
 | **0.2** validate the rules | `cloudflared --config ~/.cloudflared/hermes-config.yml tunnel ingress validate` | `OK` |
-| **0.3** confirm the rule matches | `... tunnel ingress rule https://aroute.redacted-user.com/ui/api/keys/mint` | matches `path: ^/ui(/.*)?$` → `http_status:404` |
+| **0.3** confirm the rule matches | `... tunnel ingress rule https://aroute.example.test/ui/api/keys/mint` | matches `path: ^/ui(/.*)?$` → `http_status:404` |
 | **0.4** **apply them** | `sudo systemctl restart cloudflared` | the tunnel restarts (it is a **root** unit: `kill -HUP` and the admin API are no-ops — C6) |
-| **0.5** verify from **outside** | `curl -o /dev/null -w '%{http_code}' https://aroute.redacted-user.com/ui/api/keys/mint` → **404** | and `GET /v1/models` without a token → **401**, with a token → **200** |
+| **0.5** verify from **outside** | `curl -o /dev/null -w '%{http_code}' https://aroute.example.test/ui/api/keys/mint` → **404** | and `GET /v1/models` without a token → **401**, with a token → **200** |
 | **0.6** **rotate the master** | the RUNBOOK sequence (`docs/RUNBOOK.md`, "The gate has one master, three names") | the tokens minted in the window stop working |
 
 **0.6 is not optional and it is not a repeat of 0.4.** Restarting cloudflared
@@ -99,7 +99,7 @@ rotation is the only lever.** Rotate **after** the restart, so the window is
 closed before the keys die.
 
 Rotation invalidates every harness token, so the three harness configs and
-`~/.config/ar/edge-node-gate-token.jwt` need the new one
+`~/.config/ar/edge-gate-token.jwt` need the new one
 (`docs/RUNBOOK.md` names all four).
 
 **Phase 0 gate:** the public `/ui` answers **404**; `/v1` still answers; the
@@ -484,7 +484,7 @@ code, and the ledger's own rule is that they wait on C1.
 | **E1** | re-probe the live `cline` stream | a released binary and a live cline key |
 | **E2** | the cline `{success,data}` envelope unwrap | an **OAuth** cline session that streams the envelope — the API-key row streams plain OpenAI SSE, so this is not reachable with the rows that exist |
 | **C4** | the registry snapshot lags OmniRoute's rotation | an operations decision: a weekly `aroute import`, or accept the warning |
-| **D2** | repeat detection of an empty/degenerate 200 | a corpus that does not exist yet — the 2026-10-18 probe of `free-stack` returned 0 of 4, all four 504 `upstream_timeout`. **The open failure is the stall (B2), not the empty 200.** |
+| **D2** | repeat detection of an empty/degenerate 200 | a corpus that does not exist yet — the 2026-10-18 probe of `primary-free` returned 0 of 4, all four 504 `upstream_timeout`. **The open failure is the stall (B2), not the empty 200.** |
 
 **Phase 5 gate:** each probe's result is recorded in the ledger with the
 evidence, not just a status word.

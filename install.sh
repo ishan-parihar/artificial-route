@@ -1134,8 +1134,8 @@ fi
 #
 # A store file that exists but will not decrypt means the gate `serve` builds at
 # boot downgraded to *ungated*, and the endpoint keeps answering - anonymously,
-# to whatever hostname reaches it. That is how this host spent a week serving
-# `aroute.redacted-user.com` to the internet while `doctor` called the gate a
+# to whatever hostname reaches it. That is how one host spent a week serving
+# its public hostname to the internet while `doctor` called the gate a
 # supported loopback-only install: the row said "no store so no gate" for a host
 # that had a store it could not read (2026-11-30).
 #

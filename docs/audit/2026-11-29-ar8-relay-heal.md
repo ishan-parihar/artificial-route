@@ -3,14 +3,14 @@
 Status: **executed and deployed to both routers**. AR-8 was left open by the
 2026-11-27 execution record as "unconfirmed and changes the header-commit
 contract". It is now confirmed live, fixed, and running on the local router and
-on edge-node. No lane was reordered and no model was added or removed: the live
+on Edge. No lane was reordered and no model was added or removed: the live
 `combos:` order is untouched.
 
 Source: `origin/main` at `e94bacf` (workspace `0.1.35`), which is the revision
 the deployed binaries were built from. The diff is `596 insertions(+),
 23 deletions(-)` across `crates/ar-route/src/attempt.rs` and
 `crates/ar-server/src/routes.rs`. Local backup:
-`aroute.bak-20261129T0552Z-pre-cut-end`. edge-node backup:
+`aroute.bak-20261129T0552Z-pre-cut-end`. Edge backup:
 `aroute.bak-20261129T013841Z-pre-ar8-heal`.
 
 Operator rules are binding (router-ops §0, §0b, §0c, §0d). No rule was invoked
@@ -22,7 +22,7 @@ reordered.
 ## 1. The defect, confirmed live
 
 **Reproduced on `127.0.0.1:20128` before any change.** A streamed
-`small-stack` request returned HTTP 200 whose frames carried:
+`quick-stack` request returned HTTP 200 whose frames carried:
 
 ```
 finish_reason    = "length"
@@ -83,7 +83,7 @@ Two consequences, both preserved:
   `abort_on_cut` turns it into a retryable error rather than a success with no
   body.
 
-The second live probe found the whole `small-stack` chain burning its entire
+The second live probe found the whole `quick-stack` chain burning its entire
 budget on reasoning too, which is why the no-heal path does not simply serve
 the original stream.
 
@@ -130,8 +130,8 @@ New tests, all in `crates/ar-server/src/routes.rs`:
 
 | Host | Endpoint | Result |
 |---|---|---|
-| local | `127.0.0.1:20128/v1/chat/completions` `small-stack` | 200, `content="4"`, reasoning frames alongside, `data: [DONE]` |
-| edge-node | `127.0.0.1:20128/v1/chat/completions` `small-stack` ×3 | 200, `content="4"` on all three |
+| local | `127.0.0.1:20128/v1/chat/completions` `quick-stack` | 200, `content="4"`, reasoning frames alongside, `data: [DONE]` |
+| Edge | `127.0.0.1:20128/v1/chat/completions` `quick-stack` ×3 | 200, `content="4"` on all three |
 
 ---
 
@@ -140,7 +140,7 @@ New tests, all in `crates/ar-server/src/routes.rs`:
 | Host | Build | Notes |
 |---|---|---|
 | local | `cargo build --release -p ar-cli` | installed to `~/.local/bin/aroute`; backup `aroute.bak-20261129T0552Z-pre-cut-end`; `aroute.service` restarted, healthz 200 |
-| edge-node | **musl** `RUSTFLAGS="-C target-cpu=x86-64" rustup run 1.98.0 cargo build --release -p ar-cli --target x86_64-unknown-linux-musl` | statically linked (`static-pie linked`, `ldd` → "statically linked"), verified running **on the host** before the swap (`aroute 0.1.35`), installed to `/home/user/.local/bin/aroute`; backup `aroute.bak-20261129T013841Z-pre-ar8-heal`; `NRestarts=0`, healthz 200, 16 combos / 8 providers at startup |
+| edge | **musl** `RUSTFLAGS="-C target-cpu=x86-64" rustup run 1.98.0 cargo build --release -p ar-cli --target x86_64-unknown-linux-musl` | statically linked (`static-pie linked`, `ldd` → "statically linked"), verified running **on the host** before the swap (`aroute 0.1.35`), installed to `$HOME/.local/bin/aroute`; backup `aroute.bak-20261129T013841Z-pre-ar8-heal`; `NRestarts=0`, healthz 200, 16 combos / 8 providers at startup |
 
 Build note: the musl build took **~32 minutes** on this host from a cold target
 directory. Three earlier approaches failed for reasons worth recording:
@@ -151,7 +151,7 @@ cargo's argument placement; and the missing piece was **disk** (see §7).
 
 ## 7. Found during deploy: the VPS disk was full, and it was silently corrupting the ledger
 
-`df` on edge-node at the start of this pass:
+`df` on Edge at the start of this pass:
 
 ```
 /dev/vda1        43G   41G     0  100% /
@@ -184,9 +184,9 @@ to **0 occurrences since the restart** (`journalctl --since "2026-11-29 07:09"`)
 
 Not reclaimed, deliberately — these belong to other systems and the operator
 was not asked about them: `/var/log/journal` (191 MB, needs root),
-`/home/user/organism/backups/` (2.1 GB of dated `state_*.db` snapshots),
-`/home/user/.paperclip/instances/default/data/backups` (4.1 GB), and
-`/home/user/.cache/uv` (701 MB). 1.2 GB was enough; the rest is a separate
+`$HOME/organism/backups/` (2.1 GB of dated `state_*.db` snapshots),
+`$HOME/.paperclip/instances/default/data/backups` (4.1 GB), and
+`$HOME/.cache/uv` (701 MB). 1.2 GB was enough; the rest is a separate
 approval.
 
 ---
@@ -198,12 +198,12 @@ approval.
 2. aroute config                    [ok] canonical combos snapshot armed (16 combos)
 3. gateway                          [ok] gateway publishes 16 models
 4. services                         [ok] local aroute.service active
-                                    [ok] VPS (edge-node) aroute.service active
+                                    [ok] VPS (edge) aroute.service active
 5. combos integrity                 [FAIL] combos-guard: dashboard DB has 3 combos, config.yaml has 16
 6. harness model lists              [ok] all 8 match the router's combos
 7. gate token consumers             [ok] every consumer carries the current token
 8. jcode provider profile           [ok] jcode resolves the aroute profile (11 models)
-9. deadlines vs the Cloudflare edge [ok] local + edge-node, deferred window 30s < edge 125s
+9. deadlines vs the Cloudflare edge [ok] local + edge, deferred window 30s < edge 125s
 
 router-ops-doctor: NOT READY — 1 failure(s), 15 ok
 ```
@@ -238,10 +238,10 @@ whose body carries no answer.
   was enough for this deploy but not a durable fix; the ~6 GB in
   `organism/backups`, `.paperclip/.../backups` and `/var/log/journal` needs an
   operator decision on retention.
-- A edge-node log line at startup:
+- A Edge log line at startup:
 
   ```
-  ar: credential store /home/user/.config/ar/credentials.db is unusable
+  ar: credential store $HOME/.config/ar/credentials.db is unusable
   (master key unavailable: AR_MASTER_KEY is unset; the store cannot be read
   without it); falling back to $VAR
   ```
@@ -254,7 +254,7 @@ whose body carries no answer.
 
 1. A harness never receives HTTP 200 with only reasoning and no answer. **Met.**
 2. A 402 stays a 402 and a 429 stays a 429. Unchanged from 2026-11-27.
-3. The edge-node binary is musl-static and runs **on the host** before swap. **Met.**
+3. The Edge binary is musl-static and runs **on the host** before swap. **Met.**
 4. Neither router answers 200 with an empty body. **Met, both hosts, live.**
 5. A full disk is noticed before it silently corrupts the ledger. The warning
    existed; the disk is now 1.2 GB free and the ledger writes cleanly.

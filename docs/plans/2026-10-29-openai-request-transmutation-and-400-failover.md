@@ -2,13 +2,13 @@
 
 **Status: source implementation and local gates complete; provider-specific live verification remains pending.**
 Measured 2026-10-29 on the local OpenCode/OMP clients calling the public
-edge-node aroute endpoint. This is a source upgrade plan; no harness or router
+Edge aroute endpoint. This is a source upgrade plan; no harness or router
 configuration was changed for this investigation.
 
 ## Execution result
 
 The source work implements the safe routing and translation fixes below. The
-edge-node service and local harnesses were not changed or restarted, and no live
+Edge service and local harnesses were not changed or restarted, and no live
 provider replay was run because the original NVIDIA error body and rejected field
 are unavailable. The remaining provider-specific action is to add a per-model
 capability row only after a safe reproduction establishes the field and its
@@ -39,7 +39,7 @@ Focused package tests and workspace Clippy passed before the final release gate.
   plateau and ended at 35,916 KiB (+460 KiB, against the script's +65,536 KiB
   limit); all health checks returned 200 with zero failures. The soak CSV is at
   `/tmp/ar-routeops-soak-20261029.csv`.
-- No service, edge-node deployment, router configuration, or local harness was
+- No service, Edge deployment, router configuration, or local harness was
   changed. A real NVIDIA replay remains out of scope until its rejected field
   can be identified from safe evidence; no provider-specific capability row is
   guessed or enabled.
@@ -48,7 +48,7 @@ Focused package tests and workspace Clippy passed before the final release gate.
 
 ### One-line cause
 
-The public router sent `large-stack` to its first target,
+The public router sent `deep-stack` to its first target,
 `nvidia/minimaxai/minimax-m3.1-flash`. NVIDIA returned HTTP 400. ArRoute treated
 that provider's rejection as a request that no provider could serve and stopped
 the combo, returning the generic `upstream rejected the request shape` error
@@ -64,12 +64,12 @@ field such as `max_completion_tokens` without a new safe reproduction.
 
 ### Impact and evidence
 
-The edge-node `failures` ledger records HTTP 400 `upstream rejected the request
+The Edge `failures` ledger records HTTP 400 `upstream rejected the request
 shape` against provider `nvidia` for direct `minimax-m3.1-flash` calls and for
-`large-stack`. OpenCode's local error log has four matching `large-stack`
+`deep-stack`. OpenCode's local error log has four matching `deep-stack`
 failures at 02:20, 03:31, 04:35 and 05:05 IST; the remote ledger has the
 corresponding provider-tagged rows within seconds. The public config confirms
-that `large-stack` starts with NVIDIA Minimax, followed by TokenHarbor
+that `deep-stack` starts with NVIDIA Minimax, followed by TokenHarbor
 DeepSeek and NVIDIA StepFun. OMP recorded the same 400 on the direct Minimax
 route.
 
@@ -77,7 +77,7 @@ The OMP captures show structurally large requests (276–357 messages, 4–104
 tools and roughly 0.5–1.1 MB request files). OpenCode sessions also have large
 histories. This makes a payload-dependent compatibility issue plausible, but
 request size or tool count alone is not proven to be the trigger; a later
-large-stack call succeeded with roughly 130K input tokens. The OpenCode inbound
+deep-stack call succeeded with roughly 130K input tokens. The OpenCode inbound
 route was not retained, so the verbatim chat-path evidence is directly confirmed
 for OMP and describes the OpenAI-compatible rendering gap, not a proven
 OpenCode endpoint path.
@@ -111,7 +111,7 @@ the classifier rule/result, not the provider name.
 
 ### Separate, confirmed translation failure
 
-The same edge-node ledger has a distinct 400 for
+The same Edge ledger has a distinct 400 for
 `pgsgrove/deepseek-v4.1-flash-1017`: `unrecognised message role: "developer"`,
 with provider `-`. This is not the NVIDIA upstream rejection. It matches the
 canonical conversion path where `msg_to_canonical` calls `Role::from_wire` and
@@ -185,20 +185,20 @@ roles still fail before provider dispatch with a precise router-authored error.
 
 Use mock providers for deterministic fallback tests, then a minimal redacted
 live request only after the offending NVIDIA rejection class is known. Verify
-the public `large-stack` route advances on provider capability failures and
+the public `deep-stack` route advances on provider capability failures and
 keeps terminal behavior for global malformed requests. Verify OpenCode and OMP
 can distinguish a router-level shape rejection from a provider-specific
 failure without receiving raw upstream text.
 
 **Done means:** the source has regression coverage for the captured failure
-class, `large-stack` either reaches an accepting fallback or returns a precise
+class, `deep-stack` either reaches an accepting fallback or returns a precise
 global request error, the 1017 `developer` role case no longer fails by
 accident, and telemetry identifies the exact attempted target and classifier
 rule without storing user content.
 
 ## Evidence limits
 
-- The provider attribution is measured from edge-node's failure ledger and
+- The provider attribution is measured from Edge's failure ledger and
   corroborated by the configured first target and OpenCode timestamps.
 - Neither the public error response capture nor the retained failure ledger
   contains NVIDIA's original 400 body. Recovering the exact field requires

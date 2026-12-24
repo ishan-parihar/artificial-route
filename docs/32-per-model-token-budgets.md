@@ -25,12 +25,12 @@ reaches its 5000000000-token ceiling
 (type=billing_error param=payment_required)
 ```
 
-On the VPS, `edge-node-harness` had this in `~/.config/ar/config.yaml`:
+On the VPS, `edge-harness` had this in `~/.config/ar/config.yaml`:
 
 ```yaml
 limits:
   keys:
-    edge-node-harness:
+    edge-harness:
       tokens: 5000000000
 ```
 
@@ -64,9 +64,9 @@ That is the whole bug, and it is the shape the operator felt:
 |---|---|
 | "this key may spend 5 B tokens **on `minimax-m3.1-flash`**" | "this key may spend 5 B tokens **on everything, ever**" |
 | a runaway model gets its own ceiling | the runaway model eats the *whole* key's ceiling, and the other models are collateral damage |
-| the other models keep working | the other models are refused too — `large-stack`, `small-stack` and `glm-5.3` all 402 at once |
+| the other models keep working | the other models are refused too — `deep-stack`, `quick-stack` and `glm-5.3` all 402 at once |
 
-**The measured burn on the VPS** (the whole `edge-node-harness` key, all time):
+**The measured burn on the VPS** (the whole `edge-harness` key, all time):
 
 | serving target | requests | tokens | share |
 |---|---:|---:|---:|
@@ -90,7 +90,7 @@ Even once the count is per-model, a refusal is currently terminal. The 402 arm
 runs **before** the attempt loop (`crates/ar-server/src/routes.rs:755`), against
 `plan.chain.first()` — one target, the chain's *winner*. So a chain whose
 winner has exhausted its own budget is refused outright, even when a fallback
-in the same chain has budget left. The operator's `large-stack` lists four
+in the same chain has budget left. The operator's `deep-stack` lists four
 targets; one of them burning its budget should hand the request to the next
 one, not end it.
 
@@ -138,7 +138,7 @@ A new optional arm on `ar_config::Limit`:
 ```yaml
 limits:
   keys:
-    edge-node-harness:
+    edge-harness:
       tokens: 5000000000          # the key-wide ceiling, unchanged
       model_tokens:               # per-target ceilings
         "kilocode/minimax/minimax-m3.1-flash:free": 1000000000
@@ -200,7 +200,7 @@ run against **each target in the chain**, and:
 That turns the operator's failure into a failover:
 
 ```
-large-stack  = [kilocode/minimax…, nvidia/stepfun-ai/step-5-preview, nvidia/z-ai/glm-5.3, nvidia/z-ai/glm-5.3-flash]
+deep-stack  = [kilocode/minimax…, nvidia/stepfun-ai/step-5-preview, nvidia/z-ai/glm-5.3, nvidia/z-ai/glm-5.3-flash]
 ```
 
 With `minimax-m3.1-flash` over its own 1 B-token ceiling, the request goes to
@@ -256,7 +256,7 @@ budget that resets only when the proxy happens to be up is not a budget.
 ### 3.5 What is deliberately NOT in this change
 
 - **Not a per-*combo* budget.** `usage.combo` records what the client asked
-  for. A combo is not a spend class — `large-stack` and `claude-opus-5-5` route
+  for. A combo is not a spend class — `deep-stack` and `claude-opus-5-5` route
   to the *same* four targets on the VPS, so a combo budget would be a second
   name for the same money.
 - **Not a USD arm per target.** The VPS's providers are flat-rate (every
@@ -297,7 +297,7 @@ key-wide `SUM` already cost — and the new covering index makes that pass
 ```yaml
 limits:
   keys:
-    edge-node-harness:
+    edge-harness:
       tokens: 5000000000
       model_tokens:
         "kilocode/minimax/minimax-m3.1-flash:free": 1000000000
@@ -318,7 +318,7 @@ work (GLM, step, beam-free) keeps 4 B.
 
 The engine already knows both (`usage.combo` and `usage.provider`/`usage.model`).
 The evidence for **per-target** is that the spend is a property of the *model
-that served*, not of the name the client used: on the VPS, `large-stack`,
+that served*, not of the name the client used: on the VPS, `deep-stack`,
 `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5` route to
 overlapping target sets, so a combo budget would be charged several times over
 for the same tokens — the same double-count the `combo` column was added to

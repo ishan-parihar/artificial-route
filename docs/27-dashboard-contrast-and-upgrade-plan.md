@@ -21,7 +21,7 @@ skin, Sora/Inter, the failover rail) is the brand and stays.
 
 | Claim kind | How it was measured |
 |---|---|
-| Public-endpoint behaviour | `curl` and a Playwright browser against `https://aroute.redacted-user.com/ui/` (2026-10-19, from this box) |
+| Public-endpoint behaviour | `curl` and a Playwright browser against `https://aroute.example.test/ui/` (2026-10-19, from this box) |
 | Loopback behaviour | a scratch `aroute serve` on `127.0.0.1:20199` with a copy of the real config + `ar.env` |
 | Visual state | `~/.agents/skills/website-design/scripts/probe.mjs` at 1440/1024/390 |
 | Code facts | `crates/ar-cli/src/webui.rs`, `crates/ar-cli/src/webui/page/*`, `crates/ar-server/src/{app,config,routes,keys}.rs` |
@@ -36,14 +36,14 @@ No claim below rests on a document that predates 2026-10-19 without saying so.
 `aroute serve` binds loopback only and the `/ui` group is guarded by `loopback_only`
 (`crates/ar-cli/src/webui.rs:145`, `crates/ar-server/src/app.rs:680`). The VPS publishes the
 proxy through a cloudflared tunnel (`~/.cloudflared/hermes-config.yml`, ingress rule
-`aroute.redacted-user.com -> http://127.0.0.1:20128` with `httpHostHeader: 127.0.0.1:20128`).
+`aroute.example.test -> http://127.0.0.1:20128` with `httpHostHeader: 127.0.0.1:20128`).
 
 `loopback_only` refuses a request whose `Host` **or** `Origin` names anything but loopback.
 It is a DNS-rebinding defence, and it is the right defence for a loopback service. It was
 never written for a service that is published through a reverse proxy, and the tunnel makes
 every public request carry exactly the headers it refuses:
 
-- the browser sends `Origin: https://aroute.redacted-user.com` on every `fetch()` that is not
+- the browser sends `Origin: https://aroute.example.test` on every `fetch()` that is not
   a same-document navigation, **including the CSS-driven font requests**;
 - the tunnel rewrites `Host` to `127.0.0.1:20128` (so the `Host` check passes) but forwards
   `Origin` untouched (so the `Origin` check fails).
@@ -64,16 +64,16 @@ The last row is the finding that matters, and §2 is about it.
 
 ### 1.1 What the operator sees today
 
-Opened at `https://aroute.redacted-user.com/ui/`, the page renders in the fallback face
+Opened at `https://aroute.example.test/ui/`, the page renders in the fallback face
 (`font-fallback` FAIL on both Sora and Inter, 6 FAIL across 3 widths in `probe.mjs`,
-`/var/tmp/redacted-agentic/opencode/probe-out/ui-baseline-20261019/probe.json`). Every write
+`/var/tmp/user-agentic/opencode/probe-out/ui-baseline-20261019/probe.json`). Every write
 button — Mint a client key, set a provider credential, add a combo, set a ceiling — fails
 with `403 non_loopback_request`. The page is a read-only dashboard in public, and a
 full-control panel on the box.
 
 ### 1.2 The `Origin` check does not fire on plain GETs
 
-`GET /ui/api/state` with `Origin: https://aroute.redacted-user.com` returns **403** when sent
+`GET /ui/api/state` with `Origin: https://aroute.example.test` returns **403** when sent
 by curl, and **200** when sent by the browser. The difference is not the `Origin` header — it
 is that the browser's `fetch()` for a *same-origin* request is a CORS-simple request, which
 sends no `Origin` header at all. Only *cross-origin* fetches carry one.
@@ -148,7 +148,7 @@ believes they are in), the reachable surface is:
   settable here. But the **key** is settable, and `POST /ui/api/provider-custom` creates a
   row with an arbitrary `base_url` (http(s) only, relative `endpoint`) and an arbitrary key,
   which is then **appended to the combo target list by a second call**;
-- **repoint the routing** (`POST /ui/api/combos`) → every harness that asks for `large-stack`
+- **repoint the routing** (`POST /ui/api/combos`) → every harness that asks for `deep-stack`
   is served by a provider the attacker names, with the operator's credentials;
 - **remove providers** (`POST /ui/api/provider-remove`) → denial of service;
 - **raise or remove ceilings** (`POST /ui/api/limits`) → the spend caps the operator set are
@@ -182,7 +182,7 @@ The window that had been closed is now open, and it is open *completely*:
 | `POST /ui/api/keys/mint` from the internet, no credential | **200** — a signed token with `execute:completions` |
 | that token against `GET /v1/models` | **200** |
 | that token against `GET /metrics` | **200** |
-| that token against `POST /v1/chat/completions` (`small-stack`) | **200** — a real completion, served by the operator's provider keys |
+| that token against `POST /v1/chat/completions` (`quick-stack`) | **200** — a real completion, served by the operator's provider keys |
 
 So the exposure is now the full one, not a hypothetical: **an anonymous caller on the
 internet can mint a token that spends the operator's provider keys, repoint every combo,
@@ -192,10 +192,10 @@ and remove the spend ceilings.**
 ingress config on the VPS now blocks the panel's path before it reaches the proxy —
 
 ```yaml
-  - hostname: aroute.redacted-user.com
+  - hostname: aroute.example.test
     path: ^/ui(/.*)?$
     service: http_status:404
-  - hostname: aroute.redacted-user.com
+  - hostname: aroute.example.test
     service: http://127.0.0.1:20128
 ```
 
@@ -253,7 +253,7 @@ The `/ui` group must carry a credential check of its own, and the check must be 
   use for the whole `/ui` group** and read-only access can be a follow-up.
   - The token must be supplied by the browser. The `/ui` page has no login; the cheapest
     correct shape is a **paste-a-token field** (the operator already has the token in
-    `~/.config/ar/edge-node-gate-token.jwt`) stored in `sessionStorage` and sent as
+    `~/.config/ar/edge-gate-token.jwt`) stored in `sessionStorage` and sent as
     `Authorization: Bearer`, plus a `?token=` query fallback for the first paint (the
     token is a live secret — the `query` form must be `Referrer-Policy: no-referrer` and the
     URL must not be logged).
@@ -262,7 +262,7 @@ The `/ui` group must carry a credential check of its own, and the check must be 
 - **`AR-2` (required, blocking, cheapest): do not publish `/ui` at all.** The tunnel can
   route `/ui` to a 404 while `/v1` keeps working — one `cloudflared` ingress rule. The
   operator then reaches the dashboard over an **SSH port-forward to the VPS loopback**
-  (`ssh -L 20199:127.0.0.1:20128 edge-node`), where the browser's `Origin` is
+  (`ssh -L 20199:127.0.0.1:20128 edge`), where the browser's `Origin` is
   `http://127.0.0.1:20199` — a loopback authority — and **the whole dashboard works**:
   measured in a real browser through a forward: fonts 200, `POST /ui/api/provider-custom`
   200, `body` computed font `Inter, ui-sans-serif, system-ui, sans-serif` (the real face
@@ -308,7 +308,7 @@ line), and the systemd unit has no `WorkingDirectory`, so:
 
 Both facts are confirmed on the box: `journalctl --user -u aroute` shows the
 "serving ungated" warning on nine consecutive boots (18:38 → 19:29), and
-`cd /home/user && aroute keys mint` returns a token that the **public endpoint accepts**
+`cd $HOME && aroute keys mint` returns a token that the **public endpoint accepts**
 (`/v1/models` → 200 with that token).
 
 ### 3.1 The consequence that matters
@@ -324,7 +324,7 @@ different things — and it is currently *in* that state, one layer down.
 
 ### 3.2 The fix
 
-- Set `AR_CRED_STORE=/home/user/.config/ar/credentials.db` in `~/.config/ar/ar.env`, and
+- Set `AR_CRED_STORE=$HOME/.config/ar/credentials.db` in `~/.config/ar/ar.env`, and
   **re-arm the gate with `--key "$AR_HTTP_MASTER_KEY"`** so the row, the env, and the server
   all name the same 32 bytes (the RUNBOOK procedure, and the rule: never copy `ar.env`
   between machines).

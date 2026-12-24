@@ -39,11 +39,11 @@ relayed through `aroute serve` as pure SSE — no batching, no buffering:
 
 | probe | combo | input | first byte | stream length | SSE frames | outcome |
 |---|---|---|---|---|---|---|
-| short ask | free-stack | 80 B | **1.2 s** | 128 s | 1,211 | budget cut — the model spent its 4k budget on reasoning |
+| short ask | primary-free | 80 B | **1.2 s** | 128 s | 1,211 | budget cut — the model spent its 4k budget on reasoning |
 | long generation | browser-stack-2 | 200 B | **1.8 s** | 265 s | 2,307 | clean `stop`; 14k content + 16k reasoning chars |
-| 234 KB codebase in | free-stack | 234 KB | **3.0 s** | 8 s | 90 | 234 KB body forwarded intact, upstream prefill fast |
+| 234 KB codebase in | primary-free | 234 KB | **3.0 s** | 8 s | 90 | 234 KB body forwarded intact, upstream prefill fast |
 | 234 KB in + long out | browser-stack-2 | 234 KB | **5.3 s** | 341 s | 2,478 | 5.7-minute stream held, budget cut at 8k |
-| 3 concurrent streams | free-stack ×3 | 200 B | **0.67–1.9 s** | 167–233 s | ~4,000 | all three completed; zero 429s, zero failovers |
+| 3 concurrent streams | primary-free ×3 | 200 B | **0.67–1.9 s** | 167–233 s | ~4,000 | all three completed; zero 429s, zero failovers |
 
 Across the whole battery: zero dropped or corrupt frames, zero guard
 refusals or false alarms (234 KB of raw Rust source — file paths, URLs,
@@ -53,7 +53,7 @@ the idle budget. TTFB is upstream generation start, not proxy work: the relay
 adds no measurable first-byte latency. Two honest caveats from the same
 session: `glm-5.3` is a heavy reasoning model whose thinking tokens consume
 the `max_tokens` budget before visible content, so size the budget
-accordingly; and `paper-stack` cannot dispatch at all — see the zenmux bullet
+accordingly; and `draft-stack` cannot dispatch at all — see the zenmux bullet
 under [Known gaps](#known-gaps).
 
 ## Parity

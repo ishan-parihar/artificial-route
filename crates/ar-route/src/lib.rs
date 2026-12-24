@@ -111,12 +111,12 @@ pub use pipeline::{
 };
 pub use resilience::{
     BreakerClass, BreakerState, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, LockReason,
-    ProviderResilience, Resilience, ScopeCooling,
+    ProviderResilience, QuotaBoundary, Resilience, ScopeCooling, pacific_midnight_cooldown,
 };
 pub use simulate::{ChainTarget, RoutePlan, simulate_route};
 pub use strategy::{
-    FusionOutcome, PanelVerdict, PipelineOutcome, StageVerdict, Strategy, TargetLoad, TargetLoads,
-    dispatch_fusion, dispatch_pipeline, pick, pick_filtered, pick_for_model,
+    CostCeiling, FusionOutcome, PanelVerdict, PipelineOutcome, RouteGate, StageVerdict, Strategy,
+    TargetLoad, TargetLoads, dispatch_fusion, dispatch_pipeline, pick, pick_filtered, pick_for_model,
 };
 pub use telemetry::{
     AttemptTelemetry, ChainOutcome, ChainRecord, ChainTargetRole, DispatchKind, DispatchOutcome,

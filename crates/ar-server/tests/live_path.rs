@@ -238,7 +238,7 @@ fn two_combos(a: &str, b: &str) -> ServerConfig {
     config
 }
 
-/// The audit's `free-stack` shape: 2 targets, 1 bench candidate (audit F-HIGH-2).
+/// The audit's `primary-free` shape: 2 targets, 1 bench candidate (audit F-HIGH-2).
 ///
 /// The bench needs a dispatch row of its own or the executor cannot resolve its
 /// base URL; the combo targets reuse the two provider rows above.
@@ -249,7 +249,7 @@ fn free_stack_combo(a: &str, b: &str, bench: &str) -> ServerConfig {
         .providers
         .push(ProviderConfig::new(ProviderId::new("c"), bench, "sk-c").with_model("m-c"));
     let combo = &mut config.combos[0];
-    combo.id = "free-stack".to_owned();
+    combo.id = "primary-free".to_owned();
     combo
         .targets
         .push(ComboTarget::new(ProviderId::new("b"), "m-b"));
@@ -314,7 +314,7 @@ async fn adapts_one_model_then_fails_over_with_safe_attempt_provenance() {
         ],
     );
     config.combos = vec![RouteCombo::new(
-        "large-stack",
+        "deep-stack",
         Strategy::Priority,
         vec![
             ComboTarget::new(ProviderId::new("nvidia"), "minimaxai/minimax-m3.1-flash"),
@@ -322,7 +322,7 @@ async fn adapts_one_model_then_fails_over_with_safe_attempt_provenance() {
         ],
     )];
     let router = boot(config);
-    let request = r#"{"model":"large-stack","stream":true,"temperature":0.2,"vendor_extension":{"retained":true},"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"messages":[{"role":"developer","content":"Use Rust"},{"role":"user","content":"hi"}]}"#;
+    let request = r#"{"model":"deep-stack","stream":true,"temperature":0.2,"vendor_extension":{"retained":true},"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"messages":[{"role":"developer","content":"Use Rust"},{"role":"user","content":"hi"}]}"#;
     let (status, headers, text) = call(&router, post("/v1/chat/completions", request, &[])).await;
 
     assert_eq!(status, StatusCode::OK, "fallback did not recover: {text}");
@@ -398,7 +398,7 @@ async fn walks_the_bench_only_after_every_target_refuses() {
     let router = boot(free_stack_combo(&down, &down, &up));
 
     let body =
-        r#"{"model":"free-stack","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        r#"{"model":"primary-free","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let (status, headers, text) = call(&router, post("/v1/chat/completions", body, &[])).await;
 
     assert_eq!(status, 200, "the bench did not recover the request: {text}");
@@ -427,7 +427,7 @@ async fn never_picks_a_bench_entry_over_a_healthy_target() {
     let router = boot(free_stack_combo(&target, &target, &bench));
 
     let body =
-        r#"{"model":"free-stack","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        r#"{"model":"primary-free","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let (status, headers, text) = call(&router, post("/v1/chat/completions", body, &[])).await;
 
     assert_eq!(status, 200, "{text}");
@@ -458,7 +458,7 @@ async fn counts_every_upstream_attempt_when_the_bench_recovers_the_request() {
         &s.router,
         post(
             "/v1/chat/completions",
-            r#"{"model":"free-stack","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"primary-free","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
             &[],
         ),
     )

@@ -10,11 +10,11 @@ Per phase: `cargo clippy --all-targets --all-features --locked -- -D warnings` +
 `cargo test -p ar-cli -p ar-tokens`, then the visual probe at 1440/1024/390:
 
 ```
-scratch: /var/tmp/redacted-agentic/opencode/ar-webui-demo  (config.yaml + ar.env copy)
+scratch: /var/tmp/user-agentic/opencode/ar-webui-demo  (config.yaml + ar.env copy)
 run:     cd <scratch> && set -a && . ./ar.env 2>/dev/null; set +a; \
          setsid nohup <repo>/target/release/aroute serve --config ./config.yaml --port <free> \
          > serve-probe.log 2>&1 < /dev/null &
-probe:   NODE_PATH=/var/tmp/redacted-agentic/opencode/ar-webui-test/node_modules \
+probe:   NODE_PATH=/var/tmp/user-agentic/opencode/ar-webui-test/node_modules \
          node ~/.agents/skills/website-design/scripts/probe.mjs http://127.0.0.1:<port>/ui/#/<view> --widths 1440,1024,390
 ```
 
