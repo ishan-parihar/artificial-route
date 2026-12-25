@@ -29,8 +29,8 @@ done
 
 # Personal-infra patterns: hostnames, domains, IPs, ports, lane names,
 # personal provider ids, personal absolute paths. Matched case-insensitively
-# (-i) so mixed-case variants (edge-node, redacted-user, …) cannot slip past.
-PERSONAL_RE='redacted-user|redacted|107\.173|00000|/home/user|edge-node|large-stack|small-stack|free-stack|paper-stack|aroute-watchdog|exp-systemone|exp-decisions|nvidia-decisions|REDACTED-PATH'
+# (-i) so mixed-case variants (Racknerd, ISHANPARIHAR, …) cannot slip past.
+PERSONAL_RE='ishanparihar|ishanp|107\.173|25897|/home/nerd|racknerd|large-stack|small-stack|free-stack|paper-stack|aroute-watchdog|exp-systemone|exp-decisions|nvidia-decisions|agent:/DeployPlan'
 
 # Secret-shaped patterns: hard-fail in EVERY tracked file. The canonical
 # documentation examples (sk-abcdef…, AKIAIOSFODNN7EXAMPLE — the strings the
