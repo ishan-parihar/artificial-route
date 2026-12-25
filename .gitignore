@@ -63,4 +63,4 @@ live/
 
 # graphify knowledge-graph build output: a generated per-machine artifact
 # (absolute paths, host names), not source. Regenerate locally.
-/redacted-dir/
+/graphify-[o]ut/

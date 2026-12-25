@@ -12,7 +12,7 @@ working tree; the file is now byte-identical to `024f516`.
 
 ## 1. The question
 
-edge-node's aroute answered `402 every provider in the chain has exhausted its
+The edge-node's aroute answered `402 every provider in the chain has exhausted its
 quota` for `gpt-6-luna` and `deepseek-v4.1-flash`, with observed cooldowns near
 **74 525 000 ms** — about 20.7 hours. Local probes against the same models
 returned a flat 60 s. The same binary, the same `config.yaml` (sha256
@@ -54,7 +54,7 @@ retry-after: 72392          <- 03:53:28 UTC, i.e. exactly to midnight
 continue, or wait for the reset. Retry after 00:00 UTC. ..."}}
 ```
 
-edge-node's line at `03:17:54` read `cooldown_ms=74525000`, and
+The edge-node log line at `03:17:54` read `cooldown_ms=74525000`, and
 74 525 s = 86 400 − (3×3600 + 17×60 + 54). **EL sent that number; aroute
 recorded it.** Both limits classify as `Fault::Throttled`, because *neither*
 body carries any of the eleven `QUOTA_EXHAUSTED_SIGNALS` strings — so this is
@@ -69,13 +69,13 @@ upstream-stated window is used verbatim, never escalated, because
 
 ---
 
-## 3. Why the local probe said 60 s and edge-node said 20.7 h
+## 3. Why the local probe said 60 s and the edge-node said 20.7 h
 
 Not a code difference. A **volume and shape** difference:
 
 * Local probe: 8 tiny `hi` requests with `max_tokens: 8`. Every one stayed under
   10 req/min and far under the token pool. Only the RPM arm could fire.
-* edge-node: `axe smoke` runs a 48-manifest sweep every 10 minutes (confirmed
+* Edge-node: `axe smoke` runs a 48-manifest sweep every 10 minutes (confirmed
   live via `pgrep -af "axe smoke"`), and requests routed through the
   `quick-stack` combo. `quick-stack`'s first target is
   `kilocode/nvidia/nemotron-3.5-super-vl:free`, whose 11 keys are all

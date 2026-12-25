@@ -28,7 +28,8 @@ for arg in "$@"; do
 done
 
 # Personal-infra patterns: hostnames, domains, IPs, ports, lane names,
-# personal provider ids, personal absolute paths.
+# personal provider ids, personal absolute paths. Matched case-insensitively
+# (-i) so mixed-case variants (edge-node, redacted-user, …) cannot slip past.
 PERSONAL_RE='redacted-user|redacted|107\.173|00000|/home/user|edge-node|large-stack|small-stack|free-stack|paper-stack|aroute-watchdog|exp-systemone|exp-decisions|nvidia-decisions|REDACTED-PATH'
 
 # Secret-shaped patterns: hard-fail in EVERY tracked file. The canonical
@@ -56,7 +57,7 @@ while IFS= read -r f; do
     continue
   fi
 
-  if ! grep -InE "$PERSONAL_RE" "$f" >/dev/null 2>&1; then
+  if ! grep -iInE "$PERSONAL_RE" "$f" >/dev/null 2>&1; then
     continue
   fi
 
@@ -64,11 +65,11 @@ while IFS= read -r f; do
   # warn tier exists for the transition, not as a permanent allowance.
   if [ "$STRICT" -eq 1 ] || printf '%s' "$f" | grep -qE "$HARD_RE"; then
     echo "HARD personal string in $f${mode}:"
-    grep -InE "$PERSONAL_RE" "$f" | head -10 | sed 's/^/    /' || true
+    grep -iInE "$PERSONAL_RE" "$f" | head -10 | sed 's/^/    /' || true
     hard=$((hard + 1))
   else
     echo "WARN personal string in $f (historical/out-of-scope):"
-    grep -InE "$PERSONAL_RE" "$f" | head -5 | sed 's/^/    /' || true
+    grep -iInE "$PERSONAL_RE" "$f" | head -5 | sed 's/^/    /' || true
     warn=$((warn + 1))
   fi
 done < <(git ls-files --cached --others --exclude-standard)
